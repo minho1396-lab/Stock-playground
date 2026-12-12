@@ -120,7 +120,13 @@ if ($stagedSecrets.Count -gt 0) {
 
 & $git diff --cached --quiet
 if ($LASTEXITCODE -eq 1) {
-    Invoke-CheckedCommand -FilePath $git -Arguments @("commit", "-m", "Update Stock-playground")
+    Invoke-CheckedCommand -FilePath $git -Arguments @(
+        "commit",
+        "-m",
+        "Update Stock-playground",
+        "-m",
+        "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
+    )
 } elseif ($LASTEXITCODE -ne 0) {
     throw "Unable to inspect staged Git changes."
 }
@@ -176,6 +182,7 @@ tail -n 80 app.log >&2
 exit 1
 '@
 
+$remoteScript = $remoteScript.Replace("`r`n", "`n")
 $remoteScript | & $ssh -T `
     -o "StrictHostKeyChecking=accept-new" `
     -o "BatchMode=yes" `
