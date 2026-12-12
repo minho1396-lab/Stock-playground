@@ -86,9 +86,13 @@ streamlit run app.py
 
 스캔 기준일 위쪽의 `오늘의 시장 브리핑`은 PyKRX의 코스피·코스닥 종가와 20일 이동평균, 투자자별 순매수, 종목 등락 현황 및 업종별 종목 등락률을 바탕으로 한 시가총액 가중 업종 성과를 표시합니다. 원/달러(`KRW=X`)와 나스닥(`^IXIC`)은 yfinance에서 조회합니다. 브리핑은 10분 캐시되며, 데이터 제공처별 조회 실패는 해당 카드나 섹션에만 표시됩니다.
 
+스캔 결과에는 수급·RSI·목표/손절 손익비 요약과 TradingView 차트 링크가 포함됩니다. 상단 경제 일정은 Investing.com 공개 페이지의 HTML을 파싱하며 30분 캐시됩니다. 사이트가 일정을 서버 응답에 포함하지 않거나 요청을 차단하면 안내 문구를 표시합니다. 한·미 단기금리 그래프는 FRED의 `FEDFUNDS`와 한국 `IRSTCI01KRM156N` 월간 공개 CSV 시계열을 비교하며 1시간 캐시됩니다. 스프레드는 한국 단기금리에서 미국 연방기금 실효금리를 뺀 값입니다.
+
 ### AWS Lightsail 배포
 
 Ubuntu Lightsail용 systemd·Nginx 구성은 [`deploy/lightsail/README.md`](./deploy/lightsail/README.md)에 있습니다. Streamlit은 Nginx Basic Auth와 HTTPS 뒤에 두고, TradingView 웹훅만 별도 경로로 공개합니다. HTTPS에는 도메인이 필요하며, `.env`는 서버에서 직접 만들고 업로드 아카이브나 저장소에 넣지 마세요. 공개 배포 전 `.env.example`의 빈 KRX 항목을 실제 값으로 채우고, 이미 외부에 공유된 자격 증명은 변경하세요.
+
+기존 Lightsail 서버의 직접 HTTP 방식으로 배포할 때는 프로젝트 루트에서 `.\deploy.ps1`을 실행합니다. 이 스크립트는 `lightsail-seoul.pem` 키 파일이 로컬 `.ssh` 폴더에 준비되어 있는지 확인하고 GitHub에 푸시한 뒤 `http://52.79.147.36:8501`의 Streamlit 앱을 갱신합니다. 이 방식은 인증·HTTPS 없이 앱을 인터넷에 공개하므로 민감한 정보를 입력하지 마세요. 키 파일은 저장소에 포함되지 않습니다.
 
 ### 장중 실시간 후보 알림 (Kiwoom OpenAPI+)
 

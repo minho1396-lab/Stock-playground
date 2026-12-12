@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 
 from ai_decider import should_execute
+from economic_calendar import fetch_high_impact_events
 from kr_swing_scanner import (
     ScannerConfig,
     _format_alert,
@@ -19,6 +20,8 @@ from kr_swing_scanner import (
 )
 from market_briefing import MarketBriefing, fetch_market_briefing
 from models import OrderResult, WebhookEvent
+from rate_spread import RateSpread, fetch_rate_spread
+from scan_presentation import add_scan_presentation_columns
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -500,6 +503,22 @@ def _render_streamlit_app() -> None:
     def _cached_market_briefing(end_date: str) -> MarketBriefing:
         return fetch_market_briefing(end_date)
 
+    @st.cache_data(ttl=1800, show_spinner=False)
+    def _cached_economic_calendar() -> tuple[list[dict[str, str]] | None, str | None]:
+        try:
+            return fetch_high_impact_events(), None
+        except (requests.RequestException, ValueError) as exc:
+            LOGGER.warning("Investing.com 경제 일정 조회 실패: %s", exc)
+            return None, str(exc)
+
+    @st.cache_data(ttl=3600, show_spinner=False)
+    def _cached_rate_spread() -> tuple[RateSpread | None, str | None]:
+        try:
+            return fetch_rate_spread(), None
+        except (requests.RequestException, ValueError) as exc:
+            LOGGER.warning("FRED 한-미 금리 데이터 조회 실패: %s", exc)
+            return None, str(exc)
+
     with st.spinner("CNN 시장 심리 지표 확인 중..."):
         cnn_reading, cnn_error = _cached_cnn_index()
     if cnn_reading is None:
@@ -544,6 +563,64 @@ def _render_streamlit_app() -> None:
     )
     if cnn_error:
         st.caption(f"CNN 지표를 불러오지 못했습니다: {cnn_error}")
+
+    calendar_column, rate_column = st.columns([1.25, 1])
+    with calendar_column:
+        st.markdown(
+            '<div class="section-kicker">ECONOMIC CALENDAR</div>',
+            unsafe_allow_html=True,
+        )
+        st.subheader("주요 경제지표 · ★★★")
+        st.caption("Investing.com · KST · 오늘부터 이번 주까지 · 30분 캐시")
+        with st.spinner("경제지표 일정을 확인 중입니다..."):
+            calendar_events, calendar_error = _cached_economic_calendar()
+        if calendar_error:
+            st.info(
+                "Investing.com 일정을 불러오지 못했습니다. "
+                "차단되었거나 페이지 형식이 변경되었을 수 있습니다."
+            )
+        elif not calendar_events:
+            st.info("오늘부터 이번 주까지 발표될 중요 경제지표가 없습니다.")
+        else:
+            st.dataframe(
+                calendar_events,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "발표 시각(KST)": st.column_config.TextColumn(width="medium"),
+                    "지표명": st.column_config.TextColumn(width="large"),
+                },
+            )
+
+    with rate_column:
+        st.markdown(
+            '<div class="section-kicker">KOREA–US RATE SPREAD</div>',
+            unsafe_allow_html=True,
+        )
+        st.subheader("한·미 단기금리 스프레드")
+        st.caption("FRED 월간 자료 · 최근 24개월 · 1시간 캐시")
+        with st.spinner("금리 데이터를 불러오는 중입니다..."):
+            rate_data, rate_error = _cached_rate_spread()
+        if rate_error or rate_data is None:
+            st.info("한·미 금리 데이터를 불러오지 못했습니다.")
+        else:
+            st.metric(
+                f"최근 한-미 금리 차 · {rate_data.observation_date}",
+                f"{rate_data.spread:+.2f}%p",
+                help="한국 단기금리에서 미국 연방기금 실효금리를 뺀 값입니다.",
+            )
+            st.line_chart(
+                rate_data.history.set_index("날짜")[
+                    ["한국 단기금리", "미국 연방기금 실효금리", "한-미 스프레드"]
+                ],
+                width="stretch",
+                height=235,
+                y_label="금리 (%)",
+            )
+            st.caption(
+                "한국 콜금리와 미국 연방기금 실효금리 비교 "
+                "(두 계열 모두 FRED 공개 CSV)"
+            )
 
     if "recent_business_day" not in st.session_state:
         st.session_state["recent_business_day"] = _recent_weekday_fallback()
@@ -720,6 +797,7 @@ def _render_streamlit_app() -> None:
             end_date = scan_date.strftime("%Y%m%d")
             with st.spinner("PyKRX 데이터 조회 및 종목 분석 중입니다..."):
                 results = run_scanner(config, end_date=end_date, send_alert=False)
+            results = add_scan_presentation_columns(results)
             st.session_state["scan_results"] = results
             st.session_state["scan_date"] = end_date
             st.session_state["scan_complete"] = True
@@ -730,7 +808,8 @@ def _render_streamlit_app() -> None:
     if not st.session_state.get("scan_complete"):
         return
 
-    results = st.session_state["scan_results"]
+    results = add_scan_presentation_columns(st.session_state["scan_results"])
+    st.session_state["scan_results"] = results
     scanned_date = st.session_state["scan_date"]
     st.markdown('<div class="section-kicker">SCAN RESULTS</div>', unsafe_allow_html=True)
     st.header(f"{scanned_date} 검색 결과")
@@ -750,6 +829,14 @@ def _render_streamlit_app() -> None:
             "기관(억)": st.column_config.NumberColumn(format="%d억"),
             "추천손절(-2ATR)": st.column_config.NumberColumn(format="%,d원"),
             "1차익절(+3ATR)": st.column_config.NumberColumn(format="%,d원"),
+            "추천 사유": st.column_config.TextColumn(
+                width="large",
+                help="수급, RSI 구간, 현재가 대비 목표·손절 손익비를 요약합니다.",
+            ),
+            "차트": st.column_config.LinkColumn(
+                display_text="트레이딩뷰 열기",
+                help="TradingView에서 해당 종목 차트를 새 탭으로 엽니다.",
+            ),
         },
     )
     telegram_config = ScannerConfig.from_environment()
