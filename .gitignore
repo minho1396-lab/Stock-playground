@@ -1,0 +1,6 @@
+.env
+.venv/
+.venv-openapi32/
+__pycache__/
+.pytest_cache/
+*.log

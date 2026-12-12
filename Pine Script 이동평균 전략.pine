@@ -1,0 +1,103 @@
+//@version=6
+strategy(
+     "Swing MA Paper Strategy",
+     overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.fixed,
+     pyramiding=0,
+     commission_type=strategy.commission.percent,
+     commission_value=0.1,
+     slippage=1,
+     process_orders_on_close=true
+)
+
+fastLength = input.int(20, "Fast EMA", minval=1)
+slowLength = input.int(60, "Slow EMA", minval=2)
+rsiLength = input.int(14, "RSI Length", minval=1)
+maxEntryRsi = input.float(30.0, "Maximum RSI for entry", minval=0.0, maxval=100.0, step=0.5)
+atrLength = input.int(14, "ATR Length", minval=1)
+adxLength = input.int(14, "DI Length", minval=1)
+adxSmoothing = input.int(14, "ADX Smoothing", minval=1)
+minAdx = input.float(20.0, "Minimum ADX", minval=0.0, maxval=100.0, step=0.5)
+stopAtrMultiple = input.float(2.5, "Stop distance (ATR)", minval=0.1, step=0.1)
+rewardRisk = input.float(2.0, "Take-profit R multiple", minval=0.1, step=0.1)
+riskPercent = input.float(0.5, "Equity risk per trade (%)", minval=0.1, maxval=5.0, step=0.1)
+maxPositionPercent = input.float(20.0, "Maximum position value (%)", minval=1.0, maxval=100.0, step=1.0)
+useAdxFilter = input.bool(true, "Require directional ADX regime")
+useMarketFilter = input.bool(true, "Require broad-market uptrend")
+marketSymbol = input.symbol("AMEX:SPY", "Market benchmark")
+
+fastEma = ta.ema(close, fastLength)
+slowEma = ta.ema(close, slowLength)
+rsiValue = ta.rsi(close, rsiLength)
+atrValue = ta.atr(atrLength)
+[positiveDi, negativeDi, adxValue] = ta.dmi(adxLength, adxSmoothing)
+adxFilterPass = not useAdxFilter or (adxValue >= minAdx and positiveDi > negativeDi)
+
+// Offset daily values to the last completed session before using lookahead.
+[marketClose, marketSma50, marketSma200] = request.security(
+     marketSymbol,
+     "D",
+     [close[1], ta.sma(close, 50)[1], ta.sma(close, 200)[1]],
+     gaps=barmerge.gaps_off,
+     lookahead=barmerge.lookahead_on
+)
+marketTrendUp = (
+     not na(marketClose) and
+     not na(marketSma50) and
+     not na(marketSma200) and
+     marketClose > marketSma200 and
+     marketSma50 > marketSma200
+)
+marketFilterPass = not useMarketFilter or marketTrendUp
+
+buySignal = (
+     ta.crossover(fastEma, slowEma) and
+     rsiValue < maxEntryRsi and
+     adxFilterPass and
+     marketFilterPass and
+     barstate.isconfirmed
+)
+sellSignal = ta.crossunder(fastEma, slowEma) and barstate.isconfirmed
+
+var float atrAtEntry = na
+
+if strategy.position_size == 0 and strategy.position_size[1] > 0
+    atrAtEntry := na
+
+if buySignal and strategy.position_size == 0 and not na(atrValue) and atrValue > 0
+    stopDistance = atrValue * stopAtrMultiple
+    riskBudget = strategy.equity * riskPercent / 100.0
+    riskBasedQty = riskBudget / stopDistance
+    maxPositionQty = strategy.equity * maxPositionPercent / 100.0 / close
+    orderQty = math.min(riskBasedQty, maxPositionQty)
+    if orderQty > 0
+        atrAtEntry := atrValue
+        strategy.entry("Long", strategy.long, qty=orderQty)
+
+if strategy.position_size > 0 and not na(atrAtEntry)
+    stopPrice = strategy.position_avg_price - atrAtEntry * stopAtrMultiple
+    targetPrice = strategy.position_avg_price + atrAtEntry * stopAtrMultiple * rewardRisk
+    if sellSignal
+        strategy.close("Long", comment="EMA cross down")
+    else
+        strategy.exit("ATR stop / target", from_entry="Long", stop=stopPrice, limit=targetPrice)
+
+plot(fastEma, "Fast EMA", color=color.aqua)
+plot(slowEma, "Slow EMA", color=color.orange)
+plot(
+     strategy.position_size > 0 and not na(atrAtEntry)
+         ? strategy.position_avg_price - atrAtEntry * stopAtrMultiple
+         : na,
+     "Stop",
+     color=color.red,
+     style=plot.style_linebr
+)
+plot(
+     strategy.position_size > 0 and not na(atrAtEntry)
+         ? strategy.position_avg_price + atrAtEntry * stopAtrMultiple * rewardRisk
+         : na,
+     "Target",
+     color=color.green,
+     style=plot.style_linebr
+)

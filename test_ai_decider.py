@@ -1,0 +1,69 @@
+import asyncio
+
+import ai_decider
+
+
+class FakeResponse:
+    def __init__(self, content: str):
+        self.content = content
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {
+            "candidates": [
+                {"content": {"parts": [{"text": self.content}]}}
+            ]
+        }
+
+
+class FakeAsyncClient:
+    def __init__(self, response: FakeResponse, **kwargs):
+        self.response = response
+        self.kwargs = kwargs
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def post(self, url, headers, json):
+        assert url.endswith("/models/gemini-2.5-flash:generateContent")
+        assert headers["x-goog-api-key"] == "test-key"
+        assert json["contents"][0]["parts"][0]["text"]
+        return self.response
+
+
+def test_gemini_approval(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(
+        ai_decider.httpx,
+        "AsyncClient",
+        lambda **kwargs: FakeAsyncClient(FakeResponse("APPROVE"), **kwargs),
+    )
+
+    approved, reason = asyncio.run(
+        ai_decider.should_execute("BUY", "AAPL", 200.0)
+    )
+
+    assert approved is True
+    assert reason == "Gemini returned APPROVE"
+
+
+def test_unexpected_gemini_response_fails_closed(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        ai_decider.httpx,
+        "AsyncClient",
+        lambda **kwargs: FakeAsyncClient(FakeResponse("Maybe"), **kwargs),
+    )
+
+    approved, reason = asyncio.run(
+        ai_decider.should_execute("BUY", "AAPL", 200.0)
+    )
+
+    assert approved is False
+    assert reason == "Gemini returned an invalid decision"

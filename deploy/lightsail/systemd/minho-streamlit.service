@@ -1,0 +1,20 @@
+[Unit]
+Description=Minho Playground Streamlit dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=minho
+Group=minho
+WorkingDirectory=/opt/minho-playground
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/minho-playground/.venv/bin/streamlit run app.py --server.address=127.0.0.1 --server.port=8501 --server.headless=true --browser.gatherUsageStats=false
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
