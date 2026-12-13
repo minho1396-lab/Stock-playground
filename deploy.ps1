@@ -139,6 +139,23 @@ git pull --ff-only
 source .venv/bin/activate
 pip install -r requirements.txt
 
+cron_tmp=$(mktemp)
+trap 'rm -f "$cron_tmp"' EXIT
+crontab -l 2>/dev/null | awk '
+    $0 == "# BEGIN MINHO_UPBIT_PAPER_BOT" { skip = 1; next }
+    $0 == "# END MINHO_UPBIT_PAPER_BOT" { skip = 0; next }
+    !skip { print }
+' > "$cron_tmp" || true
+{
+    cat "$cron_tmp"
+    printf '%s\n' \
+        "# BEGIN MINHO_UPBIT_PAPER_BOT" \
+        "CRON_TZ=Asia/Seoul" \
+        "5 9 * * * cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_upbit_bot.py >> $HOME/Stock-playground/upbit_bot.log 2>&1" \
+        "# END MINHO_UPBIT_PAPER_BOT"
+} | crontab -
+echo "Upbit paper bot cron registered for 09:05 Asia/Seoul."
+
 sudo systemctl restart minho-playground
 for attempt in $(seq 1 30); do
     if curl --fail --silent --show-error --max-time 2 http://127.0.0.1:8501/_stcore/health; then
