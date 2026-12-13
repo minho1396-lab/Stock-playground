@@ -39,6 +39,52 @@ CNN_FEAR_AND_GREED_LABELS = {
     "extreme greed": ("극단적 탐욕", "greed"),
 }
 
+TRADINGVIEW_ECONOMIC_CALENDAR_HTML = """
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body {
+      background: transparent;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      width: 100%;
+      height: 460px;
+    }
+    .tradingview-widget-container {
+      width: 100%;
+      height: 460px;
+      background: transparent;
+    }
+    .tradingview-widget-container__widget {
+      width: 100%;
+      height: 460px;
+    }
+  </style>
+</head>
+<body>
+  <div class="tradingview-widget-container">
+    <div class="tradingview-widget-container__widget"></div>
+    <script
+      type="text/javascript"
+      src="https://s3.tradingview.com/external-embedding/embed-widget-events.js"
+      async>
+    {
+      "colorTheme": "dark",
+      "isTransparent": true,
+      "width": "100%",
+      "height": "460",
+      "locale": "kr",
+      "importanceFilter": "0,1",
+      "countryFilter": "us,kr,jp,eu,cn"
+    }
+    </script>
+  </div>
+</body>
+</html>
+"""
+
 
 def _create_fastapi_app() -> FastAPI:
     return FastAPI(title="TradingView webhook trading bot")
@@ -1045,33 +1091,8 @@ def _render_streamlit_app() -> None:
         st.subheader("주요 경제지표")
         st.caption("TRADINGVIEW · HIGH IMPORTANCE · KR, US, JP, EU, CN")
         components.html(
-            """
-            <div class="tradingview-widget-container" style="height:420px;width:100%">
-              <div class="tradingview-widget-container__widget"></div>
-              <div
-                id="tv-calendar-fallback"
-                style="display:grid;place-items:center;height:390px;padding:18px;border:1px solid #2A2E39;border-radius:8px;background:#1E222D;color:#9598A1;font:13px Arial,sans-serif;text-align:center">
-                TradingView 경제 캘린더를 불러오는 중입니다.
-              </div>
-              <script
-                type="text/javascript"
-                src="https://s3.tradingview.com/external-embedding/embed-widget-economic-calendar.js"
-                async
-                onload="document.getElementById('tv-calendar-fallback').style.display='none';"
-                onerror="document.getElementById('tv-calendar-fallback').textContent='TradingView 경제 캘린더를 사용할 수 없습니다. 외부 위젯 연결을 확인해 주세요.';">
-              {
-                "colorTheme": "dark",
-                "isTransparent": true,
-                "locale": "kr",
-                "importanceFilter": "1",
-                "countryFilter": "us,kr,jp,eu,cn",
-                "width": "100%",
-                "height": 420
-              }
-              </script>
-            </div>
-            """,
-            height=440,
+            TRADINGVIEW_ECONOMIC_CALENDAR_HTML,
+            height=480,
             scrolling=False,
         )
 
