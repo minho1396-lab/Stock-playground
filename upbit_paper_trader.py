@@ -1,0 +1,644 @@
+"""Public-data-only Upbit KRW paper trading for MinhoBot."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Generator
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+
+from paper_trader import MAX_HOLDINGS
+from trade_logging import record_trade_event
+
+INITIAL_CAPITAL = 10_000_000
+START_DATE = date(2026, 12, 13)
+BUY_FEE_RATE = 0.0005
+SELL_FEE_RATE = 0.0005
+DEFAULT_DATA_PATH = Path(__file__).parent / "data" / "upbit_paper.json"
+UPBIT_API_BASE = "https://api.upbit.com/v1"
+KRW_BTC = "KRW-BTC"
+LOGGER = logging.getLogger(__name__)
+KST = ZoneInfo("Asia/Seoul")
+
+
+def new_account() -> dict[str, Any]:
+    return {
+        "initial_capital": INITIAL_CAPITAL,
+        "cash": INITIAL_CAPITAL,
+        "holdings": {},
+        "history": [],
+        "closed_trades": [],
+        "trade_logs": [],
+        "last_updated_date": None,
+    }
+
+
+def load_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
+    path = Path(data_path)
+    if not path.exists():
+        return new_account()
+    try:
+        account = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"업비트 가상계좌 파일을 읽지 못했습니다: {path}") from exc
+    required = {
+        "initial_capital",
+        "cash",
+        "holdings",
+        "history",
+        "closed_trades",
+        "trade_logs",
+        "last_updated_date",
+    }
+    if not isinstance(account, dict) or not required.issubset(account):
+        raise RuntimeError(f"업비트 가상계좌 파일 형식이 올바르지 않습니다: {path}")
+    if (
+        not isinstance(account["holdings"], dict)
+        or not isinstance(account["history"], list)
+        or not isinstance(account["closed_trades"], list)
+        or not isinstance(account["trade_logs"], list)
+    ):
+        raise RuntimeError(f"업비트 가상계좌 데이터 구조가 올바르지 않습니다: {path}")
+    return account
+
+
+def reset_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
+    path = Path(data_path)
+    with _account_lock(path):
+        account = new_account()
+        _save_account(account, path)
+        return account
+
+
+def _save_account(account: dict[str, Any], data_path: Path) -> None:
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=data_path.parent,
+            prefix=f".{data_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temp_file:
+            temp_path = temp_file.name
+            json.dump(account, temp_file, ensure_ascii=False, indent=2)
+            temp_file.write("\n")
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, data_path)
+    except OSError as exc:
+        raise RuntimeError(f"업비트 가상계좌 파일을 저장하지 못했습니다: {data_path}") from exc
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+@contextmanager
+def _account_lock(data_path: Path) -> Generator[None, None, None]:
+    lock_path = data_path.with_suffix(data_path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            if lock_file.read(1) == b"":
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+class UpbitPublicAPI:
+    """Thin public REST/pyupbit adapter with pacing between requests."""
+
+    def __init__(
+        self,
+        delay_seconds: float = 0.1,
+        session: Any = requests,
+        candle_client: Any | None = None,
+    ) -> None:
+        if delay_seconds < 0:
+            raise ValueError("요청 간 대기시간은 0 이상이어야 합니다.")
+        self.delay_seconds = delay_seconds
+        self.session = session
+        self.candle_client = candle_client
+
+    def _get_json(self, path: str, params: dict[str, str] | None = None) -> Any:
+        try:
+            response = self.session.get(
+                f"{UPBIT_API_BASE}/{path}",
+                params=params,
+                timeout=15,
+            )
+            response.raise_for_status()
+            return response.json()
+        finally:
+            if self.delay_seconds:
+                time.sleep(self.delay_seconds)
+
+    def get_top_markets(self, limit: int = 30) -> list[dict[str, Any]]:
+        all_markets = self._get_json("market/all", {"isDetails": "false"})
+        if not isinstance(all_markets, list):
+            raise RuntimeError("업비트 마켓 목록 응답 형식이 올바르지 않습니다.")
+        krw_markets = [
+            item
+            for item in all_markets
+            if isinstance(item, dict)
+            and isinstance(item.get("market"), str)
+            and item["market"].startswith("KRW-")
+        ]
+        if not krw_markets:
+            raise RuntimeError("업비트 KRW 마켓 목록이 비어 있습니다.")
+
+        ticker_rows: list[dict[str, Any]] = []
+        market_codes = [item["market"] for item in krw_markets]
+        for offset in range(0, len(market_codes), 100):
+            codes = market_codes[offset : offset + 100]
+            response = self._get_json("ticker", {"markets": ",".join(codes)})
+            if not isinstance(response, list):
+                raise RuntimeError("업비트 거래대금 응답 형식이 올바르지 않습니다.")
+            ticker_rows.extend(
+                item for item in response if isinstance(item, dict)
+            )
+
+        names = {item["market"]: item.get("korean_name", item["market"]) for item in krw_markets}
+        turnover = {
+            item["market"]: float(item["acc_trade_price_24h"])
+            for item in ticker_rows
+            if isinstance(item.get("market"), str)
+            and item.get("acc_trade_price_24h") is not None
+        }
+        ranked = sorted(
+            (
+                {
+                    "ticker": market,
+                    "name": names[market],
+                    "turnover_24h": amount,
+                }
+                for market, amount in turnover.items()
+                if market in names and math.isfinite(amount)
+            ),
+            key=lambda item: item["turnover_24h"],
+            reverse=True,
+        )
+        if not ranked:
+            raise RuntimeError("업비트 24시간 거래대금 데이터를 찾지 못했습니다.")
+        return ranked[:limit]
+
+    def get_daily_ohlcv(self, ticker: str, count: int = 120) -> pd.DataFrame:
+        candle_client = self.candle_client
+        if candle_client is None:
+            try:
+                import pyupbit as candle_client
+            except ImportError as exc:
+                raise RuntimeError(
+                    "pyupbit가 설치되지 않았습니다. requirements.txt를 설치하세요."
+                ) from exc
+        try:
+            frame = candle_client.get_ohlcv(
+                ticker,
+                interval="day",
+                count=count,
+            )
+            if frame is None or frame.empty:
+                raise RuntimeError(f"{ticker} 일봉 응답이 비어 있습니다.")
+            return frame
+        finally:
+            if self.delay_seconds:
+                time.sleep(self.delay_seconds)
+
+
+def closed_daily_candles(
+    frame: pd.DataFrame,
+    as_of: datetime | None = None,
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame.copy()
+    result = frame.copy()
+    index = pd.DatetimeIndex(pd.to_datetime(result.index))
+    if index.tz is None:
+        index = index.tz_localize(KST)
+    else:
+        index = index.tz_convert(KST)
+    now = as_of or datetime.now(KST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
+    else:
+        now = now.astimezone(KST)
+    result.index = index
+    completed = [
+        candle_start.to_pydatetime() + timedelta(days=1) <= now
+        for candle_start in index
+    ]
+    return result.loc[completed]
+
+
+def _market_bullish(btc_frame: pd.DataFrame) -> bool:
+    if len(btc_frame) < 20:
+        raise RuntimeError("BTC 시장 필터에 필요한 확정 일봉 20개가 부족합니다.")
+    closes = pd.to_numeric(btc_frame["close"], errors="raise")
+    sma20 = closes.rolling(20, min_periods=20).mean().iloc[-1]
+    return bool(closes.iloc[-1] > sma20)
+
+
+def _add_indicators(frame: pd.DataFrame) -> pd.DataFrame:
+    required = ("open", "high", "low", "close", "volume")
+    missing = [column for column in required if column not in frame.columns]
+    if missing:
+        raise ValueError(f"업비트 OHLCV 데이터에 열이 없습니다: {', '.join(missing)}")
+    result = frame.copy()
+    for column in required:
+        result[column] = pd.to_numeric(result[column], errors="raise")
+    close = result["close"]
+    delta = close.diff()
+    gains = delta.clip(lower=0)
+    losses = -delta.clip(upper=0)
+    average_gain = gains.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    average_loss = losses.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    strength = average_gain / average_loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + strength)
+    rsi = rsi.mask((average_loss == 0) & (average_gain > 0), 100)
+    rsi = rsi.mask((average_loss == 0) & (average_gain == 0), 50)
+    result["rsi14"] = rsi
+    result["ma20"] = close.rolling(20, min_periods=20).mean()
+    result["ma60"] = close.rolling(60, min_periods=60).mean()
+    result["volume_ma20_prev"] = result["volume"].shift(1).rolling(
+        20, min_periods=20
+    ).mean()
+    previous_close = close.shift(1)
+    true_range = pd.concat(
+        [
+            result["high"] - result["low"],
+            (result["high"] - previous_close).abs(),
+            (result["low"] - previous_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    result["atr14"] = true_range.ewm(
+        alpha=1 / 14,
+        min_periods=14,
+        adjust=False,
+    ).mean()
+    return result
+
+
+def find_candidate(
+    ticker: str,
+    name: str,
+    frame: pd.DataFrame,
+    btc_is_bullish: bool,
+    turnover_24h: float = 0.0,
+) -> dict[str, Any] | None:
+    if not btc_is_bullish or len(frame) < 70:
+        return None
+    analyzed = _add_indicators(frame)
+    today = analyzed.iloc[-1]
+    previous = analyzed.iloc[-2]
+    recent = analyzed.iloc[-5:]
+    needed = [
+        today["ma20"],
+        today["ma60"],
+        today["rsi14"],
+        previous["rsi14"],
+        today["atr14"],
+        today["volume_ma20_prev"],
+    ]
+    if not np.isfinite(np.asarray(needed, dtype=float)).all():
+        return None
+    if today["atr14"] <= 0 or today["volume_ma20_prev"] <= 0:
+        return None
+    trend_ok = (
+        today["close"] > today["ma60"]
+        and today["ma20"] > today["ma60"]
+    )
+    pullback_ok = (
+        recent["rsi14"].min() <= 45
+        or recent["low"].min() <= today["ma20"] * 1.03
+    )
+    bounce_ok = (
+        today["close"] > today["open"]
+        and today["rsi14"] > previous["rsi14"]
+        and today["volume"] >= today["volume_ma20_prev"] * 1.5
+    )
+    close = float(today["close"])
+    atr = float(today["atr14"])
+    stop_price = close - 2 * atr
+    target_price = close + 3 * atr
+    if not (trend_ok and pullback_ok and bounce_ok and stop_price > 0):
+        return None
+    return {
+        "ticker": ticker,
+        "name": name,
+        "current_price": close,
+        "rsi14": float(today["rsi14"]),
+        "change_pct": (close / float(previous["close"]) - 1) * 100,
+        "stop_price": stop_price,
+        "target_price": target_price,
+        "turnover_24h": float(turnover_24h),
+    }
+
+
+def scan_candidates(
+    markets: list[dict[str, Any]],
+    daily_frames: dict[str, pd.DataFrame],
+    btc_is_bullish: bool,
+) -> pd.DataFrame:
+    candidates: list[dict[str, Any]] = []
+    for market in markets:
+        ticker = str(market["ticker"])
+        frame = daily_frames.get(ticker)
+        if frame is None or frame.empty:
+            continue
+        result = find_candidate(
+            ticker=ticker,
+            name=str(market["name"]),
+            frame=frame,
+            btc_is_bullish=btc_is_bullish,
+            turnover_24h=float(market.get("turnover_24h", 0)),
+        )
+        if result is not None:
+            candidates.append(result)
+    candidates.sort(key=lambda item: item["turnover_24h"], reverse=True)
+    return pd.DataFrame(candidates)
+
+
+def _validated_bar(bar: dict[str, Any], ticker: str) -> dict[str, float]:
+    fields = ("open", "high", "low", "close")
+    try:
+        prices = {field: float(bar[field]) for field in fields}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"{ticker} 확정 일봉 가격 형식이 올바르지 않습니다.") from exc
+    if not all(math.isfinite(value) and value > 0 for value in prices.values()):
+        raise RuntimeError(f"{ticker} 확정 일봉 가격이 유효하지 않습니다.")
+    return prices
+
+
+def _close_position(
+    account: dict[str, Any],
+    ticker: str,
+    position: dict[str, Any],
+    trade_date: str,
+    price: float,
+    reason: str,
+) -> None:
+    quantity = float(position["shares"])
+    buy_cost = (
+        float(position["buy_price"]) * quantity + float(position["buy_fee"])
+    )
+    gross_proceeds = price * quantity
+    sell_fee = gross_proceeds * SELL_FEE_RATE
+    net_proceeds = gross_proceeds - sell_fee
+    realized_pnl = net_proceeds - buy_cost
+    return_pct = realized_pnl / buy_cost * 100
+    account["cash"] = round(float(account["cash"]) + net_proceeds, 2)
+    account["closed_trades"].append(
+        {
+            "ticker": ticker,
+            "name": position["name"],
+            "buy_date": position["buy_date"],
+            "sell_date": trade_date,
+            "buy_price": position["buy_price"],
+            "sell_price": round(price, 8),
+            "shares": quantity,
+            "return_pct": round(return_pct, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "reason": "손절" if reason == "손절" else "목표익절",
+        }
+    )
+    record_trade_event(
+        account,
+        side="손절" if reason == "손절" else "목표익절",
+        ticker=ticker,
+        name=str(position["name"]),
+        price=price,
+        quantity=quantity,
+        fee_tax=sell_fee,
+        reason="-2 ATR 손절" if reason == "손절" else "+3 ATR 목표익절",
+        realized_pnl=realized_pnl,
+        return_pct=return_pct,
+    )
+    del account["holdings"][ticker]
+
+
+def update_account(
+    trade_date: str | date,
+    candidates: pd.DataFrame,
+    daily_bars: dict[str, dict[str, Any]],
+    data_path: str | Path = DEFAULT_DATA_PATH,
+) -> dict[str, Any]:
+    if isinstance(trade_date, datetime):
+        parsed_date = trade_date.date()
+    elif isinstance(trade_date, date):
+        parsed_date = trade_date
+    else:
+        parsed_date = datetime.strptime(trade_date, "%Y%m%d").date()
+    if parsed_date <= START_DATE:
+        return load_account(data_path)
+    date_key = parsed_date.strftime("%Y%m%d")
+    path = Path(data_path)
+    with _account_lock(path):
+        account = load_account(path)
+        last_date = account["last_updated_date"]
+        if last_date == date_key:
+            LOGGER.info("업비트 가상계좌 %s 업데이트가 이미 완료되었습니다.", date_key)
+            return account
+        if last_date and date_key < last_date:
+            raise ValueError(f"업비트 계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요.")
+
+        for ticker, position in list(account["holdings"].items()):
+            if ticker not in daily_bars:
+                raise RuntimeError(f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다.")
+            prices = _validated_bar(daily_bars[ticker], ticker)
+            stop_price = float(position["stop_price"])
+            target_price = float(position["target_price"])
+            if prices["low"] <= stop_price:
+                fill_price = prices["open"] if prices["open"] < stop_price else stop_price
+                _close_position(account, ticker, position, date_key, fill_price, "손절")
+            elif prices["high"] >= target_price:
+                fill_price = (
+                    prices["open"] if prices["open"] > target_price else target_price
+                )
+                _close_position(
+                    account,
+                    ticker,
+                    position,
+                    date_key,
+                    fill_price,
+                    "목표익절",
+                )
+            else:
+                position["current_price"] = prices["close"]
+
+        if not candidates.empty:
+            ordered_candidates = candidates.sort_values(
+                "turnover_24h",
+                ascending=False,
+                kind="stable",
+            )
+            for _, candidate in ordered_candidates.iterrows():
+                if len(account["holdings"]) >= MAX_HOLDINGS:
+                    break
+                ticker = str(candidate["ticker"])
+                if ticker in account["holdings"]:
+                    continue
+                close_price = float(candidate["current_price"])
+                stop_price = float(candidate["stop_price"])
+                target_price = float(candidate["target_price"])
+                if not all(
+                    math.isfinite(value) and value > 0
+                    for value in (close_price, stop_price, target_price)
+                ) or not stop_price < close_price < target_price:
+                    LOGGER.warning("%s: 유효하지 않은 진입 가격으로 매수를 건너뜁니다.", ticker)
+                    continue
+                slots_left = MAX_HOLDINGS - len(account["holdings"])
+                allocation = min(
+                    float(account["cash"]) / slots_left,
+                    INITIAL_CAPITAL * 0.2,
+                )
+                quantity = math.floor(
+                    allocation / (close_price * (1 + BUY_FEE_RATE)) * 100_000_000
+                ) / 100_000_000
+                if quantity <= 0:
+                    continue
+                gross_cost = close_price * quantity
+                buy_fee = gross_cost * BUY_FEE_RATE
+                if gross_cost + buy_fee > allocation + 1e-8:
+                    quantity = math.floor(
+                        (allocation / (close_price * (1 + BUY_FEE_RATE)) - 1e-8)
+                        * 100_000_000
+                    ) / 100_000_000
+                    gross_cost = close_price * quantity
+                    buy_fee = gross_cost * BUY_FEE_RATE
+                if quantity <= 0:
+                    continue
+                account["cash"] = round(
+                    float(account["cash"]) - gross_cost - buy_fee,
+                    2,
+                )
+                name = str(candidate.get("name", ticker))
+                account["holdings"][ticker] = {
+                    "ticker": ticker,
+                    "name": name,
+                    "buy_date": date_key,
+                    "buy_price": close_price,
+                    "shares": quantity,
+                    "buy_fee": round(buy_fee, 2),
+                    "stop_price": stop_price,
+                    "target_price": target_price,
+                    "current_price": close_price,
+                }
+                record_trade_event(
+                    account,
+                    side="매수",
+                    ticker=ticker,
+                    name=name,
+                    price=close_price,
+                    quantity=quantity,
+                    fee_tax=buy_fee,
+                    reason="스캔 통과 진입",
+                )
+
+        equity = float(account["cash"]) + sum(
+            float(position["current_price"]) * float(position["shares"])
+            for position in account["holdings"].values()
+        )
+        account["history"].append(
+            {
+                "date": date_key,
+                "equity": round(equity, 2),
+                "return_pct": round(
+                    (equity / float(account["initial_capital"]) - 1) * 100,
+                    4,
+                ),
+            }
+        )
+        account["last_updated_date"] = date_key
+        _save_account(account, path)
+        return account
+
+
+def run_daily_update(
+    api: UpbitPublicAPI | None = None,
+    data_path: str | Path = DEFAULT_DATA_PATH,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    exchange = api or UpbitPublicAPI()
+    now = as_of or datetime.now(KST)
+    btc_history = closed_daily_candles(
+        exchange.get_daily_ohlcv(KRW_BTC),
+        as_of=now,
+    )
+    if btc_history.empty:
+        raise RuntimeError("BTC 확정 일봉 데이터를 찾지 못했습니다.")
+    last_candle_date = btc_history.index[-1].date()
+    trade_day = last_candle_date + timedelta(days=1)
+    trade_date = trade_day.strftime("%Y%m%d")
+    if trade_day <= START_DATE:
+        LOGGER.info("업비트 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
+        return load_account(data_path)
+
+    account = load_account(data_path)
+    if account["last_updated_date"] == trade_date:
+        LOGGER.info("업비트 가상계좌 %s 업데이트가 이미 완료되어 조회를 생략합니다.", trade_date)
+        return account
+
+    markets = exchange.get_top_markets(limit=30)
+    btc_is_bullish = _market_bullish(btc_history)
+    frames: dict[str, pd.DataFrame] = {KRW_BTC: btc_history}
+    bars: dict[str, dict[str, Any]] = {}
+    for market in markets:
+        ticker = str(market["ticker"])
+        frame = btc_history if ticker == KRW_BTC else closed_daily_candles(
+            exchange.get_daily_ohlcv(ticker),
+            as_of=now,
+        )
+        if frame.empty:
+            LOGGER.warning("%s 확정 일봉 데이터가 없어 스캔에서 제외합니다.", ticker)
+            continue
+        if frame.index[-1].date() + timedelta(days=1) != trade_day:
+            LOGGER.warning("%s 마지막 확정 일봉이 기준일과 달라 스캔에서 제외합니다.", ticker)
+            continue
+        frames[ticker] = frame
+        bars[ticker] = frame.iloc[-1].to_dict()
+
+    if KRW_BTC not in bars:
+        bars[KRW_BTC] = btc_history.iloc[-1].to_dict()
+    for ticker in account["holdings"]:
+        if ticker not in bars:
+            held_history = closed_daily_candles(
+                exchange.get_daily_ohlcv(ticker),
+                as_of=now,
+            )
+            if held_history.empty or held_history.index[-1].date() + timedelta(days=1) != trade_day:
+                raise RuntimeError(f"{ticker} 보유 종목의 확정 일봉 데이터를 찾지 못했습니다.")
+            bars[ticker] = held_history.iloc[-1].to_dict()
+
+    candidates = scan_candidates(markets, frames, btc_is_bullish)
+    return update_account(trade_day, candidates, bars, data_path)

@@ -74,11 +74,15 @@ def test_stop_target_gap_and_same_day_priority(
         path,
     )
 
-    trade = closed["trades"][-1]
+    trade = closed["closed_trades"][-1]
     assert "005930" not in closed["holdings"]
     assert trade["sell_price"] == expected_price
     assert trade["reason"] == expected_reason
     assert trade["shares"] == initial_shares
+    assert len(closed["trade_logs"]) == 2
+    assert closed["trade_logs"][-1]["side"] == expected_reason
+    assert closed["trade_logs"][-1]["realized_pnl"] is not None
+    assert closed["trade_logs"][0]["timestamp"] < closed["trade_logs"][1]["timestamp"]
 
 
 def test_same_date_update_is_idempotent(tmp_path):
@@ -111,6 +115,30 @@ def test_updates_before_first_eligible_day_do_not_create_records(tmp_path, trade
     assert account["cash"] == INITIAL_CAPITAL
     assert account["history"] == []
     assert not path.exists()
+
+
+def test_legacy_trade_history_is_migrated_to_closed_trades(tmp_path):
+    path = tmp_path / "paper.json"
+    legacy_trade = {"ticker": "005930", "realized_pnl": 500}
+    path.write_text(
+        json.dumps(
+            {
+                "initial_capital": INITIAL_CAPITAL,
+                "cash": INITIAL_CAPITAL,
+                "holdings": {},
+                "history": [],
+                "trades": [legacy_trade],
+                "last_updated_date": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    account = load_account(path)
+
+    assert account["closed_trades"] == [legacy_trade]
+    assert account["trade_logs"] == []
+    assert "trades" not in account
 
 
 def test_only_five_top_foreign_flow_candidates_are_bought(tmp_path):

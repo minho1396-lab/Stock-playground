@@ -9,6 +9,7 @@ pandas>=2.2
 scikit-learn>=1.5
 requests>=2.32
 pykrx>=1.2.3
+pyupbit>=0.2.33
 streamlit>=1.42
 yfinance>=0.2.65
 plotly>=5.24

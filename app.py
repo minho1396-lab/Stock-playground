@@ -32,6 +32,11 @@ from paper_trader import (
 )
 from rate_spread import RateSpread, fetch_rate_spread
 from scan_presentation import add_scan_presentation_columns
+from upbit_paper_trader import (
+    load_account as load_upbit_account,
+    reset_account as reset_upbit_account,
+    run_daily_update as run_upbit_daily_update,
+)
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -498,9 +503,19 @@ def _render_scanner_tab(
         st.caption("텔레그램 전송을 사용하려면 .env에 TELEGRAM_TOKEN과 TELEGRAM_CHAT_ID를 설정하세요.")
 
 
-def _render_paper_dashboard(st: Any) -> None:
+def _render_paper_dashboard(
+    st: Any,
+    *,
+    account_id: str,
+    title: str,
+    start_date_label: str,
+    chart_exchange: str,
+    account_loader: Any,
+    update_runner: Any,
+    reset_runner: Any,
+) -> None:
     try:
-        account = load_account()
+        account = account_loader()
     except RuntimeError as exc:
         LOGGER.exception("가상계좌 상태 읽기 실패")
         st.error(str(exc))
@@ -508,7 +523,10 @@ def _render_paper_dashboard(st: Any) -> None:
 
     history = account["history"]
     holdings = account["holdings"]
-    trades = account["trades"]
+    trades = account.get("closed_trades", account.get("trades", []))
+    trade_logs = account.get("trade_logs", [])
+    crypto_format = chart_exchange == "UPBIT"
+    price_format = "%,.8f원" if crypto_format else "%,d원"
     equity = float(history[-1]["equity"]) if history else float(account["cash"])
     pnl = equity - INITIAL_CAPITAL
     return_pct = pnl / INITIAL_CAPITAL * 100.0
@@ -517,9 +535,9 @@ def _render_paper_dashboard(st: Any) -> None:
     cash_ratio = float(account["cash"]) / equity * 100.0 if equity else 0.0
 
     st.markdown('<div class="section-kicker">MINHOBOT · PAPER ACCOUNT</div>', unsafe_allow_html=True)
-    st.header("MinhoBot 가상투자")
+    st.header(title)
     st.caption(
-        f"가상 매매 전용 · 시작 기준일 2026.12.12 · "
+        f"가상 매매 전용 · 시작 기준일 {start_date_label} · "
         f"마지막 업데이트 {account['last_updated_date'] or '아직 없음'}"
     )
 
@@ -532,7 +550,7 @@ def _render_paper_dashboard(st: Any) -> None:
     )
     kpis[2].metric("승률 / 완료 거래", f"{win_rate:.1f}%", f"{len(trades)}건")
     kpis[3].metric(
-        "보유 종목 / 현금 비중",
+        "현재 홀딩 종목 / 현금 비중",
         f"{len(holdings)}/5",
         f"현금 {cash_ratio:.1f}%",
     )
@@ -606,11 +624,12 @@ def _render_paper_dashboard(st: Any) -> None:
     if holdings:
         holding_rows = []
         for ticker, position in holdings.items():
+            quantity = float(position["shares"])
             buy_cost = (
-                float(position["buy_price"]) * int(position["shares"])
+                float(position["buy_price"]) * quantity
                 + float(position["buy_fee"])
             )
-            marked_value = float(position["current_price"]) * int(position["shares"])
+            marked_value = float(position["current_price"]) * quantity
             holding_rows.append(
                 {
                     "종목명(코드)": f"{position['name']} ({ticker})",
@@ -620,7 +639,10 @@ def _render_paper_dashboard(st: Any) -> None:
                     "평가손익(%)": (marked_value / buy_cost - 1.0) * 100.0,
                     "손절가(-2 ATR)": position["stop_price"],
                     "목표가(+3 ATR)": position["target_price"],
-                    "차트": f"https://www.tradingview.com/chart/?symbol=KRX:{ticker}",
+                    "차트": (
+                        f"https://www.tradingview.com/chart/"
+                        f"?symbol={chart_exchange}:{ticker}"
+                    ),
                 }
             )
         st.dataframe(
@@ -628,11 +650,11 @@ def _render_paper_dashboard(st: Any) -> None:
             width="stretch",
             hide_index=True,
             column_config={
-                "매수가": st.column_config.NumberColumn(format="%,d원"),
-                "현재가": st.column_config.NumberColumn(format="%,d원"),
+                "매수가": st.column_config.NumberColumn(format=price_format),
+                "현재가": st.column_config.NumberColumn(format=price_format),
                 "평가손익(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                "손절가(-2 ATR)": st.column_config.NumberColumn(format="%,d원"),
-                "목표가(+3 ATR)": st.column_config.NumberColumn(format="%,d원"),
+                "손절가(-2 ATR)": st.column_config.NumberColumn(format=price_format),
+                "목표가(+3 ATR)": st.column_config.NumberColumn(format=price_format),
                 "차트": st.column_config.LinkColumn(
                     display_text="열기 ↗", width="small"
                 ),
@@ -663,8 +685,8 @@ def _render_paper_dashboard(st: Any) -> None:
             width="stretch",
             hide_index=True,
             column_config={
-                "매수가": st.column_config.NumberColumn(format="%,d원"),
-                "매도가": st.column_config.NumberColumn(format="%,d원"),
+                "매수가": st.column_config.NumberColumn(format=price_format),
+                "매도가": st.column_config.NumberColumn(format=price_format),
                 "수익률(%)": st.column_config.NumberColumn(format="%+.2f%%"),
                 "실현손익(원)": st.column_config.NumberColumn(format="%+,.0f원"),
             },
@@ -672,12 +694,56 @@ def _render_paper_dashboard(st: Any) -> None:
     else:
         st.caption("청산된 거래가 없습니다.")
 
+    st.subheader("전체 매수·매도 체결 로그")
+    if trade_logs:
+        log_frame = pd.DataFrame(
+            [
+                {
+                    "일시": event["timestamp"],
+                    "구분": event["side"],
+                    "종목명(코드)": f"{event['name']} ({event['ticker']})",
+                    "체결가": event["fill_price"],
+                    "수량": event["quantity"],
+                    "체결금액(원)": event["amount"],
+                    "수수료/세금(원)": event["fee_tax"],
+                    "사유": event["reason"],
+                    "실현손익(원)": event["realized_pnl"],
+                    "수익률(%)": event["return_pct"],
+                }
+                for event in sorted(
+                    trade_logs,
+                    key=lambda item: item["timestamp"],
+                    reverse=True,
+                )
+            ]
+        )
+        st.dataframe(
+            log_frame,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "체결가": st.column_config.NumberColumn(format="%,.8f"),
+                "수량": st.column_config.NumberColumn(format="%,.8f"),
+                "체결금액(원)": st.column_config.NumberColumn(format="%,.0f원"),
+                "수수료/세금(원)": st.column_config.NumberColumn(format="%,.2f원"),
+                "실현손익(원)": st.column_config.NumberColumn(format="%+,.2f원"),
+                "수익률(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+            },
+        )
+    else:
+        st.caption("기록된 매수·매도 체결 로그가 없습니다.")
+
     update_col, reset_col = st.columns(2)
     with update_col:
-        if st.button("오늘 기준 수동 업데이트 실행", type="primary", width="stretch"):
+        if st.button(
+            "수동 업데이트 실행",
+            key=f"manual_update_{account_id}",
+            type="primary",
+            width="stretch",
+        ):
             try:
-                with st.spinner("KRX 데이터 조회 및 가상계좌 업데이트 중..."):
-                    run_daily_update()
+                with st.spinner(f"{title} 업데이트 중..."):
+                    update_runner()
                 st.success("가상계좌 업데이트를 완료했습니다.")
                 st.rerun()
             except Exception as exc:
@@ -686,16 +752,17 @@ def _render_paper_dashboard(st: Any) -> None:
     with reset_col:
         confirmed = st.checkbox(
             "초기화 내용을 확인했습니다",
-            key="confirm_paper_reset",
+            key=f"confirm_reset_{account_id}",
         )
         if st.button(
             "가상계좌 초기화 (1,000만 원)",
+            key=f"reset_paper_{account_id}",
             disabled=not confirmed,
             width="stretch",
         ):
             try:
-                reset_account()
-                st.session_state["confirm_paper_reset"] = False
+                reset_runner()
+                st.session_state[f"confirm_reset_{account_id}"] = False
                 st.success("가상계좌를 초기화했습니다.")
                 st.rerun()
             except Exception as exc:
@@ -864,6 +931,19 @@ def _render_streamlit_app() -> None:
             margin: 0;
             color: #b7c8dc;
             font-size: .98rem;
+        }
+        .hero-message {
+            max-width: 46rem;
+            margin-top: 14px !important;
+            color: #b9d5ff !important;
+            background: linear-gradient(90deg, #7eaaff 0%, #65e0bb 72%);
+            background-clip: text;
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            font-size: clamp(1.2rem, 2.4vw, 1.32rem) !important;
+            font-weight: 800;
+            line-height: 1.5;
+            text-wrap: balance;
         }
         .hero-badge {
             display: inline-flex;
@@ -1320,6 +1400,11 @@ def _render_streamlit_app() -> None:
                 flex-direction: column;
                 gap: 8px;
             }
+            .hero-message {
+                max-width: 100%;
+                font-size: 1.2rem !important;
+                text-wrap: pretty;
+            }
             .hero h1 {
                 font-size: 1.05rem !important;
             }
@@ -1446,7 +1531,7 @@ def _render_streamlit_app() -> None:
                 <h1>Minho Playground</h1>
                 <span class="hero-badge">KRX SWING TERMINAL</span>
               </div>
-              <p>국내 주식 스윙 시그널과 시장 데이터를 한곳에서 확인하세요.</p>
+              <p class="hero-message">주식에 미친놈과 가상봇 놀이터입니다</p>
               <span class="hero-status">Analysis only · No automated orders</span>
             </div>
             <aside class="fng-card" aria-label="CNN Fear and Greed Index">
@@ -1699,8 +1784,12 @@ def _render_streamlit_app() -> None:
         if len(briefing.markets) < 2:
             st.caption("업종 수익률은 조회에 성공한 시장만 반영되었습니다.")
 
-    scanner_tab, paper_tab = st.tabs(
-        ["🔍 스윙 스캐너", "🤖 MinhoBot 가상투자"]
+    scanner_tab, stock_paper_tab, crypto_paper_tab = st.tabs(
+        [
+            "🔍 스윙 스캐너",
+            "🤖 민호봇 가상투자 (한국주식)",
+            "🪙 민호봇 가상투자 (가상화폐)",
+        ]
     )
     with scanner_tab:
         _render_scanner_tab(
@@ -1711,8 +1800,28 @@ def _render_streamlit_app() -> None:
             supply_days,
             rsi_pullback_max,
         )
-    with paper_tab:
-        _render_paper_dashboard(st)
+    with stock_paper_tab:
+        _render_paper_dashboard(
+            st,
+            account_id="krx",
+            title="민호봇 가상투자 (한국주식)",
+            start_date_label="2026.12.12",
+            chart_exchange="KRX",
+            account_loader=load_account,
+            update_runner=run_daily_update,
+            reset_runner=reset_account,
+        )
+    with crypto_paper_tab:
+        _render_paper_dashboard(
+            st,
+            account_id="upbit",
+            title="민호봇 가상투자 (가상화폐)",
+            start_date_label="2026.12.13",
+            chart_exchange="UPBIT",
+            account_loader=load_upbit_account,
+            update_runner=run_upbit_daily_update,
+            reset_runner=reset_upbit_account,
+        )
 
 
 if __name__ == "__main__":

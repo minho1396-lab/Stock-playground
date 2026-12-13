@@ -10,9 +10,11 @@ import tempfile
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Generator
 
 import pandas as pd
+
+from trade_logging import record_trade_event
 
 INITIAL_CAPITAL = 10_000_000
 START_DATE = date(2026, 12, 12)
@@ -30,7 +32,8 @@ def new_account() -> dict[str, Any]:
         "cash": INITIAL_CAPITAL,
         "holdings": {},
         "history": [],
-        "trades": [],
+        "closed_trades": [],
+        "trade_logs": [],
         "last_updated_date": None,
     }
 
@@ -43,10 +46,20 @@ def load_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
         account = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"가상계좌 파일을 읽지 못했습니다: {path}") from exc
-    required = {"initial_capital", "cash", "holdings", "history", "trades", "last_updated_date"}
+    required = {"initial_capital", "cash", "holdings", "history", "last_updated_date"}
     if not isinstance(account, dict) or not required.issubset(account):
         raise RuntimeError(f"가상계좌 파일 형식이 올바르지 않습니다: {path}")
-    if not isinstance(account["holdings"], dict) or not isinstance(account["history"], list) or not isinstance(account["trades"], list):
+    if "closed_trades" not in account:
+        account["closed_trades"] = account.pop("trades", [])
+    else:
+        account.pop("trades", None)
+    account.setdefault("trade_logs", [])
+    if (
+        not isinstance(account["holdings"], dict)
+        or not isinstance(account["history"], list)
+        or not isinstance(account["closed_trades"], list)
+        or not isinstance(account["trade_logs"], list)
+    ):
         raise RuntimeError(f"가상계좌 데이터 구조가 올바르지 않습니다: {path}")
     return account
 
@@ -85,7 +98,7 @@ def _save_account(account: dict[str, Any], data_path: Path) -> None:
 
 
 @contextmanager
-def _account_lock(data_path: Path) -> Iterator[None]:
+def _account_lock(data_path: Path) -> Generator[None, None, None]:
     lock_path = data_path.with_suffix(data_path.suffix + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as lock_file:
@@ -143,7 +156,8 @@ def _close_position(
     net_proceeds = gross_proceeds - sell_fee - tax
     realized_pnl = net_proceeds - buy_cost
     account["cash"] = round(float(account["cash"]) + net_proceeds, 2)
-    account["trades"].append(
+    return_pct = realized_pnl / buy_cost * 100.0
+    account["closed_trades"].append(
         {
             "ticker": ticker,
             "name": position["name"],
@@ -152,10 +166,22 @@ def _close_position(
             "buy_price": position["buy_price"],
             "sell_price": round(price, 2),
             "shares": shares,
-            "return_pct": round(realized_pnl / buy_cost * 100.0, 4),
+            "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
             "reason": reason,
         }
+    )
+    record_trade_event(
+        account,
+        side=reason,
+        ticker=ticker,
+        name=str(position["name"]),
+        price=price,
+        quantity=shares,
+        fee_tax=sell_fee + tax,
+        reason="-2 ATR 손절" if reason == "손절" else "+3 ATR 목표익절",
+        realized_pnl=realized_pnl,
+        return_pct=return_pct,
     )
     del account["holdings"][ticker]
 
@@ -167,9 +193,12 @@ def update_account(
     data_path: str | Path = DEFAULT_DATA_PATH,
 ) -> dict[str, Any]:
     """Apply one close's exits, entries, and equity snapshot exactly once."""
-    parsed_date = (
-        trade_date if isinstance(trade_date, date) else datetime.strptime(trade_date, "%Y%m%d").date()
-    )
+    if isinstance(trade_date, datetime):
+        parsed_date = trade_date.date()
+    elif isinstance(trade_date, date):
+        parsed_date = trade_date
+    else:
+        parsed_date = datetime.strptime(trade_date, "%Y%m%d").date()
     if parsed_date <= START_DATE:
         return load_account(data_path)
     date_key = parsed_date.strftime("%Y%m%d")
@@ -249,6 +278,16 @@ def update_account(
                     "target_price": target_price,
                     "current_price": close_price,
                 }
+                record_trade_event(
+                    account,
+                    side="매수",
+                    ticker=ticker,
+                    name=str(candidate.get("종목명", ticker)),
+                    price=close_price,
+                    quantity=shares,
+                    fee_tax=buy_fee,
+                    reason="스캔 통과 진입",
+                )
 
         equity = float(account["cash"]) + sum(
             float(position["current_price"]) * int(position["shares"])
