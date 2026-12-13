@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = "Stop"
@@ -187,9 +187,9 @@ $remoteScript | & $ssh -T `
     -o "StrictHostKeyChecking=accept-new" `
     -o "BatchMode=yes" `
     -i $keyPath `
-    "ubuntu@52.79.147.36" "bash -s"
+    "ubuntu@52.79.142.80" "bash -s"
 if ($LASTEXITCODE -ne 0) {
     throw "Lightsail deployment failed with exit code $LASTEXITCODE."
 }
 
-Write-Output "Deployment complete: http://52.79.147.36:8501"
+Write-Output "Deployment complete: http://52.79.142.80:8501"
