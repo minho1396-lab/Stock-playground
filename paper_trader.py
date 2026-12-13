@@ -1,0 +1,305 @@
+"""Persistent, long-only paper trading for MinhoBot."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import tempfile
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Iterator
+
+import pandas as pd
+
+INITIAL_CAPITAL = 10_000_000
+START_DATE = date(2026, 12, 12)
+MAX_HOLDINGS = 5
+BUY_FEE_RATE = 0.00015
+SELL_FEE_RATE = 0.00015
+SELL_TAX_RATE = 0.0018
+DEFAULT_DATA_PATH = Path(__file__).parent / "data" / "minhobot_paper.json"
+LOGGER = logging.getLogger(__name__)
+
+
+def new_account() -> dict[str, Any]:
+    return {
+        "initial_capital": INITIAL_CAPITAL,
+        "cash": INITIAL_CAPITAL,
+        "holdings": {},
+        "history": [],
+        "trades": [],
+        "last_updated_date": None,
+    }
+
+
+def load_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
+    path = Path(data_path)
+    if not path.exists():
+        return new_account()
+    try:
+        account = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"가상계좌 파일을 읽지 못했습니다: {path}") from exc
+    required = {"initial_capital", "cash", "holdings", "history", "trades", "last_updated_date"}
+    if not isinstance(account, dict) or not required.issubset(account):
+        raise RuntimeError(f"가상계좌 파일 형식이 올바르지 않습니다: {path}")
+    if not isinstance(account["holdings"], dict) or not isinstance(account["history"], list) or not isinstance(account["trades"], list):
+        raise RuntimeError(f"가상계좌 데이터 구조가 올바르지 않습니다: {path}")
+    return account
+
+
+def reset_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
+    path = Path(data_path)
+    with _account_lock(path):
+        account = new_account()
+        _save_account(account, path)
+        return account
+
+
+def _save_account(account: dict[str, Any], data_path: Path) -> None:
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=data_path.parent,
+            prefix=f".{data_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temp_file:
+            temp_path = temp_file.name
+            json.dump(account, temp_file, ensure_ascii=False, indent=2)
+            temp_file.write("\n")
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, data_path)
+    except OSError as exc:
+        raise RuntimeError(f"가상계좌 파일을 저장하지 못했습니다: {data_path}") from exc
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+@contextmanager
+def _account_lock(data_path: Path) -> Iterator[None]:
+    lock_path = data_path.with_suffix(data_path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            if lock_file.read(1) == b"":
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _ohlc_for_day(api: Any, ticker: str, trade_day: str) -> dict[str, float]:
+    frame = api.get_market_ohlcv(trade_day, trade_day, ticker)
+    if frame is None or frame.empty:
+        raise RuntimeError(f"{ticker} {trade_day} 일봉 데이터를 찾지 못했습니다.")
+    row = frame.iloc[-1]
+    try:
+        values = {key: float(row[key]) for key in ("시가", "고가", "저가", "종가")}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"{ticker} {trade_day} 일봉 데이터 형식이 올바르지 않습니다.") from exc
+    if not all(math.isfinite(value) and value > 0 for value in values.values()):
+        raise RuntimeError(f"{ticker} {trade_day} 일봉 가격이 유효하지 않습니다.")
+    return values
+
+
+def _close_position(
+    account: dict[str, Any],
+    ticker: str,
+    position: dict[str, Any],
+    trade_date: str,
+    price: float,
+    reason: str,
+) -> None:
+    shares = int(position["shares"])
+    buy_cost = float(position["buy_price"]) * shares + float(position["buy_fee"])
+    gross_proceeds = price * shares
+    sell_fee = gross_proceeds * SELL_FEE_RATE
+    tax = gross_proceeds * SELL_TAX_RATE
+    net_proceeds = gross_proceeds - sell_fee - tax
+    realized_pnl = net_proceeds - buy_cost
+    account["cash"] = round(float(account["cash"]) + net_proceeds, 2)
+    account["trades"].append(
+        {
+            "ticker": ticker,
+            "name": position["name"],
+            "buy_date": position["buy_date"],
+            "sell_date": trade_date,
+            "buy_price": position["buy_price"],
+            "sell_price": round(price, 2),
+            "shares": shares,
+            "return_pct": round(realized_pnl / buy_cost * 100.0, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "reason": reason,
+        }
+    )
+    del account["holdings"][ticker]
+
+
+def update_account(
+    trade_date: str | date,
+    candidates: pd.DataFrame,
+    api: Any,
+    data_path: str | Path = DEFAULT_DATA_PATH,
+) -> dict[str, Any]:
+    """Apply one close's exits, entries, and equity snapshot exactly once."""
+    parsed_date = (
+        trade_date if isinstance(trade_date, date) else datetime.strptime(trade_date, "%Y%m%d").date()
+    )
+    if parsed_date <= START_DATE:
+        return load_account(data_path)
+    date_key = parsed_date.strftime("%Y%m%d")
+    path = Path(data_path)
+
+    with _account_lock(path):
+        account = load_account(path)
+        last_date = account["last_updated_date"]
+        if last_date == date_key:
+            LOGGER.info("가상계좌 %s 업데이트가 이미 완료되어 생략합니다.", date_key)
+            return account
+        if last_date and date_key < last_date:
+            raise ValueError(f"가상계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요.")
+
+        for ticker, position in list(account["holdings"].items()):
+            prices = _ohlc_for_day(api, ticker, date_key)
+            low_hit = prices["저가"] <= float(position["stop_price"])
+            target_hit = prices["고가"] >= float(position["target_price"])
+            if low_hit:
+                fill_price = (
+                    prices["시가"]
+                    if prices["시가"] < float(position["stop_price"])
+                    else float(position["stop_price"])
+                )
+                _close_position(account, ticker, position, date_key, fill_price, "손절")
+            elif target_hit:
+                fill_price = (
+                    prices["시가"]
+                    if prices["시가"] > float(position["target_price"])
+                    else float(position["target_price"])
+                )
+                _close_position(account, ticker, position, date_key, fill_price, "목표익절")
+            else:
+                position["current_price"] = prices["종가"]
+
+        if not candidates.empty:
+            sorted_candidates = candidates.copy()
+            if "외인(억)" in sorted_candidates:
+                sorted_candidates = sorted_candidates.sort_values(
+                    "외인(억)", ascending=False, kind="stable"
+                )
+            for _, candidate in sorted_candidates.iterrows():
+                if len(account["holdings"]) >= MAX_HOLDINGS:
+                    break
+                ticker = str(candidate["티커"]).zfill(6)
+                if ticker in account["holdings"]:
+                    continue
+                close_price = float(candidate["현재가"])
+                stop_price = float(candidate["추천손절(-2ATR)"])
+                target_price = float(candidate["1차익절(+3ATR)"])
+                if not all(
+                    math.isfinite(value) and value > 0
+                    for value in (close_price, stop_price, target_price)
+                ) or not stop_price < close_price < target_price:
+                    LOGGER.warning("%s: 유효하지 않은 진입 가격으로 매수를 건너뜁니다.", ticker)
+                    continue
+
+                slots_left = MAX_HOLDINGS - len(account["holdings"])
+                allocation = min(
+                    float(account["cash"]) / slots_left,
+                    INITIAL_CAPITAL * 0.2,
+                )
+                shares = math.floor(allocation / (close_price * (1.0 + BUY_FEE_RATE)))
+                if shares < 1:
+                    continue
+                notional = close_price * shares
+                buy_fee = notional * BUY_FEE_RATE
+                account["cash"] = round(float(account["cash"]) - notional - buy_fee, 2)
+                account["holdings"][ticker] = {
+                    "ticker": ticker,
+                    "name": str(candidate.get("종목명", ticker)),
+                    "buy_date": date_key,
+                    "buy_price": close_price,
+                    "shares": shares,
+                    "buy_fee": round(buy_fee, 2),
+                    "stop_price": stop_price,
+                    "target_price": target_price,
+                    "current_price": close_price,
+                }
+
+        equity = float(account["cash"]) + sum(
+            float(position["current_price"]) * int(position["shares"])
+            for position in account["holdings"].values()
+        )
+        initial_capital = float(account["initial_capital"])
+        account["history"].append(
+            {
+                "date": date_key,
+                "equity": round(equity, 2),
+                "return_pct": round((equity / initial_capital - 1.0) * 100.0, 4),
+            }
+        )
+        account["last_updated_date"] = date_key
+        _save_account(account, path)
+        return account
+
+
+def run_daily_update(
+    trade_date: str | None = None,
+    data_path: str | Path = DEFAULT_DATA_PATH,
+) -> dict[str, Any]:
+    """Load local KRX credentials, scan candidates, and apply the daily update."""
+    from dotenv import load_dotenv
+
+    from kr_swing_scanner import (
+        ScannerConfig,
+        _get_stock_api,
+        _require_krx_credentials,
+        get_recent_business_day,
+        run_scanner,
+    )
+
+    load_dotenv(Path(__file__).with_name(".env"), override=True)
+    _require_krx_credentials()
+    api = _get_stock_api()
+    effective_date = trade_date or get_recent_business_day(api)
+    parsed_date = datetime.strptime(effective_date, "%Y%m%d").date()
+    if parsed_date <= START_DATE:
+        LOGGER.info(
+            "가상투자 시작일(%s) 이전이므로 업데이트를 생략합니다.",
+            START_DATE.isoformat(),
+        )
+        return load_account(data_path)
+    account = load_account(data_path)
+    if account["last_updated_date"] == effective_date:
+        LOGGER.info("가상계좌 %s 업데이트가 이미 완료되어 스캔을 생략합니다.", effective_date)
+        return account
+    candidates = run_scanner(
+        ScannerConfig.from_environment(),
+        end_date=effective_date,
+        send_alert=False,
+    )
+    return update_account(effective_date, candidates, api, data_path)

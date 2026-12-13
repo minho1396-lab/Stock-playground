@@ -1,0 +1,142 @@
+import json
+
+import pandas as pd
+import pytest
+
+from paper_trader import INITIAL_CAPITAL, load_account, update_account
+
+TRADE_DATE = "20261214"
+
+
+class FakeStockApi:
+    def __init__(self, daily_bars):
+        self.daily_bars = daily_bars
+        self.calls = []
+
+    def get_market_ohlcv(self, start_date, end_date, ticker):
+        self.calls.append((start_date, end_date, ticker))
+        bar = self.daily_bars[ticker]
+        return pd.DataFrame([bar], index=pd.to_datetime([start_date]))
+
+
+def candidate(ticker="005930"):
+    return pd.DataFrame(
+        [
+            {
+                "티커": ticker,
+                "종목명": "테스트",
+                "현재가": 1000,
+                "추천손절(-2ATR)": 980,
+                "1차익절(+3ATR)": 1030,
+                "외인(억)": 10,
+            }
+        ]
+    )
+
+
+def bar(opening=1000, high=1010, low=990, close=1000):
+    return {"시가": opening, "고가": high, "저가": low, "종가": close}
+
+
+def test_entry_respects_cap_and_records_first_snapshot(tmp_path):
+    path = tmp_path / "minhobot_paper.json"
+
+    account = update_account(TRADE_DATE, candidate(), FakeStockApi({}), path)
+
+    holding = account["holdings"]["005930"]
+    assert 0 < holding["shares"] * holding["buy_price"] <= INITIAL_CAPITAL * 0.2
+    assert holding["buy_date"] == TRADE_DATE
+    assert account["cash"] < INITIAL_CAPITAL
+    assert account["history"][-1]["date"] == TRADE_DATE
+    assert json.loads(path.read_text(encoding="utf-8"))["last_updated_date"] == TRADE_DATE
+
+
+@pytest.mark.parametrize(
+    ("daily_bar", "expected_price", "expected_reason"),
+    [
+        (bar(opening=985, high=1000, low=970), 980, "손절"),
+        (bar(opening=1000, high=1040, low=990), 1030, "목표익절"),
+        (bar(opening=950, high=1000, low=940), 950, "손절"),
+        (bar(opening=1000, high=1040, low=970), 980, "손절"),
+    ],
+)
+def test_stop_target_gap_and_same_day_priority(
+    tmp_path, daily_bar, expected_price, expected_reason
+):
+    path = tmp_path / "paper.json"
+    initial = update_account(TRADE_DATE, candidate(), FakeStockApi({}), path)
+    initial_shares = initial["holdings"]["005930"]["shares"]
+
+    closed = update_account(
+        "20261215",
+        pd.DataFrame(),
+        FakeStockApi({"005930": daily_bar}),
+        path,
+    )
+
+    trade = closed["trades"][-1]
+    assert "005930" not in closed["holdings"]
+    assert trade["sell_price"] == expected_price
+    assert trade["reason"] == expected_reason
+    assert trade["shares"] == initial_shares
+
+
+def test_same_date_update_is_idempotent(tmp_path):
+    path = tmp_path / "paper.json"
+    first = update_account(TRADE_DATE, candidate(), FakeStockApi({}), path)
+    unchanged = update_account(
+        TRADE_DATE,
+        candidate("000660"),
+        FakeStockApi({"005930": bar()}),
+        path,
+    )
+
+    assert unchanged == first
+    assert "000660" not in unchanged["holdings"]
+    assert len(unchanged["history"]) == 1
+    assert load_account(path) == first
+
+
+@pytest.mark.parametrize("trade_date", ["20261211", "20261212"])
+def test_updates_before_first_eligible_day_do_not_create_records(tmp_path, trade_date):
+    path = tmp_path / "paper.json"
+
+    account = update_account(
+        trade_date,
+        candidate(),
+        FakeStockApi({}),
+        path,
+    )
+
+    assert account["cash"] == INITIAL_CAPITAL
+    assert account["history"] == []
+    assert not path.exists()
+
+
+def test_only_five_top_foreign_flow_candidates_are_bought(tmp_path):
+    rows = candidate().to_dict("records")
+    rows[0]["티커"] = "000001"
+    rows[0]["외인(억)"] = 1
+    for ticker, foreign in (("000002", 2), ("000003", 3), ("000004", 4), ("000005", 5), ("000006", 6)):
+        rows.append(
+            {
+                **rows[0],
+                "티커": ticker,
+                "외인(억)": foreign,
+            }
+        )
+
+    account = update_account(
+        TRADE_DATE,
+        pd.DataFrame(rows),
+        FakeStockApi({}),
+        tmp_path / "paper.json",
+    )
+
+    assert set(account["holdings"]) == {
+        "000002",
+        "000003",
+        "000004",
+        "000005",
+        "000006",
+    }

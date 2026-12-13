@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 *.log
 *.pem
+data/minhobot_paper.json
+data/minhobot_paper.json.lock

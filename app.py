@@ -5,12 +5,14 @@ import os
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import plotly.graph_objects as go
 import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
+from plotly.subplots import make_subplots
 
 from ai_decider import should_execute
 from kr_swing_scanner import (
@@ -22,6 +24,12 @@ from kr_swing_scanner import (
 )
 from market_briefing import MarketBriefing, fetch_market_briefing
 from models import OrderResult, WebhookEvent
+from paper_trader import (
+    INITIAL_CAPITAL,
+    load_account,
+    reset_account,
+    run_daily_update,
+)
 from rate_spread import RateSpread, fetch_rate_spread
 from scan_presentation import add_scan_presentation_columns
 
@@ -314,6 +322,385 @@ def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
         uirevision="rate-spread",
     )
     return figure
+
+
+def _render_scanner_tab(
+    st: Any,
+    scan_date: date,
+    min_market_cap_eok: int,
+    min_trade_value_eok: int,
+    supply_days: int,
+    rsi_pullback_max: int,
+) -> None:
+    if st.button("[스캔 시작]", type="primary", width="stretch"):
+        st.session_state["scan_complete"] = False
+        try:
+            config = replace(
+                ScannerConfig.from_environment(),
+                min_market_cap=int(min_market_cap_eok * 100_000_000),
+                min_trade_value=int(min_trade_value_eok * 100_000_000),
+                supply_days=supply_days,
+                rsi_pullback_max=float(rsi_pullback_max),
+            )
+            end_date = scan_date.strftime("%Y%m%d")
+            with st.spinner("PyKRX 데이터 조회 및 종목 분석 중입니다..."):
+                results = run_scanner(config, end_date=end_date, send_alert=False)
+            st.session_state["scan_results"] = add_scan_presentation_columns(results)
+            st.session_state["scan_date"] = end_date
+            st.session_state["scan_complete"] = True
+        except Exception as exc:
+            LOGGER.exception("Streamlit 스윙 검색 실패")
+            st.error(f"스캔을 완료하지 못했습니다: {exc}")
+
+    if not st.session_state.get("scan_complete"):
+        st.info("스윙 후보를 확인하려면 스캔을 실행하세요.")
+        return
+
+    results = add_scan_presentation_columns(st.session_state["scan_results"])
+    st.session_state["scan_results"] = results
+    scanned_date = st.session_state["scan_date"]
+    st.markdown('<div class="section-kicker">SCAN RESULTS</div>', unsafe_allow_html=True)
+    st.header(f"{scanned_date} 검색 결과")
+    if results.empty:
+        st.info("조건에 맞는 종목이 없습니다. 검색 기준을 조정해 다시 시도해 보세요.")
+        return
+
+    st.metric("후보 종목", f"{len(results)}개")
+    view_mode = st.radio(
+        "결과 보기",
+        ("카드 보기(모바일 추천)", "표 보기(PC)"),
+        horizontal=True,
+        key=f"result_view_{scanned_date}",
+    )
+    display_columns = [
+        "종목명",
+        "티커",
+        "현재가",
+        "RSI14",
+        "외인(억)",
+        "기관(억)",
+        "추천손절(-2ATR)",
+        "1차익절(+3ATR)",
+        "추천 사유",
+        "차트",
+    ]
+    if "등락률(%)" in results.columns:
+        display_columns.insert(3, "등락률(%)")
+
+    if view_mode.startswith("카드"):
+        for _, row in results.iterrows():
+            name = html.escape(str(row.get("종목명", "")))
+            ticker = html.escape(str(row.get("티커", "")).zfill(6))
+            close = float(row["현재가"])
+            rsi = float(row["RSI14"])
+            foreign = float(row["외인(억)"])
+            institution = float(row["기관(억)"])
+            change_pct = float(row["등락률(%)"]) if "등락률(%)" in results else 0.0
+            change_class = (
+                "flow-positive"
+                if change_pct > 0
+                else "flow-negative"
+                if change_pct < 0
+                else "flow-neutral"
+            )
+            reason = html.escape(str(row["추천 사유"]))
+            chart_url = html.escape(str(row["차트"]), quote=True)
+            st.markdown(
+                f"""
+                <article class="scan-card">
+                  <div><strong>{name}</strong> <span>{ticker}</span></div>
+                  <div class="scan-card-grid">
+                    <div>현재가<br><strong>{close:,.0f}원</strong></div>
+                    <div>등락률<br><strong class="{change_class}">{change_pct:+.2f}%</strong></div>
+                    <div>RSI14<br><strong>{rsi:.1f}</strong></div>
+                    <div>외인 / 기관<br><strong>{foreign:+,.0f}억 / {institution:+,.0f}억</strong></div>
+                  </div>
+                  <div>{reason}</div>
+                  <a href="{chart_url}" target="_blank" rel="noopener noreferrer">트레이딩뷰 차트 열기 ↗</a>
+                </article>
+                """,
+                unsafe_allow_html=True,
+            )
+    else:
+        display_results = results.loc[:, display_columns].style.map(
+            _signed_number_style,
+            subset=["외인(억)", "기관(억)"]
+            + (["등락률(%)"] if "등락률(%)" in results else []),
+        )
+        table_column_config = {
+            "종목명": st.column_config.TextColumn("종목명", width="medium"),
+            "티커": st.column_config.TextColumn("코드", width="small"),
+            "현재가": st.column_config.NumberColumn(
+                "현재가", format="%,d원", width="small"
+            ),
+            "RSI14": st.column_config.NumberColumn(
+                "RSI14", format="%.1f", width="small"
+            ),
+            "외인(억)": st.column_config.NumberColumn(
+                "외인 수급", format="%+,.0f억", width="small"
+            ),
+            "기관(억)": st.column_config.NumberColumn(
+                "기관 수급", format="%+,.0f억", width="small"
+            ),
+            "추천손절(-2ATR)": st.column_config.NumberColumn(
+                "손절가", format="%,d원", width="small"
+            ),
+            "1차익절(+3ATR)": st.column_config.NumberColumn(
+                "목표가", format="%,d원", width="small"
+            ),
+            "추천 사유": st.column_config.TextColumn(
+                "추천 사유",
+                width="large",
+                help="수급, RSI 구간, 현재가 대비 목표·손절 손익비를 요약합니다.",
+            ),
+            "차트": st.column_config.LinkColumn(
+                "차트",
+                display_text="열기 ↗",
+                width="small",
+                help="TradingView에서 해당 종목 차트를 새 탭으로 엽니다.",
+            ),
+        }
+        if "등락률(%)" in results:
+            table_column_config["등락률(%)"] = st.column_config.NumberColumn(
+                "등락률", format="%+.2f%%", width="small"
+            )
+        st.dataframe(
+            display_results,
+            width="stretch",
+            hide_index=True,
+            column_config=table_column_config,
+        )
+
+    telegram_config = ScannerConfig.from_environment()
+    telegram_col, csv_col = st.columns(2)
+    with telegram_col:
+        if st.button(
+            "[텔레그램으로 전송]",
+            disabled=not telegram_config.telegram_enabled,
+            width="stretch",
+        ):
+            try:
+                send_telegram(_format_alert(scanned_date, results), telegram_config)
+                st.success("텔레그램으로 검색 결과를 전송했습니다.")
+            except (requests.RequestException, RuntimeError, ValueError) as exc:
+                LOGGER.exception("텔레그램 알림 전송 실패")
+                st.error(f"텔레그램 전송에 실패했습니다: {exc}")
+    with csv_col:
+        csv_data = results.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "[CSV 다운로드]",
+            data=csv_data,
+            file_name=f"minho_playground_swing_scan_{scanned_date}.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+    if not telegram_config.telegram_enabled:
+        st.caption("텔레그램 전송을 사용하려면 .env에 TELEGRAM_TOKEN과 TELEGRAM_CHAT_ID를 설정하세요.")
+
+
+def _render_paper_dashboard(st: Any) -> None:
+    try:
+        account = load_account()
+    except RuntimeError as exc:
+        LOGGER.exception("가상계좌 상태 읽기 실패")
+        st.error(str(exc))
+        return
+
+    history = account["history"]
+    holdings = account["holdings"]
+    trades = account["trades"]
+    equity = float(history[-1]["equity"]) if history else float(account["cash"])
+    pnl = equity - INITIAL_CAPITAL
+    return_pct = pnl / INITIAL_CAPITAL * 100.0
+    winning_trades = sum(float(trade["realized_pnl"]) > 0 for trade in trades)
+    win_rate = winning_trades / len(trades) * 100.0 if trades else 0.0
+    cash_ratio = float(account["cash"]) / equity * 100.0 if equity else 0.0
+
+    st.markdown('<div class="section-kicker">MINHOBOT · PAPER ACCOUNT</div>', unsafe_allow_html=True)
+    st.header("MinhoBot 가상투자")
+    st.caption(
+        f"가상 매매 전용 · 시작 기준일 2026.12.12 · "
+        f"마지막 업데이트 {account['last_updated_date'] or '아직 없음'}"
+    )
+
+    kpis = st.columns(4)
+    kpis[0].metric("총 평가자산(원)", f"{equity:,.0f}")
+    kpis[1].metric(
+        "누적 수익률 / 손익",
+        f"{return_pct:+.2f}%",
+        delta=f"{pnl:+,.0f}원",
+    )
+    kpis[2].metric("승률 / 완료 거래", f"{win_rate:.1f}%", f"{len(trades)}건")
+    kpis[3].metric(
+        "보유 종목 / 현금 비중",
+        f"{len(holdings)}/5",
+        f"현금 {cash_ratio:.1f}%",
+    )
+
+    st.subheader("수익률 및 평가자산")
+    if history:
+        frame = pd.DataFrame(history)
+        frame["date"] = pd.to_datetime(frame["date"], format="%Y%m%d")
+        figure = make_subplots(specs=[[{"secondary_y": True}]])
+        figure.add_trace(
+            go.Scatter(
+                x=frame["date"],
+                y=frame["return_pct"],
+                name="누적 수익률",
+                mode="lines",
+                line={"color": "#2962FF", "width": 2},
+                fill="tozeroy",
+                fillcolor="rgba(41,98,255,.12)",
+                hovertemplate="%{x|%Y-%m-%d}<br>수익률 %{y:.2f}%<extra></extra>",
+            ),
+            secondary_y=False,
+        )
+        figure.add_trace(
+            go.Scatter(
+                x=frame["date"],
+                y=frame["equity"],
+                name="총 평가자산",
+                mode="lines",
+                line={"color": "#089981", "width": 2},
+                hovertemplate="%{x|%Y-%m-%d}<br>평가자산 %{y:,.0f}원<extra></extra>",
+            ),
+            secondary_y=True,
+        )
+        figure.add_hline(
+            y=INITIAL_CAPITAL,
+            line_dash="dot",
+            line_color="#787B86",
+            secondary_y=True,
+        )
+        figure.update_layout(
+            height=320,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font={"color": "#D1D4DC"},
+            legend={"orientation": "h", "y": 1.12, "x": 0},
+            margin={"l": 10, "r": 10, "t": 30, "b": 20},
+            hovermode="x unified",
+        )
+        figure.update_xaxes(gridcolor="#2A2E39")
+        figure.update_yaxes(
+            title_text="수익률(%)",
+            gridcolor="#2A2E39",
+            zerolinecolor="#2A2E39",
+            secondary_y=False,
+        )
+        figure.update_yaxes(
+            title_text="평가자산(원)",
+            gridcolor="#2A2E39",
+            secondary_y=True,
+        )
+        st.plotly_chart(
+            figure,
+            width="stretch",
+            config={"displayModeBar": False, "responsive": True},
+        )
+        st.caption("점선은 초기자본 1,000만 원 기준입니다.")
+    else:
+        st.info("첫 거래일 장 마감 후 자동 기록됩니다.")
+
+    st.subheader("현재 보유 종목")
+    if holdings:
+        holding_rows = []
+        for ticker, position in holdings.items():
+            buy_cost = (
+                float(position["buy_price"]) * int(position["shares"])
+                + float(position["buy_fee"])
+            )
+            marked_value = float(position["current_price"]) * int(position["shares"])
+            holding_rows.append(
+                {
+                    "종목명(코드)": f"{position['name']} ({ticker})",
+                    "매수일": position["buy_date"],
+                    "매수가": position["buy_price"],
+                    "현재가": position["current_price"],
+                    "평가손익(%)": (marked_value / buy_cost - 1.0) * 100.0,
+                    "손절가(-2 ATR)": position["stop_price"],
+                    "목표가(+3 ATR)": position["target_price"],
+                    "차트": f"https://www.tradingview.com/chart/?symbol=KRX:{ticker}",
+                }
+            )
+        st.dataframe(
+            pd.DataFrame(holding_rows),
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "매수가": st.column_config.NumberColumn(format="%,d원"),
+                "현재가": st.column_config.NumberColumn(format="%,d원"),
+                "평가손익(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                "손절가(-2 ATR)": st.column_config.NumberColumn(format="%,d원"),
+                "목표가(+3 ATR)": st.column_config.NumberColumn(format="%,d원"),
+                "차트": st.column_config.LinkColumn(
+                    display_text="열기 ↗", width="small"
+                ),
+            },
+        )
+    else:
+        st.caption("현재 보유 종목이 없습니다.")
+
+    st.subheader("완료된 거래 내역")
+    if trades:
+        trade_frame = pd.DataFrame(
+            [
+                {
+                    "매수일": trade["buy_date"],
+                    "매도일": trade["sell_date"],
+                    "종목명": f"{trade['name']} ({trade['ticker']})",
+                    "매수가": trade["buy_price"],
+                    "매도가": trade["sell_price"],
+                    "수익률(%)": trade["return_pct"],
+                    "실현손익(원)": trade["realized_pnl"],
+                    "청산사유": trade["reason"],
+                }
+                for trade in reversed(trades)
+            ]
+        )
+        st.dataframe(
+            trade_frame,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "매수가": st.column_config.NumberColumn(format="%,d원"),
+                "매도가": st.column_config.NumberColumn(format="%,d원"),
+                "수익률(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                "실현손익(원)": st.column_config.NumberColumn(format="%+,.0f원"),
+            },
+        )
+    else:
+        st.caption("청산된 거래가 없습니다.")
+
+    update_col, reset_col = st.columns(2)
+    with update_col:
+        if st.button("오늘 기준 수동 업데이트 실행", type="primary", width="stretch"):
+            try:
+                with st.spinner("KRX 데이터 조회 및 가상계좌 업데이트 중..."):
+                    run_daily_update()
+                st.success("가상계좌 업데이트를 완료했습니다.")
+                st.rerun()
+            except Exception as exc:
+                LOGGER.exception("수동 가상계좌 업데이트 실패")
+                st.error(f"가상계좌 업데이트에 실패했습니다: {exc}")
+    with reset_col:
+        confirmed = st.checkbox(
+            "초기화 내용을 확인했습니다",
+            key="confirm_paper_reset",
+        )
+        if st.button(
+            "가상계좌 초기화 (1,000만 원)",
+            disabled=not confirmed,
+            width="stretch",
+        ):
+            try:
+                reset_account()
+                st.session_state["confirm_paper_reset"] = False
+                st.success("가상계좌를 초기화했습니다.")
+                st.rerun()
+            except Exception as exc:
+                LOGGER.exception("가상계좌 초기화 실패")
+                st.error(f"가상계좌 초기화에 실패했습니다: {exc}")
 
 
 def _render_streamlit_app() -> None:
@@ -1312,170 +1699,20 @@ def _render_streamlit_app() -> None:
         if len(briefing.markets) < 2:
             st.caption("업종 수익률은 조회에 성공한 시장만 반영되었습니다.")
 
-    if st.button("[스캔 시작]", type="primary", width="stretch"):
-        st.session_state["scan_complete"] = False
-        try:
-            config = replace(
-                ScannerConfig.from_environment(),
-                min_market_cap=int(min_market_cap_eok * 100_000_000),
-                min_trade_value=int(min_trade_value_eok * 100_000_000),
-                supply_days=supply_days,
-                rsi_pullback_max=float(rsi_pullback_max),
-            )
-            end_date = scan_date.strftime("%Y%m%d")
-            with st.spinner("PyKRX 데이터 조회 및 종목 분석 중입니다..."):
-                results = run_scanner(config, end_date=end_date, send_alert=False)
-            results = add_scan_presentation_columns(results)
-            st.session_state["scan_results"] = results
-            st.session_state["scan_date"] = end_date
-            st.session_state["scan_complete"] = True
-        except Exception as exc:
-            LOGGER.exception("Streamlit 스윙 검색 실패")
-            st.error(f"스캔을 완료하지 못했습니다: {exc}")
-
-    if not st.session_state.get("scan_complete"):
-        return
-
-    results = add_scan_presentation_columns(st.session_state["scan_results"])
-    st.session_state["scan_results"] = results
-    scanned_date = st.session_state["scan_date"]
-    st.markdown('<div class="section-kicker">SCAN RESULTS</div>', unsafe_allow_html=True)
-    st.header(f"{scanned_date} 검색 결과")
-    if results.empty:
-        st.info("조건에 맞는 종목이 없습니다. 검색 기준을 조정해 다시 시도해 보세요.")
-        return
-
-    st.metric("후보 종목", f"{len(results)}개")
-    view_mode = st.radio(
-        "결과 보기",
-        ("카드 보기(모바일 추천)", "표 보기(PC)"),
-        horizontal=True,
-        key=f"result_view_{scanned_date}",
+    scanner_tab, paper_tab = st.tabs(
+        ["🔍 스윙 스캐너", "🤖 MinhoBot 가상투자"]
     )
-
-    display_columns = [
-        "종목명",
-        "티커",
-        "현재가",
-        "RSI14",
-        "외인(억)",
-        "기관(억)",
-        "추천손절(-2ATR)",
-        "1차익절(+3ATR)",
-        "추천 사유",
-        "차트",
-    ]
-    if "등락률(%)" in results.columns:
-        display_columns.insert(3, "등락률(%)")
-
-    if view_mode.startswith("카드"):
-        for _, row in results.iterrows():
-            name = html.escape(str(row.get("종목명", "")))
-            ticker = html.escape(str(row.get("티커", "")).zfill(6))
-            close = float(row["현재가"])
-            rsi = float(row["RSI14"])
-            foreign = float(row["외인(억)"])
-            institution = float(row["기관(억)"])
-            change_pct = float(row["등락률(%)"]) if "등락률(%)" in results else 0.0
-            change_class = (
-                "flow-positive"
-                if change_pct > 0
-                else "flow-negative"
-                if change_pct < 0
-                else "flow-neutral"
-            )
-            reason = html.escape(str(row["추천 사유"]))
-            chart_url = html.escape(str(row["차트"]), quote=True)
-            st.markdown(
-                f"""
-                <article class="scan-card">
-                  <div><strong>{name}</strong> <span>{ticker}</span></div>
-                  <div class="scan-card-grid">
-                    <div>현재가<br><strong>{close:,.0f}원</strong></div>
-                    <div>등락률<br><strong class="{change_class}">{change_pct:+.2f}%</strong></div>
-                    <div>RSI14<br><strong>{rsi:.1f}</strong></div>
-                    <div>외인 / 기관<br><strong>{foreign:+,.0f}억 / {institution:+,.0f}억</strong></div>
-                  </div>
-                  <div>{reason}</div>
-                  <a href="{chart_url}" target="_blank" rel="noopener noreferrer">트레이딩뷰 차트 열기 ↗</a>
-                </article>
-                """,
-                unsafe_allow_html=True,
-            )
-    else:
-        display_results = results.loc[:, display_columns].style.map(
-            _signed_number_style,
-            subset=["외인(억)", "기관(억)"]
-            + (["등락률(%)"] if "등락률(%)" in results else []),
+    with scanner_tab:
+        _render_scanner_tab(
+            st,
+            scan_date,
+            min_market_cap_eok,
+            min_trade_value_eok,
+            supply_days,
+            rsi_pullback_max,
         )
-        table_column_config = {
-            "종목명": st.column_config.TextColumn("종목명", width="medium"),
-            "티커": st.column_config.TextColumn("코드", width="small"),
-            "현재가": st.column_config.NumberColumn(
-                "현재가", format="%,d원", width="small"
-            ),
-            "RSI14": st.column_config.NumberColumn(
-                "RSI14", format="%.1f", width="small"
-            ),
-            "외인(억)": st.column_config.NumberColumn(
-                "외인 수급", format="%+,.0f억", width="small"
-            ),
-            "기관(억)": st.column_config.NumberColumn(
-                "기관 수급", format="%+,.0f억", width="small"
-            ),
-            "추천손절(-2ATR)": st.column_config.NumberColumn(
-                "손절가", format="%,d원", width="small"
-            ),
-            "1차익절(+3ATR)": st.column_config.NumberColumn(
-                "목표가", format="%,d원", width="small"
-            ),
-            "추천 사유": st.column_config.TextColumn(
-                "추천 사유",
-                width="large",
-                help="수급, RSI 구간, 현재가 대비 목표·손절 손익비를 요약합니다.",
-            ),
-            "차트": st.column_config.LinkColumn(
-                "차트",
-                display_text="열기 ↗",
-                width="small",
-                help="TradingView에서 해당 종목 차트를 새 탭으로 엽니다.",
-            ),
-        }
-        if "등락률(%)" in results:
-            table_column_config["등락률(%)"] = st.column_config.NumberColumn(
-                "등락률", format="%+.2f%%", width="small"
-            )
-        st.dataframe(
-            display_results,
-            width="stretch",
-            hide_index=True,
-            column_config=table_column_config,
-        )
-    telegram_config = ScannerConfig.from_environment()
-    telegram_col, csv_col = st.columns(2)
-    with telegram_col:
-        if st.button(
-            "[텔레그램으로 전송]",
-            disabled=not telegram_config.telegram_enabled,
-            width="stretch",
-        ):
-            try:
-                send_telegram(_format_alert(scanned_date, results), telegram_config)
-                st.success("텔레그램으로 검색 결과를 전송했습니다.")
-            except (requests.RequestException, RuntimeError, ValueError) as exc:
-                LOGGER.exception("텔레그램 알림 전송 실패")
-                st.error(f"텔레그램 전송에 실패했습니다: {exc}")
-    with csv_col:
-        csv_data = results.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "[CSV 다운로드]",
-            data=csv_data,
-            file_name=f"minho_playground_swing_scan_{scanned_date}.csv",
-            mime="text/csv",
-            width="stretch",
-        )
-    if not telegram_config.telegram_enabled:
-        st.caption("텔레그램 전송을 사용하려면 .env에 TELEGRAM_TOKEN과 TELEGRAM_CHAT_ID를 설정하세요.")
+    with paper_tab:
+        _render_paper_dashboard(st)
 
 
 if __name__ == "__main__":
