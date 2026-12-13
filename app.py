@@ -1,16 +1,18 @@
 import asyncio
+import html
 import logging
 import os
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import pandas as pd
+import plotly.graph_objects as go
 import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 
 from ai_decider import should_execute
-from economic_calendar import fetch_high_impact_events
 from kr_swing_scanner import (
     ScannerConfig,
     _format_alert,
@@ -163,11 +165,122 @@ def _recent_weekday_fallback() -> date:
     return result
 
 
+def _signed_number_style(value: float) -> str:
+    if value > 0:
+        return "color: #089981; font-variant-numeric: tabular-nums;"
+    if value < 0:
+        return "color: #F23645; font-variant-numeric: tabular-nums;"
+    return "font-variant-numeric: tabular-nums;"
+
+
+def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
+    grid_color = "#2A2E39"
+    korean_rate = history["한국 단기금리"]
+    us_rate = history["미국 연방기금 실효금리"]
+    spread = history["한-미 스프레드"]
+    customdata = history[
+        ["한국 단기금리", "미국 연방기금 실효금리", "한-미 스프레드"]
+    ].to_numpy()
+    hovertemplate = (
+        "<b>%{x|%Y-%m}</b><br>"
+        "한국 금리: %{customdata[0]:.2f}%<br>"
+        "미국 금리: %{customdata[1]:.2f}%<br>"
+        "한-미 스프레드: %{customdata[2]:+.2f}%p"
+        "<extra></extra>"
+    )
+    figure = go.Figure()
+    for values, color, fillcolor, showlegend in (
+        (
+            spread.where(spread >= 0),
+            "#089981",
+            "rgba(8, 153, 129, 0.14)",
+            True,
+        ),
+        (
+            spread.where(spread < 0),
+            "#F23645",
+            "rgba(242, 54, 69, 0.14)",
+            False,
+        ),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=history["날짜"],
+                y=values,
+                mode="lines",
+                name="스프레드",
+                line={"color": color, "width": 1.6},
+                fill="tozeroy",
+                fillcolor=fillcolor,
+                connectgaps=False,
+                customdata=customdata,
+                hovertemplate=hovertemplate,
+                showlegend=showlegend,
+            )
+        )
+
+    for name, values, color in (
+        ("한국", korean_rate, "#2962FF"),
+        ("미국", us_rate, "#D1D4DC"),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=history["날짜"],
+                y=values,
+                mode="lines",
+                name=name,
+                line={"color": color, "width": 2},
+                customdata=customdata,
+                hovertemplate=hovertemplate,
+            )
+        )
+
+    figure.update_layout(
+        height=235,
+        margin={"l": 10, "r": 10, "t": 30, "b": 20},
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font={"color": "#D1D4DC", "family": "Arial, sans-serif", "size": 11},
+        hovermode="closest",
+        hoverlabel={
+            "bgcolor": "#1E222D",
+            "bordercolor": grid_color,
+            "font": {"color": "#D1D4DC", "size": 12},
+        },
+        legend={
+            "orientation": "h",
+            "x": 0,
+            "y": 1.08,
+            "font": {"color": "#D1D4DC", "size": 9},
+        },
+        xaxis={
+            "showgrid": False,
+            "linecolor": grid_color,
+            "tickfont": {"color": "#9598A1", "size": 10},
+            "tickformat": "%Y-%m",
+        },
+        yaxis={
+            "gridcolor": grid_color,
+            "zerolinecolor": grid_color,
+            "tickfont": {"color": "#9598A1", "size": 10},
+            "tickformat": ".1f",
+        },
+        uirevision="rate-spread",
+    )
+    return figure
+
+
 def _render_streamlit_app() -> None:
     import streamlit as st
+    import streamlit.components.v1 as components
 
     load_dotenv(Path(__file__).with_name(".env"), override=True)
-    st.set_page_config(page_title="민호 놀이터", page_icon="📈", layout="wide")
+    st.set_page_config(
+        page_title="Minho Playground",
+        page_icon="📈",
+        layout="wide",
+        initial_sidebar_state="collapsed",
+    )
     st.markdown(
         """
         <style>
@@ -491,6 +604,370 @@ def _render_streamlit_app() -> None:
         """,
         unsafe_allow_html=True,
     )
+    st.markdown(
+        """
+        <style>
+        :root {
+            color-scheme: dark;
+            font-variant-numeric: tabular-nums;
+        }
+        html, body, .stApp {
+            background: #131722 !important;
+            color: #D1D4DC !important;
+            font-variant-numeric: tabular-nums;
+        }
+        [data-testid="stHeader"],
+        [data-testid="stToolbar"],
+        [data-testid="stDecoration"],
+        #MainMenu,
+        footer {
+            display: none !important;
+        }
+        [data-testid="stMainBlockContainer"] {
+            max-width: 1600px;
+            padding: .55rem 1.25rem 2rem !important;
+        }
+        [data-testid="stSidebar"] > div:first-child {
+            background: #131722 !important;
+            border-right: 1px solid #2A2E39 !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 {
+            color: #D1D4DC !important;
+        }
+        [data-testid="stCaptionContainer"] p,
+        [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+            color: #9598A1 !important;
+        }
+        [data-testid="stMainBlockContainer"] h1 {
+            font-size: 1.45rem !important;
+        }
+        [data-testid="stMainBlockContainer"] h2 {
+            font-size: 1.15rem !important;
+        }
+        [data-testid="stMainBlockContainer"] h3,
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 {
+            font-size: 1rem !important;
+            line-height: 1.35 !important;
+        }
+        [data-testid="stSidebar"] input,
+        [data-testid="stSidebar"] [data-baseweb="input"],
+        [data-testid="stSidebar"] [data-testid="stDateInputField"],
+        [data-testid="stSidebar"] [data-baseweb="select"] > div,
+        [data-testid="stSidebar"] [data-testid="stNumberInput"] button,
+        [data-testid="stSidebar"] [data-testid="stDateInput"] button {
+            background: #1E222D !important;
+            color: #D1D4DC !important;
+            border-color: #2A2E39 !important;
+            border-radius: 8px !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stSlider"] [role="slider"] {
+            background: #2962FF !important;
+            border-color: #2962FF !important;
+        }
+        .hero,
+        .fng-card,
+        [data-testid="stMetric"],
+        [data-testid="stDataFrame"],
+        [data-testid="stAlert"],
+        [data-testid="stExpander"],
+        .stPlotlyChart {
+            background: #1E222D !important;
+            border: 1px solid #2A2E39 !important;
+            border-radius: 8px !important;
+            box-shadow: none !important;
+        }
+        .hero {
+            margin: .15rem 0 1.15rem;
+            padding: 14px 18px;
+            background: #1E222D !important;
+        }
+        .hero-layout {
+            gap: 20px;
+        }
+        .hero-title-row {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .hero .brand-mark,
+        .brand-mark {
+            display: grid;
+            place-items: center;
+            width: 32px;
+            height: 32px;
+            border-radius: 8px;
+            background: #2962FF;
+            color: #FFFFFF;
+            font-size: .82rem;
+            font-weight: 800;
+            box-shadow: none;
+        }
+        .hero h1 {
+            margin: 0;
+            color: #D1D4DC;
+            font-size: 1.35rem;
+            font-weight: 700;
+            letter-spacing: -.025em;
+        }
+        .hero p {
+            margin-top: 6px;
+            color: #9598A1;
+            font-size: .78rem;
+        }
+        .hero-badge {
+            margin: 0;
+            padding: 4px 8px;
+            border: 1px solid rgba(41, 98, 255, .4);
+            border-radius: 4px;
+            background: rgba(41, 98, 255, .12);
+            color: #8CAFFF;
+            font-size: .62rem;
+            font-weight: 700;
+            letter-spacing: .08em;
+        }
+        .hero-status {
+            display: inline-block;
+            margin-top: 8px;
+            color: #9598A1;
+            font-size: .62rem;
+            letter-spacing: .08em;
+            text-transform: uppercase;
+        }
+        .fng-card {
+            flex-basis: 250px;
+            padding: 12px 14px;
+            background: #131722 !important;
+        }
+        .fng-heading,
+        .fng-value {
+            color: #D1D4DC;
+        }
+        .fng-value,
+        [data-testid="stMetricValue"] {
+            font-variant-numeric: tabular-nums;
+        }
+        .fng-meter {
+            background: #2A2E39;
+        }
+        .fng-meter span {
+            background: linear-gradient(90deg, #F23645, #F0B90B, #089981);
+        }
+        .fng-rating.fear {
+            color: #F23645;
+        }
+        .fng-rating.neutral {
+            color: #F0B90B;
+        }
+        .fng-rating.greed {
+            color: #089981;
+        }
+        [data-testid="stMetric"] {
+            padding: 12px 14px;
+        }
+        [data-testid="stMetricLabel"] p {
+            color: #9598A1 !important;
+            font-size: .74rem;
+        }
+        [data-testid="stMetricValue"] {
+            color: #D1D4DC !important;
+            font-size: 1.18rem;
+        }
+        [data-testid="stMetricDelta"] {
+            font-variant-numeric: tabular-nums;
+        }
+        [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Up"]) {
+            color: #089981 !important;
+            background: rgba(8, 153, 129, .14) !important;
+        }
+        [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Down"]) {
+            color: #F23645 !important;
+            background: rgba(242, 54, 69, .14) !important;
+        }
+        [data-testid="stButton"] > button,
+        [data-testid="stDownloadButton"] > button {
+            min-height: 38px;
+            border: 1px solid #2962FF !important;
+            border-radius: 6px !important;
+            background: #2962FF !important;
+            color: #FFFFFF !important;
+            font-weight: 650;
+            box-shadow: none !important;
+            transition: background .15s ease, border-color .15s ease;
+        }
+        [data-testid="stButton"] > button:hover,
+        [data-testid="stDownloadButton"] > button:hover,
+        [data-testid="stButton"] > button[kind="primary"]:hover {
+            border-color: #1E53E5 !important;
+            background: #1E53E5 !important;
+            color: #FFFFFF !important;
+            transform: none;
+        }
+        [data-testid="stAlert"] {
+            color: #D1D4DC !important;
+        }
+        [data-testid="stDataFrame"] {
+            overflow: hidden;
+        }
+        .section-kicker {
+            margin: 1.2rem 0 .2rem;
+            color: #8CAFFF !important;
+            font-size: .64rem;
+            font-weight: 700;
+            letter-spacing: .12em;
+        }
+        .sidebar-brand {
+            margin: .15rem 0 1.2rem;
+        }
+        .brand-name {
+            color: #D1D4DC;
+            font-size: .9rem;
+        }
+        .brand-caption {
+            color: #9598A1;
+        }
+        .sidebar-note {
+            border-color: #2A2E39;
+            border-radius: 8px;
+            background: #1E222D;
+            color: #9598A1;
+        }
+        input, textarea,
+        [data-baseweb="input"],
+        [data-baseweb="select"] > div {
+            background: #131722 !important;
+            color: #D1D4DC !important;
+            border-color: #2A2E39 !important;
+            border-radius: 6px !important;
+        }
+        [data-testid="stProgress"] > div {
+            background: #2A2E39 !important;
+        }
+        [data-testid="stProgress"] > div > div {
+            background: #2962FF !important;
+        }
+        .flow-positive {
+            color: #089981 !important;
+        }
+        .flow-negative {
+            color: #F23645 !important;
+        }
+        .flow-neutral {
+            color: #D1D4DC !important;
+        }
+        .trend-status {
+            margin-top: 5px;
+            font-size: .72rem;
+            font-weight: 650;
+        }
+        .flow-value {
+            padding: 14px 16px;
+            border: 1px solid #2A2E39;
+            border-radius: 8px;
+            background: #1E222D;
+            font-variant-numeric: tabular-nums;
+        }
+        .flow-value strong {
+            display: block;
+            margin-top: 6px;
+            font-size: 1.1rem;
+        }
+        @media (max-width: 768px) {
+            [data-testid="stMainBlockContainer"] {
+                max-width: 100%;
+                padding: 0.75rem 0.6rem 1.5rem !important;
+            }
+            .hero {
+                margin: 0 0 .75rem;
+                padding: 10px 12px;
+            }
+            .hero-layout {
+                align-items: stretch;
+                flex-direction: column;
+                gap: 8px;
+            }
+            .hero h1 {
+                font-size: 1.05rem !important;
+            }
+            .hero p {
+                margin-top: 4px;
+                font-size: .72rem;
+            }
+            .hero-badge,
+            .hero-status {
+                font-size: .54rem !important;
+            }
+            .fng-card {
+                flex-basis: auto;
+                padding: 8px 10px;
+            }
+            [data-testid="stHorizontalBlock"] {
+                flex-wrap: wrap;
+                gap: .55rem;
+            }
+            [data-testid="stColumn"] {
+                width: 100% !important;
+                flex: 1 1 100% !important;
+            }
+            [data-testid="stButton"] > button,
+            [data-testid="stDownloadButton"] > button {
+                width: 100% !important;
+                min-height: 44px !important;
+            }
+            [data-testid="stRadio"] [role="radiogroup"] {
+                width: 100%;
+            }
+            [data-testid="stMetric"] {
+                min-height: 74px;
+            }
+            [data-testid="stDataFrame"] {
+                overflow-x: auto;
+            }
+            .stPlotlyChart,
+            [data-testid="stIFrame"] {
+                width: 100% !important;
+                max-width: 100% !important;
+                overflow: hidden;
+            }
+            .scan-card {
+                margin-bottom: 10px;
+                padding: 12px;
+                border: 1px solid #2A2E39;
+                border-radius: 8px;
+                background: #1E222D;
+                box-sizing: border-box;
+            }
+            .scan-card-grid {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 8px;
+                margin: 8px 0;
+            }
+            .scan-card strong {
+                font-variant-numeric: tabular-nums;
+            }
+            .scan-card a {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                min-height: 44px;
+                width: 100%;
+                margin-top: 10px;
+                border-radius: 6px;
+                background: #2962FF;
+                color: #FFFFFF !important;
+                font-weight: 700;
+                text-decoration: none;
+            }
+            .section-kicker {
+                margin-top: .85rem;
+            }
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     @st.cache_data(ttl=900, show_spinner=False)
     def _cached_cnn_index() -> tuple[tuple[float, str, str] | None, str | None]:
         try:
@@ -502,14 +979,6 @@ def _render_streamlit_app() -> None:
     @st.cache_data(ttl=600, show_spinner=False)
     def _cached_market_briefing(end_date: str) -> MarketBriefing:
         return fetch_market_briefing(end_date)
-
-    @st.cache_data(ttl=1800, show_spinner=False)
-    def _cached_economic_calendar() -> tuple[list[dict[str, str]] | None, str | None]:
-        try:
-            return fetch_high_impact_events(), None
-        except (requests.RequestException, ValueError) as exc:
-            LOGGER.warning("Investing.com 경제 일정 조회 실패: %s", exc)
-            return None, str(exc)
 
     @st.cache_data(ttl=3600, show_spinner=False)
     def _cached_rate_spread() -> tuple[RateSpread | None, str | None]:
@@ -539,10 +1008,13 @@ def _render_streamlit_app() -> None:
         <div class="hero">
           <div class="hero-layout">
             <div class="hero-copy">
-              <div class="hero-kicker">MINHO · KR EQUITY SCANNER</div>
-              <h1>민호 놀이터</h1>
-              <p>국내 주식 스윙 후보를 조건별로 탐색하고 기록하세요.</p>
-              <span class="hero-badge">시그널 분석 전용 · 자동 주문 없음</span>
+              <div class="hero-title-row">
+                <span class="brand-mark">M</span>
+                <h1>Minho Playground</h1>
+                <span class="hero-badge">KRX SWING TERMINAL</span>
+              </div>
+              <p>국내 주식 스윙 시그널과 시장 데이터를 한곳에서 확인하세요.</p>
+              <span class="hero-status">Analysis only · No automated orders</span>
             </div>
             <aside class="fng-card" aria-label="CNN Fear and Greed Index">
               <div class="fng-heading">
@@ -570,27 +1042,38 @@ def _render_streamlit_app() -> None:
             '<div class="section-kicker">ECONOMIC CALENDAR</div>',
             unsafe_allow_html=True,
         )
-        st.subheader("주요 경제지표 · ★★★")
-        st.caption("Investing.com · KST · 오늘부터 이번 주까지 · 30분 캐시")
-        with st.spinner("경제지표 일정을 확인 중입니다..."):
-            calendar_events, calendar_error = _cached_economic_calendar()
-        if calendar_error:
-            st.info(
-                "Investing.com 일정을 불러오지 못했습니다. "
-                "차단되었거나 페이지 형식이 변경되었을 수 있습니다."
-            )
-        elif not calendar_events:
-            st.info("오늘부터 이번 주까지 발표될 중요 경제지표가 없습니다.")
-        else:
-            st.dataframe(
-                calendar_events,
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "발표 시각(KST)": st.column_config.TextColumn(width="medium"),
-                    "지표명": st.column_config.TextColumn(width="large"),
-                },
-            )
+        st.subheader("주요 경제지표")
+        st.caption("TRADINGVIEW · HIGH IMPORTANCE · KR, US, JP, EU, CN")
+        components.html(
+            """
+            <div class="tradingview-widget-container" style="height:420px;width:100%">
+              <div class="tradingview-widget-container__widget"></div>
+              <div
+                id="tv-calendar-fallback"
+                style="display:grid;place-items:center;height:390px;padding:18px;border:1px solid #2A2E39;border-radius:8px;background:#1E222D;color:#9598A1;font:13px Arial,sans-serif;text-align:center">
+                TradingView 경제 캘린더를 불러오는 중입니다.
+              </div>
+              <script
+                type="text/javascript"
+                src="https://s3.tradingview.com/external-embedding/embed-widget-economic-calendar.js"
+                async
+                onload="document.getElementById('tv-calendar-fallback').style.display='none';"
+                onerror="document.getElementById('tv-calendar-fallback').textContent='TradingView 경제 캘린더를 사용할 수 없습니다. 외부 위젯 연결을 확인해 주세요.';">
+              {
+                "colorTheme": "dark",
+                "isTransparent": true,
+                "locale": "kr",
+                "importanceFilter": "1",
+                "countryFilter": "us,kr,jp,eu,cn",
+                "width": "100%",
+                "height": 420
+              }
+              </script>
+            </div>
+            """,
+            height=440,
+            scrolling=False,
+        )
 
     with rate_column:
         st.markdown(
@@ -609,13 +1092,10 @@ def _render_streamlit_app() -> None:
                 f"{rate_data.spread:+.2f}%p",
                 help="한국 단기금리에서 미국 연방기금 실효금리를 뺀 값입니다.",
             )
-            st.line_chart(
-                rate_data.history.set_index("날짜")[
-                    ["한국 단기금리", "미국 연방기금 실효금리", "한-미 스프레드"]
-                ],
+            st.plotly_chart(
+                _build_rate_spread_figure(rate_data.history),
                 width="stretch",
-                height=235,
-                y_label="금리 (%)",
+                config={"displayModeBar": False},
             )
             st.caption(
                 "한국 콜금리와 미국 연방기금 실효금리 비교 "
@@ -633,8 +1113,8 @@ def _render_streamlit_app() -> None:
             <div class="sidebar-brand">
                 <div class="brand-mark">M</div>
                 <div>
-                    <div class="brand-name">민호 놀이터</div>
-                    <div class="brand-caption">국내 주식 스윙 스캐너</div>
+                    <div class="brand-name">Minho Playground</div>
+                    <div class="brand-caption">KRX Swing Terminal</div>
                 </div>
             </div>
             """,
@@ -652,28 +1132,29 @@ def _render_streamlit_app() -> None:
             except Exception as exc:
                 LOGGER.warning("KRX 최근 영업일 조회 실패: %s", exc)
                 st.error(f"최근 영업일을 가져오지 못했습니다: {exc}")
-        scan_date = st.date_input(
-            "기준일",
-            key="scan_date_input",
-            max_value=date.today(),
-        )
-        st.caption("기본값은 최근 평일입니다. 공휴일이 있으면 위 버튼으로 KRX 기준일을 확인하세요.")
-        min_market_cap_eok = st.number_input(
-            "최소 시가총액 (억원)",
-            min_value=0,
-            max_value=1_000_000,
-            value=3_000,
-            step=100,
-        )
-        min_trade_value_eok = st.number_input(
-            "최소 거래대금 (억원)",
-            min_value=0,
-            max_value=100_000,
-            value=100,
-            step=10,
-        )
-        supply_days = st.slider("수급 집계일 (거래일)", 1, 20, 5)
-        rsi_pullback_max = st.slider("RSI 눌림 기준", 0, 100, 45)
+        with st.expander("스캔 조건 설정", expanded=False):
+            scan_date = st.date_input(
+                "기준일",
+                key="scan_date_input",
+                max_value=date.today(),
+            )
+            st.caption("기본값은 최근 평일입니다. 공휴일이 있으면 위 버튼으로 KRX 기준일을 확인하세요.")
+            min_market_cap_eok = st.number_input(
+                "최소 시가총액 (억원)",
+                min_value=0,
+                max_value=1_000_000,
+                value=3_000,
+                step=100,
+            )
+            min_trade_value_eok = st.number_input(
+                "최소 거래대금 (억원)",
+                min_value=0,
+                max_value=100_000,
+                value=100,
+                step=10,
+            )
+            supply_days = st.slider("수급 집계일 (거래일)", 1, 20, 5)
+            rsi_pullback_max = st.slider("RSI 눌림 기준", 0, 100, 45)
         st.markdown(
             """
             <div class="sidebar-note">
@@ -725,10 +1206,17 @@ def _render_streamlit_app() -> None:
                 delta=f"{quote.change_pct:+.2f}%",
             )
             if show_trend and quote.above_sma20 is not None:
-                st.caption(
-                    "🟢 추세 양호 · 20일선 상회"
+                trend_class = (
+                    "flow-positive" if quote.above_sma20 else "flow-negative"
+                )
+                trend_label = (
+                    "추세 양호 · 20일선 상회"
                     if quote.above_sma20
-                    else "🟠 주의 · 20일선 하회"
+                    else "주의 · 20일선 하회"
+                )
+                st.markdown(
+                    f'<div class="trend-status {trend_class}">{trend_label}</div>',
+                    unsafe_allow_html=True,
                 )
 
     flow_column, breadth_column = st.columns(2)
@@ -737,11 +1225,24 @@ def _render_streamlit_app() -> None:
         flow_cards = st.columns(3)
         for column, investor in zip(flow_cards, ("외국인", "기관", "개인")):
             value = briefing.flows_eok.get(investor)
-            column.metric(
-                investor,
-                "데이터 불러오기 실패"
-                if value is None
-                else f"{value:+,.0f}억",
+            if value is None:
+                column.metric(investor, "데이터 불러오기 실패")
+                continue
+            flow_class = (
+                "flow-positive"
+                if value > 0
+                else "flow-negative"
+                if value < 0
+                else "flow-neutral"
+            )
+            column.markdown(
+                f"""
+                <div class="flow-value">
+                  <span>{investor}</span>
+                  <strong class="{flow_class}">{value:+,.0f}억</strong>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
 
     with breadth_column:
@@ -764,7 +1265,7 @@ def _render_streamlit_app() -> None:
     if briefing.sectors is None:
         st.info("데이터 불러오기 실패")
     else:
-        st.dataframe(
+        sector_frame = pd.DataFrame(
             [
                 {
                     "업종": sector.name,
@@ -772,7 +1273,13 @@ def _render_streamlit_app() -> None:
                     "종목 수": sector.stock_count,
                 }
                 for sector in briefing.sectors
-            ],
+            ]
+        )
+        st.dataframe(
+            sector_frame.style.map(
+                _signed_number_style,
+                subset=["시총 가중 등락률(%)"],
+            ),
             width="stretch",
             hide_index=True,
             column_config={
@@ -818,27 +1325,111 @@ def _render_streamlit_app() -> None:
         return
 
     st.metric("후보 종목", f"{len(results)}개")
-    st.dataframe(
-        results,
-        width="stretch",
-        hide_index=True,
-        column_config={
-            "현재가": st.column_config.NumberColumn(format="%,d원"),
-            "RSI14": st.column_config.NumberColumn(format="%.1f"),
-            "외인(억)": st.column_config.NumberColumn(format="%d억"),
-            "기관(억)": st.column_config.NumberColumn(format="%d억"),
-            "추천손절(-2ATR)": st.column_config.NumberColumn(format="%,d원"),
-            "1차익절(+3ATR)": st.column_config.NumberColumn(format="%,d원"),
+    view_mode = st.radio(
+        "결과 보기",
+        ("카드 보기(모바일 추천)", "표 보기(PC)"),
+        horizontal=True,
+        key=f"result_view_{scanned_date}",
+    )
+
+    display_columns = [
+        "종목명",
+        "티커",
+        "현재가",
+        "RSI14",
+        "외인(억)",
+        "기관(억)",
+        "추천손절(-2ATR)",
+        "1차익절(+3ATR)",
+        "추천 사유",
+        "차트",
+    ]
+    if "등락률(%)" in results.columns:
+        display_columns.insert(3, "등락률(%)")
+
+    if view_mode.startswith("카드"):
+        for _, row in results.iterrows():
+            name = html.escape(str(row.get("종목명", "")))
+            ticker = html.escape(str(row.get("티커", "")).zfill(6))
+            close = float(row["현재가"])
+            rsi = float(row["RSI14"])
+            foreign = float(row["외인(억)"])
+            institution = float(row["기관(억)"])
+            change_pct = float(row["등락률(%)"]) if "등락률(%)" in results else 0.0
+            change_class = (
+                "flow-positive"
+                if change_pct > 0
+                else "flow-negative"
+                if change_pct < 0
+                else "flow-neutral"
+            )
+            reason = html.escape(str(row["추천 사유"]))
+            chart_url = html.escape(str(row["차트"]), quote=True)
+            st.markdown(
+                f"""
+                <article class="scan-card">
+                  <div><strong>{name}</strong> <span>{ticker}</span></div>
+                  <div class="scan-card-grid">
+                    <div>현재가<br><strong>{close:,.0f}원</strong></div>
+                    <div>등락률<br><strong class="{change_class}">{change_pct:+.2f}%</strong></div>
+                    <div>RSI14<br><strong>{rsi:.1f}</strong></div>
+                    <div>외인 / 기관<br><strong>{foreign:+,.0f}억 / {institution:+,.0f}억</strong></div>
+                  </div>
+                  <div>{reason}</div>
+                  <a href="{chart_url}" target="_blank" rel="noopener noreferrer">트레이딩뷰 차트 열기 ↗</a>
+                </article>
+                """,
+                unsafe_allow_html=True,
+            )
+    else:
+        display_results = results.loc[:, display_columns].style.map(
+            _signed_number_style,
+            subset=["외인(억)", "기관(억)"]
+            + (["등락률(%)"] if "등락률(%)" in results else []),
+        )
+        table_column_config = {
+            "종목명": st.column_config.TextColumn("종목명", width="medium"),
+            "티커": st.column_config.TextColumn("코드", width="small"),
+            "현재가": st.column_config.NumberColumn(
+                "현재가", format="%,d원", width="small"
+            ),
+            "RSI14": st.column_config.NumberColumn(
+                "RSI14", format="%.1f", width="small"
+            ),
+            "외인(억)": st.column_config.NumberColumn(
+                "외인 수급", format="%+,.0f억", width="small"
+            ),
+            "기관(억)": st.column_config.NumberColumn(
+                "기관 수급", format="%+,.0f억", width="small"
+            ),
+            "추천손절(-2ATR)": st.column_config.NumberColumn(
+                "손절가", format="%,d원", width="small"
+            ),
+            "1차익절(+3ATR)": st.column_config.NumberColumn(
+                "목표가", format="%,d원", width="small"
+            ),
             "추천 사유": st.column_config.TextColumn(
+                "추천 사유",
                 width="large",
                 help="수급, RSI 구간, 현재가 대비 목표·손절 손익비를 요약합니다.",
             ),
             "차트": st.column_config.LinkColumn(
-                display_text="트레이딩뷰 열기",
+                "차트",
+                display_text="열기 ↗",
+                width="small",
                 help="TradingView에서 해당 종목 차트를 새 탭으로 엽니다.",
             ),
-        },
-    )
+        }
+        if "등락률(%)" in results:
+            table_column_config["등락률(%)"] = st.column_config.NumberColumn(
+                "등락률", format="%+.2f%%", width="small"
+            )
+        st.dataframe(
+            display_results,
+            width="stretch",
+            hide_index=True,
+            column_config=table_column_config,
+        )
     telegram_config = ScannerConfig.from_environment()
     telegram_col, csv_col = st.columns(2)
     with telegram_col:

@@ -63,6 +63,10 @@ def test_find_swing_candidate_returns_levels_for_valid_pullback_bounce():
     assert result["티커"] == "005930"
     assert result["외인(억)"] == 5
     assert result["기관(억)"] == 3
+    assert result["등락률(%)"] == pytest.approx(
+        (frame.loc[69, "종가"] / frame.loc[68, "종가"] - 1.0) * 100.0,
+        abs=0.01,
+    )
     assert result["추천손절(-2ATR)"] < result["현재가"] < result["1차익절(+3ATR)"]
 
 

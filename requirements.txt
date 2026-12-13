@@ -11,4 +11,4 @@ requests>=2.32
 pykrx>=1.2.3
 streamlit>=1.42
 yfinance>=0.2.65
-beautifulsoup4>=4.12
+plotly>=5.24

@@ -73,7 +73,7 @@ python kr_swing_scanner.py --date 20261211 --no-telegram
 python -m pytest -q test_stock_screener.py
 ```
 
-### 민호 놀이터 웹 UI
+### Minho Playground web UI
 
 Streamlit 화면에서 기준일, 시가총액·거래대금, 수급 집계일, RSI 기준을 조정하고 검색 결과를 CSV로 내려받거나 텔레그램으로 보낼 수 있습니다. 기존 FastAPI TradingView 웹훅은 그대로 유지됩니다.
 
@@ -86,7 +86,7 @@ streamlit run app.py
 
 스캔 기준일 위쪽의 `오늘의 시장 브리핑`은 PyKRX의 코스피·코스닥 종가와 20일 이동평균, 투자자별 순매수, 종목 등락 현황 및 업종별 종목 등락률을 바탕으로 한 시가총액 가중 업종 성과를 표시합니다. 원/달러(`KRW=X`)와 나스닥(`^IXIC`)은 yfinance에서 조회합니다. 브리핑은 10분 캐시되며, 데이터 제공처별 조회 실패는 해당 카드나 섹션에만 표시됩니다.
 
-스캔 결과에는 수급·RSI·목표/손절 손익비 요약과 TradingView 차트 링크가 포함됩니다. 상단 경제 일정은 Investing.com 공개 페이지의 HTML을 파싱하며 30분 캐시됩니다. 사이트가 일정을 서버 응답에 포함하지 않거나 요청을 차단하면 안내 문구를 표시합니다. 한·미 단기금리 그래프는 FRED의 `FEDFUNDS`와 한국 `IRSTCI01KRM156N` 월간 공개 CSV 시계열을 비교하며 1시간 캐시됩니다. 스프레드는 한국 단기금리에서 미국 연방기금 실효금리를 뺀 값입니다.
+스캔 결과에는 수급·RSI·목표/손절 손익비 요약과 TradingView 차트 링크가 포함됩니다. 상단 경제 일정은 TradingView 공식 Economic Calendar 위젯으로 표시합니다. 한·미 단기금리 그래프는 FRED의 `FEDFUNDS`와 한국 `IRSTCI01KRM156N` 월간 공개 CSV 시계열을 Plotly로 비교하며 1시간 캐시됩니다. 스프레드는 한국 단기금리에서 미국 연방기금 실효금리를 뺀 값입니다.
 
 ### AWS Lightsail 배포
 

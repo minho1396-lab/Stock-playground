@@ -154,10 +154,17 @@ def find_swing_candidate(
 
     close_price = int(today["종가"])
     atr = float(today["ATR14"])
+    previous_close = float(yesterday["종가"])
+    change_pct = (
+        (close_price / previous_close - 1.0) * 100.0
+        if previous_close > 0
+        else 0.0
+    )
     return {
         "종목명": name,
         "티커": ticker,
         "현재가": close_price,
+        "등락률(%)": round(change_pct, 2),
         "RSI14": round(float(today["RSI14"]), 1),
         "외인(억)": int(foreign_net_value / 100_000_000),
         "기관(억)": int(institution_net_value / 100_000_000),
