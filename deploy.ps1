@@ -139,46 +139,20 @@ git pull --ff-only
 source .venv/bin/activate
 pip install -r requirements.txt
 
-app_pattern='[s]treamlit run app.py --server.port 8501 --server.address 0.0.0.0'
-for pid in $(pgrep -f "$app_pattern" || true); do
-    cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-    case "$cmdline" in
-        *"streamlit run app.py --server.port 8501 --server.address 0.0.0.0"*)
-            kill -TERM "$pid"
-            ;;
-    esac
-done
-
-for attempt in $(seq 1 20); do
-    if ! pgrep -f "$app_pattern" >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-if pgrep -f "$app_pattern" >/dev/null 2>&1; then
-    echo "The existing Streamlit process did not stop cleanly." >&2
-    exit 1
-fi
-if ss -ltnH 'sport = :8501' | grep -q .; then
-    echo "Port 8501 is occupied by a process not managed by this deployment." >&2
-    exit 1
-fi
-
-nohup streamlit run app.py --server.port 8501 --server.address 0.0.0.0 > app.log 2>&1 < /dev/null &
-echo "$!" > .streamlit.pid
+sudo systemctl restart minho-playground
 for attempt in $(seq 1 30); do
     if curl --fail --silent --show-error --max-time 2 http://127.0.0.1:8501/_stcore/health; then
         echo
-        echo "Streamlit is healthy on port 8501."
+        echo "Minho Playground systemd service is healthy on port 8501."
         exit 0
     fi
-    if ! kill -0 "$(cat .streamlit.pid)" 2>/dev/null; then
+    if ! sudo systemctl is-active --quiet minho-playground; then
         break
     fi
     sleep 1
 done
-echo "Streamlit failed to become healthy; recent app.log output follows." >&2
-tail -n 80 app.log >&2
+echo "Minho Playground systemd service failed its health check." >&2
+sudo systemctl status minho-playground --no-pager >&2 || true
 exit 1
 '@
 
