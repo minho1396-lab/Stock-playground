@@ -22,7 +22,8 @@ from paper_trader import MAX_HOLDINGS
 from trade_logging import record_trade_event
 
 INITIAL_CAPITAL = 10_000_000
-START_DATE = date(2026, 12, 13)
+START_DATE = date(2026, 12, 12)
+LEGACY_START_DATE = date(2026, 12, 13)
 BUY_FEE_RATE = 0.0005
 SELL_FEE_RATE = 0.0005
 DEFAULT_DATA_PATH = Path(__file__).parent / "data" / "upbit_paper.json"
@@ -35,6 +36,7 @@ KST = ZoneInfo("Asia/Seoul")
 def new_account() -> dict[str, Any]:
     return {
         "initial_capital": INITIAL_CAPITAL,
+        "start_date": START_DATE.isoformat(),
         "cash": INITIAL_CAPITAL,
         "holdings": {},
         "history": [],
@@ -44,7 +46,11 @@ def new_account() -> dict[str, Any]:
     }
 
 
-def load_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
+def load_account(
+    data_path: str | Path = DEFAULT_DATA_PATH,
+    *,
+    persist_migration: bool = True,
+) -> dict[str, Any]:
     path = Path(data_path)
     if not path.exists():
         return new_account()
@@ -70,7 +76,50 @@ def load_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
         or not isinstance(account["trade_logs"], list)
     ):
         raise RuntimeError(f"업비트 가상계좌 데이터 구조가 올바르지 않습니다: {path}")
+    pristine = not any(
+        (
+            account["holdings"],
+            account["closed_trades"],
+            account["history"],
+            account["trade_logs"],
+        )
+    )
+    stored_start_date = account.get("start_date")
+    migrated = False
+    legacy_dates = {
+        LEGACY_START_DATE.isoformat(),
+        LEGACY_START_DATE.strftime("%Y%m%d"),
+    }
+    if stored_start_date is None:
+        account["start_date"] = (
+            START_DATE.isoformat()
+            if pristine
+            else LEGACY_START_DATE.isoformat()
+        )
+        migrated = True
+    elif (
+        isinstance(stored_start_date, str)
+        and stored_start_date in legacy_dates
+        and pristine
+    ):
+        account["start_date"] = START_DATE.isoformat()
+        migrated = True
+    _account_start_date(account)
+    if migrated and persist_migration:
+        with _account_lock(path):
+            account = load_account(path, persist_migration=False)
+            _save_account(account, path)
     return account
+
+
+def _account_start_date(account: dict[str, Any]) -> date:
+    value = account.get("start_date", START_DATE.isoformat())
+    try:
+        if isinstance(value, str) and len(value) == 8:
+            return datetime.strptime(value, "%Y%m%d").date()
+        return date.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("업비트 계좌 시작일 형식이 올바르지 않습니다.") from exc
 
 
 def reset_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
@@ -459,12 +508,15 @@ def update_account(
         parsed_date = trade_date
     else:
         parsed_date = datetime.strptime(trade_date, "%Y%m%d").date()
-    if parsed_date <= START_DATE:
-        return load_account(data_path)
     date_key = parsed_date.strftime("%Y%m%d")
     path = Path(data_path)
+    account = load_account(path)
+    if parsed_date <= _account_start_date(account):
+        return account
     with _account_lock(path):
-        account = load_account(path)
+        account = load_account(path, persist_migration=False)
+        if parsed_date <= _account_start_date(account):
+            return account
         last_date = account["last_updated_date"]
         if last_date == date_key:
             LOGGER.info("업비트 가상계좌 %s 업데이트가 이미 완료되었습니다.", date_key)
@@ -600,11 +652,10 @@ def run_daily_update(
     last_candle_date = btc_history.index[-1].date()
     trade_day = last_candle_date + timedelta(days=1)
     trade_date = trade_day.strftime("%Y%m%d")
-    if trade_day <= START_DATE:
-        LOGGER.info("업비트 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
-        return load_account(data_path)
-
     account = load_account(data_path)
+    if trade_day <= _account_start_date(account):
+        LOGGER.info("업비트 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
+        return account
     if account["last_updated_date"] == trade_date:
         LOGGER.info("업비트 가상계좌 %s 업데이트가 이미 완료되어 조회를 생략합니다.", trade_date)
         return account

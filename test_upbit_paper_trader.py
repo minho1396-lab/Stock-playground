@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -7,9 +8,11 @@ import pytest
 
 from upbit_paper_trader import (
     INITIAL_CAPITAL,
+    START_DATE,
     closed_daily_candles,
     find_candidate,
     load_account,
+    new_account,
     update_account,
 )
 
@@ -142,7 +145,7 @@ def test_only_top_thirty_krw_markets_are_sorted_by_24h_value(monkeypatch):
     assert sleeps == [0.1, 0.1]
 
 
-@pytest.mark.parametrize("trade_date", ["20261212", "20261213"])
+@pytest.mark.parametrize("trade_date", ["20261211", "20261212"])
 def test_crypto_start_date_is_strictly_after_baseline(tmp_path, trade_date):
     path = tmp_path / "upbit_paper.json"
 
@@ -151,6 +154,91 @@ def test_crypto_start_date_is_strictly_after_baseline(tmp_path, trade_date):
     assert account["cash"] == INITIAL_CAPITAL
     assert account["history"] == []
     assert not path.exists()
+
+
+def test_new_account_uses_the_current_start_date():
+    assert new_account()["start_date"] == START_DATE.isoformat()
+
+
+def test_empty_legacy_account_start_date_is_migrated_and_saved(tmp_path):
+    path = tmp_path / "upbit_paper.json"
+    legacy = {
+        "initial_capital": INITIAL_CAPITAL,
+        "cash": INITIAL_CAPITAL,
+        "holdings": {},
+        "history": [],
+        "closed_trades": [],
+        "trade_logs": [],
+        "last_updated_date": None,
+        "start_date": "2026-12-13",
+    }
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    account = load_account(path)
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+
+    assert account["start_date"] == "2026-12-12"
+    assert persisted["start_date"] == "2026-12-12"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("holdings", {"KRW-BTC": {"shares": 0.1}}),
+        ("closed_trades", [{"ticker": "KRW-BTC"}]),
+        ("history", [{"date": "20261213", "equity": INITIAL_CAPITAL}]),
+        ("trade_logs", [{"ticker": "KRW-BTC", "side": "매수"}]),
+    ],
+)
+def test_active_legacy_account_start_date_is_preserved(
+    tmp_path,
+    field,
+    value,
+):
+    path = tmp_path / "upbit_paper.json"
+    legacy = {
+        "initial_capital": INITIAL_CAPITAL,
+        "cash": INITIAL_CAPITAL,
+        "holdings": {},
+        "history": [],
+        "closed_trades": [],
+        "trade_logs": [],
+        "last_updated_date": None,
+        "start_date": "2026-12-13",
+    }
+    legacy[field] = value
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    account = load_account(path)
+
+    assert account["start_date"] == "2026-12-13"
+
+
+def test_active_legacy_account_without_start_date_keeps_legacy_baseline(tmp_path):
+    path = tmp_path / "upbit_paper.json"
+    legacy = {
+        "initial_capital": INITIAL_CAPITAL,
+        "cash": INITIAL_CAPITAL,
+        "holdings": {},
+        "history": [{"date": "20261213", "equity": INITIAL_CAPITAL}],
+        "closed_trades": [],
+        "trade_logs": [],
+        "last_updated_date": "20261213",
+    }
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    account = load_account(path)
+
+    assert account["start_date"] == "2026-12-13"
+
+
+def test_december_13_is_first_eligible_date_after_new_baseline(tmp_path):
+    path = tmp_path / "upbit_paper.json"
+
+    account = update_account("20261213", candidate(), {}, path)
+
+    assert account["last_updated_date"] == "20261213"
+    assert len(account["history"]) == 1
 
 
 def test_entry_supports_fractional_quantity_and_persists_buy_log(tmp_path):

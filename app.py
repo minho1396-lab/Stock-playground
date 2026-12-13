@@ -530,6 +530,9 @@ def _render_paper_dashboard(
     equity = float(history[-1]["equity"]) if history else float(account["cash"])
     pnl = equity - INITIAL_CAPITAL
     return_pct = pnl / INITIAL_CAPITAL * 100.0
+    account_start_date = str(
+        account.get("start_date", start_date_label)
+    ).replace("-", ".")
     winning_trades = sum(float(trade["realized_pnl"]) > 0 for trade in trades)
     win_rate = winning_trades / len(trades) * 100.0 if trades else 0.0
     cash_ratio = float(account["cash"]) / equity * 100.0 if equity else 0.0
@@ -537,7 +540,7 @@ def _render_paper_dashboard(
     st.markdown('<div class="section-kicker">MINHOBOT · PAPER ACCOUNT</div>', unsafe_allow_html=True)
     st.header(title)
     st.caption(
-        f"가상 매매 전용 · 시작 기준일 {start_date_label} · "
+        f"가상 매매 전용 · 시작 기준일 {account_start_date} · "
         f"마지막 업데이트 {account['last_updated_date'] or '아직 없음'}"
     )
 
@@ -1816,7 +1819,7 @@ def _render_streamlit_app() -> None:
             st,
             account_id="upbit",
             title="민호봇 가상투자 (가상화폐)",
-            start_date_label="2026.12.13",
+            start_date_label="2026.12.12",
             chart_exchange="UPBIT",
             account_loader=load_upbit_account,
             update_runner=run_upbit_daily_update,
