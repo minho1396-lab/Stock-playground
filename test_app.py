@@ -1,4 +1,5 @@
 import os
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,7 +8,7 @@ os.environ["WEBHOOK_SECRET"] = "test-secret-for-webhook-tests-123456789"
 os.environ["LIVE_TRADING"] = "false"
 os.environ["AI_ENABLED"] = "false"
 
-from app import _parse_cnn_fear_and_greed, app
+from app import _parse_cnn_fear_and_greed, _render_paper_dashboard, app
 
 client = TestClient(app)
 
@@ -92,3 +93,54 @@ def test_live_orders_are_blocked(monkeypatch):
     assert response.status_code == 200
     assert response.json()["accepted"] is False
     assert "Kiwoom API adapter is verified" in response.json()["reason"]
+
+
+@pytest.mark.parametrize(
+    ("title", "chart_exchange", "expected_log_number_format"),
+    [
+        ("민호봇 가상투자 (한국주식)", "KRX", "%,.0f"),
+        ("민호봇 가상투자 (가상화폐)", "UPBIT", "%,.8f"),
+    ],
+)
+def test_paper_dashboard_is_read_only_and_formats_trade_logs(
+    title, chart_exchange, expected_log_number_format
+):
+    st = MagicMock()
+    st.columns.side_effect = lambda count: [MagicMock() for _ in range(count)]
+    st.column_config.NumberColumn.side_effect = lambda **kwargs: kwargs["format"]
+    account = {
+        "history": [],
+        "holdings": {},
+        "closed_trades": [],
+        "trade_logs": [
+            {
+                "timestamp": "2026-12-14T09:00:00+09:00",
+                "side": "매수",
+                "ticker": "005930",
+                "name": "삼성전자",
+                "fill_price": 70000,
+                "quantity": 1,
+                "amount": 70000,
+                "fee_tax": 10,
+                "reason": "테스트",
+                "realized_pnl": None,
+                "return_pct": None,
+            }
+        ],
+        "cash": 10_000_000,
+        "last_updated_date": None,
+    }
+
+    _render_paper_dashboard(
+        st,
+        title=title,
+        start_date_label="2026.12.12",
+        chart_exchange=chart_exchange,
+        account_loader=lambda: account,
+    )
+
+    st.button.assert_not_called()
+    st.checkbox.assert_not_called()
+    columns = st.dataframe.call_args.kwargs["column_config"]
+    assert columns["체결가"] == expected_log_number_format
+    assert columns["수량"] == expected_log_number_format

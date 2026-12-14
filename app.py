@@ -27,15 +27,11 @@ from models import OrderResult, WebhookEvent
 from paper_trader import (
     INITIAL_CAPITAL,
     load_account,
-    reset_account,
-    run_daily_update,
 )
 from rate_spread import RateSpread, fetch_rate_spread
 from scan_presentation import add_scan_presentation_columns
 from upbit_paper_trader import (
     load_account as load_upbit_account,
-    reset_account as reset_upbit_account,
-    run_daily_update as run_upbit_daily_update,
 )
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -84,7 +80,7 @@ TRADINGVIEW_ECONOMIC_CALENDAR_HTML = """
       src="https://s3.tradingview.com/external-embedding/embed-widget-events.js"
       async>
     {
-      "colorTheme": "dark",
+      "colorTheme": "light",
       "isTransparent": true,
       "width": "100%",
       "height": "460",
@@ -226,14 +222,15 @@ def _recent_weekday_fallback() -> date:
 
 def _signed_number_style(value: float) -> str:
     if value > 0:
-        return "color: #089981; font-variant-numeric: tabular-nums;"
+        return "color: #F04452; font-variant-numeric: tabular-nums;"
     if value < 0:
-        return "color: #F23645; font-variant-numeric: tabular-nums;"
+        return "color: #3182F6; font-variant-numeric: tabular-nums;"
     return "font-variant-numeric: tabular-nums;"
 
 
 def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
-    grid_color = "#2A2E39"
+    axis_color = "#6B7684"
+    axis_line_color = "rgba(25, 31, 40, 0.08)"
     korean_rate = history["한국 단기금리"]
     us_rate = history["미국 연방기금 실효금리"]
     spread = history["한-미 스프레드"]
@@ -251,14 +248,14 @@ def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
     for values, color, fillcolor, showlegend in (
         (
             spread.where(spread >= 0),
-            "#089981",
-            "rgba(8, 153, 129, 0.14)",
+            "#F04452",
+            "rgba(240, 68, 82, 0.12)",
             True,
         ),
         (
             spread.where(spread < 0),
-            "#F23645",
-            "rgba(242, 54, 69, 0.14)",
+            "#3182F6",
+            "rgba(49, 130, 246, 0.12)",
             False,
         ),
     ):
@@ -268,7 +265,7 @@ def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
                 y=values,
                 mode="lines",
                 name="스프레드",
-                line={"color": color, "width": 1.6},
+                line={"color": color, "width": 2, "shape": "spline"},
                 fill="tozeroy",
                 fillcolor=fillcolor,
                 connectgaps=False,
@@ -279,8 +276,8 @@ def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
         )
 
     for name, values, color in (
-        ("한국", korean_rate, "#2962FF"),
-        ("미국", us_rate, "#D1D4DC"),
+        ("한국", korean_rate, "#3182F6"),
+        ("미국", us_rate, "#8B95A1"),
     ):
         figure.add_trace(
             go.Scatter(
@@ -288,7 +285,7 @@ def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
                 y=values,
                 mode="lines",
                 name=name,
-                line={"color": color, "width": 2},
+                line={"color": color, "width": 2, "shape": "spline"},
                 customdata=customdata,
                 hovertemplate=hovertemplate,
             )
@@ -299,29 +296,29 @@ def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
         margin={"l": 10, "r": 10, "t": 30, "b": 20},
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font={"color": "#D1D4DC", "family": "Arial, sans-serif", "size": 11},
+        font={"color": "#191F28", "family": "Pretendard, sans-serif", "size": 11},
         hovermode="closest",
         hoverlabel={
-            "bgcolor": "#1E222D",
-            "bordercolor": grid_color,
-            "font": {"color": "#D1D4DC", "size": 12},
+            "bgcolor": "#FFFFFF",
+            "bordercolor": axis_line_color,
+            "font": {"color": "#191F28", "size": 12},
         },
         legend={
             "orientation": "h",
             "x": 0,
             "y": 1.08,
-            "font": {"color": "#D1D4DC", "size": 9},
+            "font": {"color": axis_color, "size": 9},
         },
         xaxis={
             "showgrid": False,
-            "linecolor": grid_color,
-            "tickfont": {"color": "#9598A1", "size": 10},
+            "linecolor": axis_line_color,
+            "tickfont": {"color": axis_color, "size": 10},
             "tickformat": "%Y-%m",
         },
         yaxis={
-            "gridcolor": grid_color,
-            "zerolinecolor": grid_color,
-            "tickfont": {"color": "#9598A1", "size": 10},
+            "showgrid": False,
+            "zerolinecolor": axis_line_color,
+            "tickfont": {"color": axis_color, "size": 10},
             "tickformat": ".1f",
         },
         uirevision="rate-spread",
@@ -506,13 +503,10 @@ def _render_scanner_tab(
 def _render_paper_dashboard(
     st: Any,
     *,
-    account_id: str,
     title: str,
     start_date_label: str,
     chart_exchange: str,
     account_loader: Any,
-    update_runner: Any,
-    reset_runner: Any,
 ) -> None:
     try:
         account = account_loader()
@@ -527,6 +521,7 @@ def _render_paper_dashboard(
     trade_logs = account.get("trade_logs", [])
     crypto_format = chart_exchange == "UPBIT"
     price_format = "%,.8f원" if crypto_format else "%,d원"
+    trade_number_format = "%,.8f" if crypto_format else "%,.0f"
     equity = float(history[-1]["equity"]) if history else float(account["cash"])
     pnl = equity - INITIAL_CAPITAL
     return_pct = pnl / INITIAL_CAPITAL * 100.0
@@ -569,9 +564,9 @@ def _render_paper_dashboard(
                 y=frame["return_pct"],
                 name="누적 수익률",
                 mode="lines",
-                line={"color": "#2962FF", "width": 2},
+                line={"color": "#3182F6", "width": 2, "shape": "spline"},
                 fill="tozeroy",
-                fillcolor="rgba(41,98,255,.12)",
+                fillcolor="rgba(49, 130, 246, 0.12)",
                 hovertemplate="%{x|%Y-%m-%d}<br>수익률 %{y:.2f}%<extra></extra>",
             ),
             secondary_y=False,
@@ -582,7 +577,7 @@ def _render_paper_dashboard(
                 y=frame["equity"],
                 name="총 평가자산",
                 mode="lines",
-                line={"color": "#089981", "width": 2},
+                line={"color": "#8B95A1", "width": 2, "shape": "spline"},
                 hovertemplate="%{x|%Y-%m-%d}<br>평가자산 %{y:,.0f}원<extra></extra>",
             ),
             secondary_y=True,
@@ -597,21 +592,32 @@ def _render_paper_dashboard(
             height=320,
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(0,0,0,0)",
-            font={"color": "#D1D4DC"},
+            font={"color": "#191F28", "family": "Pretendard, sans-serif"},
             legend={"orientation": "h", "y": 1.12, "x": 0},
             margin={"l": 10, "r": 10, "t": 30, "b": 20},
             hovermode="x unified",
+            hoverlabel={
+                "bgcolor": "#FFFFFF",
+                "bordercolor": "rgba(25, 31, 40, 0.08)",
+                "font": {"color": "#191F28"},
+            },
         )
-        figure.update_xaxes(gridcolor="#2A2E39")
+        figure.update_xaxes(
+            showgrid=False,
+            linecolor="rgba(25, 31, 40, 0.08)",
+            tickfont={"color": "#6B7684"},
+        )
         figure.update_yaxes(
             title_text="수익률(%)",
-            gridcolor="#2A2E39",
-            zerolinecolor="#2A2E39",
+            showgrid=False,
+            zerolinecolor="rgba(25, 31, 40, 0.08)",
+            tickfont={"color": "#6B7684"},
             secondary_y=False,
         )
         figure.update_yaxes(
             title_text="평가자산(원)",
-            gridcolor="#2A2E39",
+            showgrid=False,
+            tickfont={"color": "#6B7684"},
             secondary_y=True,
         )
         st.plotly_chart(
@@ -725,8 +731,10 @@ def _render_paper_dashboard(
             width="stretch",
             hide_index=True,
             column_config={
-                "체결가": st.column_config.NumberColumn(format="%,.8f"),
-                "수량": st.column_config.NumberColumn(format="%,.8f"),
+                "체결가": st.column_config.NumberColumn(
+                    format=trade_number_format
+                ),
+                "수량": st.column_config.NumberColumn(format=trade_number_format),
                 "체결금액(원)": st.column_config.NumberColumn(format="%,.0f원"),
                 "수수료/세금(원)": st.column_config.NumberColumn(format="%,.2f원"),
                 "실현손익(원)": st.column_config.NumberColumn(format="%+,.2f원"),
@@ -735,42 +743,6 @@ def _render_paper_dashboard(
         )
     else:
         st.caption("기록된 매수·매도 체결 로그가 없습니다.")
-
-    update_col, reset_col = st.columns(2)
-    with update_col:
-        if st.button(
-            "수동 업데이트 실행",
-            key=f"manual_update_{account_id}",
-            type="primary",
-            width="stretch",
-        ):
-            try:
-                with st.spinner(f"{title} 업데이트 중..."):
-                    update_runner()
-                st.success("가상계좌 업데이트를 완료했습니다.")
-                st.rerun()
-            except Exception as exc:
-                LOGGER.exception("수동 가상계좌 업데이트 실패")
-                st.error(f"가상계좌 업데이트에 실패했습니다: {exc}")
-    with reset_col:
-        confirmed = st.checkbox(
-            "초기화 내용을 확인했습니다",
-            key=f"confirm_reset_{account_id}",
-        )
-        if st.button(
-            "가상계좌 초기화 (1,000만 원)",
-            key=f"reset_paper_{account_id}",
-            disabled=not confirmed,
-            width="stretch",
-        ):
-            try:
-                reset_runner()
-                st.session_state[f"confirm_reset_{account_id}"] = False
-                st.success("가상계좌를 초기화했습니다.")
-                st.rerun()
-            except Exception as exc:
-                LOGGER.exception("가상계좌 초기화 실패")
-                st.error(f"가상계좌 초기화에 실패했습니다: {exc}")
 
 
 def _render_streamlit_app() -> None:
@@ -784,711 +756,11 @@ def _render_streamlit_app() -> None:
         layout="wide",
         initial_sidebar_state="collapsed",
     )
-    st.markdown(
-        """
-        <style>
-        .stApp {
-            background:
-                radial-gradient(ellipse at 82% 0%, rgba(32, 164, 125, .08), transparent 34%),
-                #f4f7fb;
-            color: #17243a;
-        }
-        [data-testid="stHeader"] {
-            background: rgba(244, 247, 251, .82);
-        }
-        [data-testid="stMainBlockContainer"] {
-            max-width: 1440px;
-            padding-top: 2rem;
-            padding-bottom: 4rem;
-        }
-        [data-testid="stSidebar"] > div:first-child {
-            background: linear-gradient(180deg, #101c30 0%, #14253d 100%);
-            border-right: 1px solid rgba(255, 255, 255, .08);
-        }
-        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p {
-            color: #bdc9dc;
-            font-size: .82rem;
-            font-weight: 600;
-        }
-        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 {
-            color: #f0f5fc;
-        }
-        [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
-            color: #96a9c2;
-        }
-        [data-testid="stSidebar"] input {
-            background: #192b44 !important;
-            color: #f3f7ff !important;
-            border-color: #314762 !important;
-            border-radius: 10px !important;
-        }
-        [data-testid="stSidebar"] [data-baseweb="input"] {
-            background: #192b44;
-            border-color: #314762;
-            border-radius: 10px;
-        }
-        [data-testid="stSidebar"] [data-baseweb="input"] input {
-            color: #f3f7ff;
-        }
-        [data-testid="stSidebar"] [data-testid="stDateInput"] [data-baseweb="input"],
-        [data-testid="stSidebar"] [data-testid="stNumberInput"] [data-baseweb="input"] {
-            background: #192b44 !important;
-            border: 1px solid #314762 !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stDateInputField"] {
-            background: #192b44 !important;
-            border: 1px solid #314762 !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stDateInputField"] [role="spinbutton"] {
-            color: #f3f7ff !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stDateInput"] button,
-        [data-testid="stSidebar"] [data-testid="stNumberInput"] button {
-            background: #192b44 !important;
-            color: #d3deec !important;
-            border-color: #314762 !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stSlider"] {
-            padding-top: .2rem;
-        }
-        [data-testid="stSidebar"] [data-testid="stSlider"] [role="slider"] {
-            background: #20c997 !important;
-            border-color: #20c997 !important;
-        }
-        .sidebar-brand {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            margin: .35rem 0 1.7rem;
-        }
-        .brand-mark {
-            display: grid;
-            place-items: center;
-            width: 42px;
-            height: 42px;
-            border-radius: 13px;
-            background: linear-gradient(145deg, #31d6a0, #16a77d);
-            color: #09291f;
-            font-size: 1.1rem;
-            font-weight: 900;
-            box-shadow: 0 8px 22px rgba(23, 194, 139, .25);
-        }
-        .brand-name {
-            color: #f6f8fc;
-            font-size: .98rem;
-            font-weight: 750;
-            letter-spacing: -.02em;
-        }
-        .brand-caption {
-            color: #91a3bd;
-            font-size: .72rem;
-            margin-top: 2px;
-        }
-        .sidebar-note {
-            margin-top: 1.3rem;
-            padding: 13px 14px;
-            border: 1px solid rgba(162, 184, 214, .18);
-            border-radius: 12px;
-            color: #aab9ce;
-            font-size: .76rem;
-            line-height: 1.6;
-            background: rgba(255, 255, 255, .035);
-        }
-        .hero {
-            position: relative;
-            overflow: hidden;
-            margin: .15rem 0 1.5rem;
-            padding: 30px 34px;
-            border: 1px solid rgba(255, 255, 255, .12);
-            border-radius: 22px;
-            background:
-                radial-gradient(circle at 88% 18%, rgba(48, 212, 160, .24), transparent 27%),
-                linear-gradient(118deg, #101c30 0%, #1b3552 72%, #17443f 140%);
-            box-shadow: 0 18px 42px rgba(22, 43, 69, .14);
-        }
-        .hero-layout {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 34px;
-        }
-        .hero-copy {
-            flex: 1;
-            min-width: 0;
-        }
-        .hero-kicker {
-            color: #66e0b5;
-            font-size: .7rem;
-            font-weight: 800;
-            letter-spacing: .16em;
-            text-transform: uppercase;
-        }
-        .hero h1 {
-            margin: 8px 0 7px;
-            color: #f7fbff;
-            font-size: clamp(2rem, 3.2vw, 2.8rem);
-            font-weight: 800;
-            letter-spacing: -.055em;
-        }
-        .hero p {
-            margin: 0;
-            color: #b7c8dc;
-            font-size: .98rem;
-        }
-        .hero-message {
-            max-width: 46rem;
-            margin-top: 14px !important;
-            color: #b9d5ff !important;
-            background: linear-gradient(90deg, #7eaaff 0%, #65e0bb 72%);
-            background-clip: text;
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            font-size: clamp(1.2rem, 2.4vw, 1.32rem) !important;
-            font-weight: 800;
-            line-height: 1.5;
-            text-wrap: balance;
-        }
-        .hero-badge {
-            display: inline-flex;
-            margin-top: 19px;
-            padding: 6px 10px;
-            border: 1px solid rgba(102, 224, 181, .28);
-            border-radius: 999px;
-            background: rgba(56, 205, 157, .1);
-            color: #9af0d2;
-            font-size: .72rem;
-            font-weight: 700;
-        }
-        .fng-card {
-            flex: 0 0 285px;
-            padding: 17px 19px;
-            border: 1px solid rgba(202, 222, 241, .16);
-            border-radius: 17px;
-            background: rgba(5, 15, 29, .3);
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04);
-        }
-        .fng-heading {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            color: #b7c8dc;
-            font-size: .72rem;
-            font-weight: 750;
-            letter-spacing: .04em;
-        }
-        .fng-market {
-            color: #8398b1;
-            font-size: .65rem;
-            font-weight: 600;
-            letter-spacing: 0;
-        }
-        .fng-value {
-            margin: 11px 0 10px;
-            color: #f7fbff;
-            font-size: 2rem;
-            font-weight: 800;
-            letter-spacing: -.05em;
-            line-height: 1;
-        }
-        .fng-value span {
-            margin-left: 5px;
-            color: #91a5bd;
-            font-size: .78rem;
-            font-weight: 600;
-            letter-spacing: 0;
-        }
-        .fng-meter {
-            height: 6px;
-            overflow: hidden;
-            border-radius: 99px;
-            background: rgba(221, 233, 245, .16);
-        }
-        .fng-meter span {
-            display: block;
-            height: 100%;
-            border-radius: inherit;
-            background: linear-gradient(90deg, #f17b68, #f7c66b, #55d7a4);
-        }
-        .fng-footer {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-            margin-top: 12px;
-        }
-        .fng-rating {
-            font-size: .75rem;
-            font-weight: 750;
-        }
-        .fng-rating.fear {
-            color: #ffb49f;
-        }
-        .fng-rating.neutral {
-            color: #f5d486;
-        }
-        .fng-rating.greed {
-            color: #7ee4b6;
-        }
-        .fng-rating.unavailable {
-            color: #c1ccda;
-        }
-        .fng-date {
-            color: #8297b0;
-            font-size: .65rem;
-        }
-        [data-testid="stMetric"] {
-            padding: 16px 18px;
-            border: 1px solid #e3eaf2;
-            border-radius: 15px;
-            background: rgba(255, 255, 255, .88);
-            box-shadow: 0 5px 16px rgba(25, 45, 70, .035);
-        }
-        [data-testid="stMetricLabel"] p {
-            color: #68778c;
-            font-size: .78rem;
-            font-weight: 650;
-        }
-        [data-testid="stMetricValue"] {
-            color: #15283e;
-            font-size: 1.25rem;
-            font-weight: 750;
-        }
-        [data-testid="stButton"] > button,
-        [data-testid="stDownloadButton"] > button {
-            min-height: 46px;
-            border: 1px solid #dbe5ed;
-            border-radius: 12px;
-            background: #fff;
-            color: #263a50;
-            font-weight: 700;
-            transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
-        }
-        [data-testid="stButton"] > button:hover,
-        [data-testid="stDownloadButton"] > button:hover {
-            transform: translateY(-1px);
-            border-color: #22b889;
-            box-shadow: 0 7px 18px rgba(23, 82, 71, .1);
-            color: #087c5a;
-        }
-        [data-testid="stButton"] > button[kind="primary"] {
-            border: 0;
-            background: linear-gradient(110deg, #16a77d, #20c997);
-            color: #062b21;
-            box-shadow: 0 9px 22px rgba(27, 174, 132, .2);
-        }
-        [data-testid="stButton"] > button[kind="primary"]:hover {
-            border: 0;
-            background: linear-gradient(110deg, #11966f, #17b987);
-            color: #062b21;
-        }
-        [data-testid="stAlert"] {
-            border-radius: 13px;
-            border: 1px solid #f1dfab;
-        }
-        [data-testid="stDataFrame"] {
-            overflow: hidden;
-            border: 1px solid #e1e9f1;
-            border-radius: 15px;
-            box-shadow: 0 7px 22px rgba(25, 45, 70, .045);
-        }
-        .section-kicker {
-            margin: 1.55rem 0 .2rem;
-            color: #15936e;
-            font-size: .69rem;
-            font-weight: 800;
-            letter-spacing: .14em;
-            text-transform: uppercase;
-        }
-        @media (max-width: 768px) {
-            [data-testid="stMainBlockContainer"] {
-                padding: 1rem 1rem 2rem;
-            }
-            .hero {
-                padding: 24px 22px;
-                border-radius: 17px;
-            }
-            .hero-layout {
-                align-items: stretch;
-                flex-direction: column;
-                gap: 22px;
-            }
-            .fng-card {
-                flex-basis: auto;
-            }
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
+    custom_css = (Path(__file__).parent / ".streamlit" / "custom.css").read_text(
+        encoding="utf-8"
     )
-    st.markdown(
-        """
-        <style>
-        :root {
-            color-scheme: dark;
-            font-variant-numeric: tabular-nums;
-        }
-        html, body, .stApp {
-            background: #131722 !important;
-            color: #D1D4DC !important;
-            font-variant-numeric: tabular-nums;
-        }
-        [data-testid="stHeader"],
-        [data-testid="stToolbar"],
-        [data-testid="stDecoration"],
-        #MainMenu,
-        footer {
-            display: none !important;
-        }
-        [data-testid="stMainBlockContainer"] {
-            max-width: 1600px;
-            padding: .55rem 1.25rem 2rem !important;
-        }
-        [data-testid="stSidebar"] > div:first-child {
-            background: #131722 !important;
-            border-right: 1px solid #2A2E39 !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
-        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 {
-            color: #D1D4DC !important;
-        }
-        [data-testid="stCaptionContainer"] p,
-        [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
-            color: #9598A1 !important;
-        }
-        [data-testid="stMainBlockContainer"] h1 {
-            font-size: 1.45rem !important;
-        }
-        [data-testid="stMainBlockContainer"] h2 {
-            font-size: 1.15rem !important;
-        }
-        [data-testid="stMainBlockContainer"] h3,
-        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 {
-            font-size: 1rem !important;
-            line-height: 1.35 !important;
-        }
-        [data-testid="stSidebar"] input,
-        [data-testid="stSidebar"] [data-baseweb="input"],
-        [data-testid="stSidebar"] [data-testid="stDateInputField"],
-        [data-testid="stSidebar"] [data-baseweb="select"] > div,
-        [data-testid="stSidebar"] [data-testid="stNumberInput"] button,
-        [data-testid="stSidebar"] [data-testid="stDateInput"] button {
-            background: #1E222D !important;
-            color: #D1D4DC !important;
-            border-color: #2A2E39 !important;
-            border-radius: 8px !important;
-        }
-        [data-testid="stSidebar"] [data-testid="stSlider"] [role="slider"] {
-            background: #2962FF !important;
-            border-color: #2962FF !important;
-        }
-        .hero,
-        .fng-card,
-        [data-testid="stMetric"],
-        [data-testid="stDataFrame"],
-        [data-testid="stAlert"],
-        [data-testid="stExpander"],
-        .stPlotlyChart {
-            background: #1E222D !important;
-            border: 1px solid #2A2E39 !important;
-            border-radius: 8px !important;
-            box-shadow: none !important;
-        }
-        .hero {
-            margin: .15rem 0 1.15rem;
-            padding: 14px 18px;
-            background: #1E222D !important;
-        }
-        .hero-layout {
-            gap: 20px;
-        }
-        .hero-title-row {
-            display: flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 10px;
-        }
-        .hero .brand-mark,
-        .brand-mark {
-            display: grid;
-            place-items: center;
-            width: 32px;
-            height: 32px;
-            border-radius: 8px;
-            background: #2962FF;
-            color: #FFFFFF;
-            font-size: .82rem;
-            font-weight: 800;
-            box-shadow: none;
-        }
-        .hero h1 {
-            margin: 0;
-            color: #D1D4DC;
-            font-size: 1.35rem;
-            font-weight: 700;
-            letter-spacing: -.025em;
-        }
-        .hero p {
-            margin-top: 6px;
-            color: #9598A1;
-            font-size: .78rem;
-        }
-        .hero-badge {
-            margin: 0;
-            padding: 4px 8px;
-            border: 1px solid rgba(41, 98, 255, .4);
-            border-radius: 4px;
-            background: rgba(41, 98, 255, .12);
-            color: #8CAFFF;
-            font-size: .62rem;
-            font-weight: 700;
-            letter-spacing: .08em;
-        }
-        .hero-status {
-            display: inline-block;
-            margin-top: 8px;
-            color: #9598A1;
-            font-size: .62rem;
-            letter-spacing: .08em;
-            text-transform: uppercase;
-        }
-        .fng-card {
-            flex-basis: 250px;
-            padding: 12px 14px;
-            background: #131722 !important;
-        }
-        .fng-heading,
-        .fng-value {
-            color: #D1D4DC;
-        }
-        .fng-value,
-        [data-testid="stMetricValue"] {
-            font-variant-numeric: tabular-nums;
-        }
-        .fng-meter {
-            background: #2A2E39;
-        }
-        .fng-meter span {
-            background: linear-gradient(90deg, #F23645, #F0B90B, #089981);
-        }
-        .fng-rating.fear {
-            color: #F23645;
-        }
-        .fng-rating.neutral {
-            color: #F0B90B;
-        }
-        .fng-rating.greed {
-            color: #089981;
-        }
-        [data-testid="stMetric"] {
-            padding: 12px 14px;
-        }
-        [data-testid="stMetricLabel"] p {
-            color: #9598A1 !important;
-            font-size: .74rem;
-        }
-        [data-testid="stMetricValue"] {
-            color: #D1D4DC !important;
-            font-size: 1.18rem;
-        }
-        [data-testid="stMetricDelta"] {
-            font-variant-numeric: tabular-nums;
-        }
-        [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Up"]) {
-            color: #089981 !important;
-            background: rgba(8, 153, 129, .14) !important;
-        }
-        [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Down"]) {
-            color: #F23645 !important;
-            background: rgba(242, 54, 69, .14) !important;
-        }
-        [data-testid="stButton"] > button,
-        [data-testid="stDownloadButton"] > button {
-            min-height: 38px;
-            border: 1px solid #2962FF !important;
-            border-radius: 6px !important;
-            background: #2962FF !important;
-            color: #FFFFFF !important;
-            font-weight: 650;
-            box-shadow: none !important;
-            transition: background .15s ease, border-color .15s ease;
-        }
-        [data-testid="stButton"] > button:hover,
-        [data-testid="stDownloadButton"] > button:hover,
-        [data-testid="stButton"] > button[kind="primary"]:hover {
-            border-color: #1E53E5 !important;
-            background: #1E53E5 !important;
-            color: #FFFFFF !important;
-            transform: none;
-        }
-        [data-testid="stAlert"] {
-            color: #D1D4DC !important;
-        }
-        [data-testid="stDataFrame"] {
-            overflow: hidden;
-        }
-        .section-kicker {
-            margin: 1.2rem 0 .2rem;
-            color: #8CAFFF !important;
-            font-size: .64rem;
-            font-weight: 700;
-            letter-spacing: .12em;
-        }
-        .sidebar-brand {
-            margin: .15rem 0 1.2rem;
-        }
-        .brand-name {
-            color: #D1D4DC;
-            font-size: .9rem;
-        }
-        .brand-caption {
-            color: #9598A1;
-        }
-        .sidebar-note {
-            border-color: #2A2E39;
-            border-radius: 8px;
-            background: #1E222D;
-            color: #9598A1;
-        }
-        input, textarea,
-        [data-baseweb="input"],
-        [data-baseweb="select"] > div {
-            background: #131722 !important;
-            color: #D1D4DC !important;
-            border-color: #2A2E39 !important;
-            border-radius: 6px !important;
-        }
-        [data-testid="stProgress"] > div {
-            background: #2A2E39 !important;
-        }
-        [data-testid="stProgress"] > div > div {
-            background: #2962FF !important;
-        }
-        .flow-positive {
-            color: #089981 !important;
-        }
-        .flow-negative {
-            color: #F23645 !important;
-        }
-        .flow-neutral {
-            color: #D1D4DC !important;
-        }
-        .trend-status {
-            margin-top: 5px;
-            font-size: .72rem;
-            font-weight: 650;
-        }
-        .flow-value {
-            padding: 14px 16px;
-            border: 1px solid #2A2E39;
-            border-radius: 8px;
-            background: #1E222D;
-            font-variant-numeric: tabular-nums;
-        }
-        .flow-value strong {
-            display: block;
-            margin-top: 6px;
-            font-size: 1.1rem;
-        }
-        @media (max-width: 768px) {
-            [data-testid="stMainBlockContainer"] {
-                max-width: 100%;
-                padding: 0.75rem 0.6rem 1.5rem !important;
-            }
-            .hero {
-                margin: 0 0 .75rem;
-                padding: 10px 12px;
-            }
-            .hero-layout {
-                align-items: stretch;
-                flex-direction: column;
-                gap: 8px;
-            }
-            .hero-message {
-                max-width: 100%;
-                font-size: 1.2rem !important;
-                text-wrap: pretty;
-            }
-            .hero h1 {
-                font-size: 1.05rem !important;
-            }
-            .hero p {
-                margin-top: 4px;
-                font-size: .72rem;
-            }
-            .hero-badge,
-            .hero-status {
-                font-size: .54rem !important;
-            }
-            .fng-card {
-                flex-basis: auto;
-                padding: 8px 10px;
-            }
-            [data-testid="stHorizontalBlock"] {
-                flex-wrap: wrap;
-                gap: .55rem;
-            }
-            [data-testid="stColumn"] {
-                width: 100% !important;
-                flex: 1 1 100% !important;
-            }
-            [data-testid="stButton"] > button,
-            [data-testid="stDownloadButton"] > button {
-                width: 100% !important;
-                min-height: 44px !important;
-            }
-            [data-testid="stRadio"] [role="radiogroup"] {
-                width: 100%;
-            }
-            [data-testid="stMetric"] {
-                min-height: 74px;
-            }
-            [data-testid="stDataFrame"] {
-                overflow-x: auto;
-            }
-            .stPlotlyChart,
-            [data-testid="stIFrame"] {
-                width: 100% !important;
-                max-width: 100% !important;
-                overflow: hidden;
-            }
-            .scan-card {
-                margin-bottom: 10px;
-                padding: 12px;
-                border: 1px solid #2A2E39;
-                border-radius: 8px;
-                background: #1E222D;
-                box-sizing: border-box;
-            }
-            .scan-card-grid {
-                display: grid;
-                grid-template-columns: 1fr 1fr;
-                gap: 8px;
-                margin: 8px 0;
-            }
-            .scan-card strong {
-                font-variant-numeric: tabular-nums;
-            }
-            .scan-card a {
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                min-height: 44px;
-                width: 100%;
-                margin-top: 10px;
-                border-radius: 6px;
-                background: #2962FF;
-                color: #FFFFFF !important;
-                font-weight: 700;
-                text-decoration: none;
-            }
-            .section-kicker {
-                margin-top: .85rem;
-            }
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    st.markdown(f"<style>{custom_css}</style>", unsafe_allow_html=True)
+
     @st.cache_data(ttl=900, show_spinner=False)
     def _cached_cnn_index() -> tuple[tuple[float, str, str] | None, str | None]:
         try:
@@ -1806,24 +1078,18 @@ def _render_streamlit_app() -> None:
     with stock_paper_tab:
         _render_paper_dashboard(
             st,
-            account_id="krx",
             title="민호봇 가상투자 (한국주식)",
             start_date_label="2026.12.12",
             chart_exchange="KRX",
             account_loader=load_account,
-            update_runner=run_daily_update,
-            reset_runner=reset_account,
         )
     with crypto_paper_tab:
         _render_paper_dashboard(
             st,
-            account_id="upbit",
             title="민호봇 가상투자 (가상화폐)",
             start_date_label="2026.12.12",
             chart_exchange="UPBIT",
             account_loader=load_upbit_account,
-            update_runner=run_upbit_daily_update,
-            reset_runner=reset_upbit_account,
         )
 
 

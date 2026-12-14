@@ -34,7 +34,7 @@ def test_parse_fred_csv_rejects_missing_series():
         parse_fred_rate_csv(content, today=date(2026, 1, 15))
 
 
-def test_rate_spread_figure_has_dark_theme_and_complete_hover_values():
+def test_rate_spread_figure_has_light_theme_and_complete_hover_values():
     import pandas as pd
 
     from app import _build_rate_spread_figure
@@ -54,7 +54,12 @@ def test_rate_spread_figure_has_dark_theme_and_complete_hover_values():
     assert figure.layout.plot_bgcolor == "rgba(0,0,0,0)"
     assert len(figure.data) == 4
     assert figure.data[0].fill == "tozeroy"
+    assert figure.data[0].line.color == "#F04452"
+    assert figure.data[0].line.shape == "spline"
+    assert figure.data[1].line.color == "#3182F6"
+    assert figure.data[2].line.color == "#3182F6"
     assert "한국 금리" in figure.data[2].hovertemplate
     assert "미국 금리" in figure.data[2].hovertemplate
     assert "한-미 스프레드" in figure.data[2].hovertemplate
-    assert figure.layout.yaxis.gridcolor == "#2A2E39"
+    assert figure.layout.font.color == "#191F28"
+    assert figure.layout.yaxis.showgrid is False
