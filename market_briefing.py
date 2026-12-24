@@ -128,12 +128,18 @@ def _log_data_failure(label: str, exc: Exception) -> None:
 
 def fetch_market_briefing(end_date: str) -> MarketBriefing:
     """Fetch independent daily market indicators concurrently, retaining partial results."""
-    from pykrx import stock
+    try:
+        from pykrx import stock
+    except Exception as exc:
+        _log_data_failure("PyKRX 세션 초기화", exc)
+        stock = None
 
     end = datetime.strptime(end_date, "%Y%m%d")
     start_date = (end - timedelta(days=75)).strftime("%Y%m%d")
 
     def _fetch_krx_index(name: str, ticker: str) -> MarketQuote | None:
+        if stock is None:
+            return None
         try:
             history = stock.get_index_ohlcv_by_date(start_date, end_date, ticker)
             return _quote_from_closes(history["종가"], include_sma20=True)
@@ -158,6 +164,8 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             return None
 
     def _fetch_flow(investor: str) -> float | None:
+        if stock is None:
+            return None
         try:
             data = stock.get_market_net_purchases_of_equities_by_ticker(
                 end_date,
@@ -176,6 +184,8 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             return None
 
     def _fetch_classification(market: str) -> pd.DataFrame | None:
+        if stock is None:
+            return None
         try:
             raw_frame = stock.get_market_sector_classifications(end_date, market)
             return _clean_classifications(raw_frame)

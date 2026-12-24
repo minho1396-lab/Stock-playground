@@ -56,8 +56,6 @@ def test_top_sectors_use_market_cap_weighted_returns():
 
 
 def test_briefing_keeps_other_indicators_when_sources_fail(monkeypatch):
-    from pykrx import stock
-
     def index_history(*args):
         ticker = args[2]
         if ticker == "1001":
@@ -98,17 +96,12 @@ def test_briefing_keeps_other_indicators_when_sources_fail(monkeypatch):
                 index=pd.date_range("2026-12-10", periods=2),
             )
 
-    monkeypatch.setattr(stock, "get_index_ohlcv_by_date", index_history)
-    monkeypatch.setattr(
-        stock,
-        "get_market_net_purchases_of_equities_by_ticker",
-        net_purchases,
+    fake_stock = SimpleNamespace(
+        get_index_ohlcv_by_date=index_history,
+        get_market_net_purchases_of_equities_by_ticker=net_purchases,
+        get_market_sector_classifications=sector_classifications,
     )
-    monkeypatch.setattr(
-        stock,
-        "get_market_sector_classifications",
-        sector_classifications,
-    )
+    monkeypatch.setitem(sys.modules, "pykrx", SimpleNamespace(stock=fake_stock))
     monkeypatch.setitem(
         sys.modules,
         "yfinance",
@@ -125,3 +118,34 @@ def test_briefing_keeps_other_indicators_when_sources_fail(monkeypatch):
     assert briefing.breadth.advancing == 1
     assert briefing.markets == ("KOSDAQ",)
     assert briefing.sectors[0].name == "반도체"
+
+
+def test_briefing_survives_pykrx_import_failure(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def broken_pykrx_import(name, *args, **kwargs):
+        if name == "pykrx":
+            raise ValueError("KRX login server returned empty body")
+        return real_import(name, *args, **kwargs)
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def history(self, **kwargs):
+            return pd.DataFrame(
+                {"Close": [1400.0, 1410.0]},
+                index=pd.date_range("2026-12-23", periods=2),
+            )
+
+    monkeypatch.setattr(builtins, "__import__", broken_pykrx_import)
+    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(Ticker=FakeTicker))
+
+    briefing = fetch_market_briefing("20261224")
+
+    assert briefing.quotes["kospi"] is None
+    assert briefing.quotes["usdkrw"].close == 1410.0
+    assert briefing.flows_eok["외국인"] is None
+    assert briefing.breadth is None

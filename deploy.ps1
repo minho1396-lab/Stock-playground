@@ -144,7 +144,7 @@ trap 'rm -f "$cron_tmp"' EXIT
 crontab -l 2>/dev/null | awk '
     $0 == "# BEGIN MINHO_UPBIT_PAPER_BOT" { skip = 1; next }
     $0 == "# END MINHO_UPBIT_PAPER_BOT" { skip = 0; next }
-    !skip { print }
+    !skip && $0 !~ /run_paper_bot\.py|run_upbit_bot\.py|run_us_paper_bot\.py/ { print }
 ' > "$cron_tmp" || true
 {
     cat "$cron_tmp"

@@ -223,7 +223,7 @@ def _build_tv_ticker_tape_html() -> str:
         ],
         "showSymbolLogo": True,
         "isTransparent": False,
-        "displayMode": "adaptive",
+        "displayMode": "compact",
         "colorTheme": "dark",
         "locale": "kr",
     }
@@ -231,7 +231,7 @@ def _build_tv_ticker_tape_html() -> str:
 <html>
 <head>
   <style>
-    html, body {{ margin: 0; padding: 0; background: #131722; overflow: hidden; width: 100%; height: 46px; }}
+    html, body {{ margin: 0; padding: 0; background: #131722; overflow: hidden; width: 100%; height: 50px; }}
   </style>
 </head>
 <body>
@@ -251,7 +251,9 @@ def _build_tv_superchart_html(
     height: int = 660,
 ) -> str:
     config = {
-        "autosize": True,
+        "width": "100%",
+        "height": height,
+        "autosize": False,
         "symbol": tv_symbol,
         "interval": interval,
         "timezone": "Asia/Seoul",
@@ -1814,13 +1816,9 @@ def _render_superchart_terminal(
             return UpbitPublicAPI(delay_seconds=0.0).get_daily_ohlcv(data_symbol, count=150)
         return USMarketDataAPI().get_daily_ohlcv(data_symbol, period="6mo")
 
-    # Clean, intuitive top control strip
-    ctrl_sym, ctrl_mode, ctrl_tf, ctrl_search = st.columns(
-        [1.55, 1.35, 1.5, 1.35],
-        gap="small",
-        vertical_alignment="center",
-    )
-    with ctrl_search:
+    # Clean, balanced 2-row control strip (prevents clipping at 1024-1280px viewports)
+    row1_sym, row1_search = st.columns([2.2, 1.3], gap="small", vertical_alignment="center")
+    with row1_search:
         search_query = st.text_input(
             "종목 검색",
             value="",
@@ -1831,7 +1829,7 @@ def _render_superchart_terminal(
         resolved = _resolve_symbol_query(search_query)
         if resolved is not None:
             active = resolved
-    with ctrl_sym:
+    with row1_sym:
         st.markdown(
             f"""
             <div class="studio-symbol">
@@ -1842,7 +1840,9 @@ def _render_superchart_terminal(
             """,
             unsafe_allow_html=True,
         )
-    with ctrl_mode:
+
+    row2_mode, row2_tf = st.columns([1.4, 2.1], gap="small", vertical_alignment="center")
+    with row2_mode:
         chart_mode = st.segmented_control(
             "차트 모드",
             options=["TradingView 차트", "퀀트 시그널"],
@@ -1850,7 +1850,7 @@ def _render_superchart_terminal(
             label_visibility="collapsed",
             key="tv_chart_mode_seg",
         ) or "TradingView 차트"
-    with ctrl_tf:
+    with row2_tf:
         tf_map = {"15분": "15", "1시간": "60", "4시간": "240", "일봉": "D", "주봉": "W"}
         tf_choice = st.segmented_control(
             "타임프레임",
@@ -2873,7 +2873,7 @@ def _render_streamlit_app() -> None:
         )
 
     # 1. Live TradingView Ticker Tape
-    components.html(_build_tv_ticker_tape_html(), height=48, scrolling=False)
+    components.html(_build_tv_ticker_tape_html(), height=54, scrolling=False)
 
     # 2. Clean Brand Header Bar
     cnn_reading, _ = _cached_cnn_index()
@@ -3118,9 +3118,20 @@ def _render_streamlit_app() -> None:
         _render_live_kr_flow_fragment("market_tab", compact=False)
 
         st.markdown('<div class="section-kicker">MARKET OVERVIEW</div>', unsafe_allow_html=True)
-        with st.spinner("시장 지표를 불러오는 중입니다..."):
-            briefing = _cached_market_briefing(scan_date.strftime("%Y%m%d"))
+        try:
+            with st.spinner("시장 지표를 불러오는 중입니다..."):
+                briefing = _cached_market_briefing(scan_date.strftime("%Y%m%d"))
+        except Exception as exc:
+            LOGGER.warning("시장 브리핑 조회 실패: %s", exc)
+            briefing = MarketBriefing(
+                quotes={},
+                flows_eok={"외국인": None, "기관": None, "개인": None},
+                breadth=None,
+                sectors=None,
+                markets=(),
+            )
 
+        live_fallback = fetch_realtime_kr_flows()
         quote_cards = st.columns(4, gap="small")
         quote_definitions = (
             ("코스피", "kospi", True, ""),
@@ -3131,8 +3142,14 @@ def _render_streamlit_app() -> None:
         for column, (label, key, show_trend, unit) in zip(quote_cards, quote_definitions):
             quote = briefing.quotes.get(key)
             with column:
+                if quote is None and key in {"kospi", "kosdaq"}:
+                    snap = live_fallback.kospi if key == "kospi" else live_fallback.kosdaq
+                    if snap is not None and snap.close is not None and snap.change_pct is not None:
+                        st.metric(label, f"{snap.close:,.2f}", delta=f"{snap.change_pct:+.2f}%")
+                        st.caption("실시간 피드 기준")
+                        continue
                 if quote is None:
-                    st.metric(label, "조회 실패")
+                    st.metric(label, "조회 대기")
                     continue
                 st.metric(label, f"{quote.close:,.2f}{unit}", delta=f"{quote.change_pct:+.2f}%")
                 if show_trend and quote.above_sma20 is not None:
