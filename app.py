@@ -780,6 +780,44 @@ def _render_scanner_tab(
         st.caption("텔레그램 전송을 사용하려면 .env에 TELEGRAM_TOKEN과 TELEGRAM_CHAT_ID를 설정하세요.")
 
 
+def _render_inline_swing_chart(
+    st: Any,
+    *,
+    key_prefix: str,
+    rows: list[tuple[str, str, str]],
+    currency: str,
+) -> None:
+    """Allow instant inline inspection of any scanned swing candidate with Buy/Sell 1,2,3 markers."""
+    if not rows:
+        return
+    with st.expander("📈 검색된 스윙 종목 · 매수·매도 1·2·3 포인트 차트 바로 보기", expanded=False):
+        label_map = {lbl: (data_sym, tv_sym) for lbl, data_sym, tv_sym in rows}
+        picked_lbl = st.selectbox(
+            "분석할 종목 선택",
+            options=list(label_map.keys()),
+            key=f"inline_chart_pick_{key_prefix}",
+        )
+        if picked_lbl:
+            data_sym, tv_sym = label_map[picked_lbl]
+            try:
+                with st.spinner(f"{picked_lbl} RSI·MACD 매수·매도 포인트 분석 중..."):
+                    ohlcv = fetch_live_ohlcv(data_sym, "일봉")
+                    tv_res = analyze_tv_strategies(ohlcv)
+                    pts, assess = extract_numbered_trade_points(tv_res.enriched)
+                fmt = (lambda v: f"${v:,.2f}") if currency == "USD" else (lambda v: f"₩{v:,.0f}")
+                k1, k2, k3 = st.columns(3, gap="small")
+                k1.metric("매수 적정성", f"{assess['buy_score']} / 100", assess["verdict"], delta_color="off", delta_arrow="off")
+                k2.metric("현재가 · RSI/MACD", fmt(tv_res.close), f"RSI {assess['rsi14']:.1f} · {assess['macd_state']}", delta_color="off", delta_arrow="off")
+                k3.metric("동적 손절 / 목표", f"{fmt(tv_res.dynamic_stop)} / {fmt(tv_res.dynamic_target)}", f"컨플루언스 {tv_res.confluence_score}점", delta_color="off", delta_arrow="off")
+                st.plotly_chart(
+                    _build_tv_pro_chart(tv_res, tv_sym, currency=currency, trade_points=pts),
+                    width="stretch",
+                    config={"displayModeBar": False, "responsive": True},
+                )
+            except Exception as exc:
+                st.warning(f"차트 데이터를 불러오지 못했습니다: {exc}")
+
+
 def _render_kr_3day_scanner_tab(
     st: Any,
     scan_date: date,
@@ -863,9 +901,57 @@ def _render_kr_3day_scanner_tab(
             if st.session_state.get("scan_complete"):
                 results = st.session_state["scan_results"]
                 if results.empty:
-                    st.info("조건에 맞는 종목이 없습니다.")
+                    st.info("조건에 맞는 종목이 없습니다. 좌측 사이드바에서 시가총액·거래대금·수급 집계일 조건을 완화해 보세요.")
                 else:
-                    st.dataframe(results, width="stretch", hide_index=True)
+                    km1, km2, km3 = st.columns(3, gap="small")
+                    km1.metric("KRX 3일 스윙 후보", f"{len(results)}개")
+                    top_score = int(results["3일 점수"].max()) if "3일 점수" in results.columns else 0
+                    km2.metric(
+                        "최고 3일 점수",
+                        f"{top_score}점",
+                        str(results.iloc[0]["종목명"]),
+                        delta_color="off",
+                        delta_arrow="off",
+                    )
+                    avg_flow = (
+                        float(results["외인(억)"].mean() + results["기관(억)"].mean())
+                        if {"외인(억)", "기관(억)"}.issubset(results.columns)
+                        else 0.0
+                    )
+                    km3.metric("평균 외인+기관", f"{avg_flow:+,.0f}억")
+
+                    signed_cols = [c for c in ("등락률(%)", "외인(억)", "기관(억)") if c in results.columns]
+                    st.dataframe(
+                        results.style.map(_signed_number_style, subset=signed_cols) if signed_cols else results,
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "현재가": st.column_config.NumberColumn("현재가", format="%,d원", width="small"),
+                            "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
+                            "3일 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
+                            "셋업 유형": st.column_config.TextColumn("셋업", width="medium"),
+                            "RSI14": st.column_config.NumberColumn("RSI14", format="%.1f", width="small"),
+                            "외인(억)": st.column_config.NumberColumn("외인 수급", format="%+,.0f억", width="small"),
+                            "기관(억)": st.column_config.NumberColumn("기관 수급", format="%+,.0f억", width="small"),
+                            "추천손절(-2ATR)": st.column_config.NumberColumn("3일 손절", format="%,d원", width="small"),
+                            "1차익절(+3ATR)": st.column_config.NumberColumn("3일 목표", format="%,d원", width="small"),
+                            "추천 사유": st.column_config.TextColumn("추천 사유", width="large"),
+                            "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
+                        },
+                    )
+                    krx_chart_rows = [
+                        (f"{r['종목명']} ({str(r['티커']).zfill(6)}) · {int(r.get('3일 점수', 0))}점", f"{str(r['티커']).zfill(6)}.KS", f"KRX:{str(r['티커']).zfill(6)}")
+                        for _, r in results.head(15).iterrows()
+                    ]
+                    _render_inline_swing_chart(st, key_prefix="krx_all_3d", rows=krx_chart_rows, currency="KRW")
+                    st.download_button(
+                        "📥 KRX 3일 스윙 CSV 다운로드",
+                        data=results.to_csv(index=False).encode("utf-8-sig"),
+                        file_name=f"minhoview_krx_all_3d_{st.session_state.get('scan_date', '')}.csv",
+                        mime="text/csv",
+                        width="stretch",
+                        key="dl_krx_all_3d_csv",
+                    )
             else:
                 st.info("KRX 마감 확정 데이터로 전종목 3거래일 스윙 후보를 찾으려면 스캔을 실행하세요.")
         else:
@@ -883,9 +969,9 @@ def _render_kr_3day_scanner_tab(
     all_kr_sectors = sorted({item[3] for item in KR_LEADER_UNIVERSE})
     c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.5, 1.1], vertical_alignment="bottom", gap="small")
     with c1:
-        kr_min_score = st.slider("최소 3일 스윙 점수", 45, 85, 62, 2, key="kr_fast_min_score")
+        kr_min_score = st.slider("최소 3일 스윙 점수", 45, 85, 60, 2, key="kr_fast_min_score")
     with c2:
-        kr_min_rvol = st.slider("최소 RVOL", 0.4, 2.5, 0.8, 0.1, key="kr_fast_min_rvol")
+        kr_min_rvol = st.slider("최소 RVOL", 0.3, 2.5, 0.6, 0.1, key="kr_fast_min_rvol")
     with c3:
         kr_sectors = st.multiselect("섹터 필터 (전체 30종목)", all_kr_sectors, default=[], key="kr_fast_sectors")
     with c4:
@@ -893,6 +979,7 @@ def _render_kr_3day_scanner_tab(
 
     if st.button("🔍 한국주식 3일 스윙 스캔 시작", type="primary", width="stretch", key="run_kr_fast_3d"):
         st.session_state["kr_fast_complete"] = False
+        st.session_state["kr_fast_relaxed"] = False
         try:
             cfg = KRFast3DayConfig(
                 min_score=int(kr_min_score),
@@ -902,6 +989,15 @@ def _render_kr_3day_scanner_tab(
             )
             with st.spinner("한국 주도주 30종목 3거래일 스윙 점수 + 실시간 외인·기관 수급 분석 중..."):
                 kr_res = run_kr_fast_3day_scanner(cfg)
+                if kr_res.empty:
+                    relaxed_cfg = KRFast3DayConfig(
+                        min_score=40,
+                        min_rvol=0.0,
+                        require_positive_flow=False,
+                        sectors=tuple(kr_sectors),
+                    )
+                    kr_res = run_kr_fast_3day_scanner(relaxed_cfg).head(5)
+                    st.session_state["kr_fast_relaxed"] = not kr_res.empty
             st.session_state["kr_fast_results"] = kr_res
             st.session_state["kr_fast_complete"] = True
         except Exception as exc:
@@ -914,8 +1010,10 @@ def _render_kr_3day_scanner_tab(
 
     kr_res: pd.DataFrame = st.session_state["kr_fast_results"]
     if kr_res.empty:
-        st.info("조건을 충족하는 한국주식 3일 스윙 종목이 없습니다. 최소 점수 기준을 조금 낮춰 다시 검색해 보세요.")
+        st.info("조건을 충족하는 한국주식 3일 스윙 종목이 없습니다. 섹터 필터를 비우거나 다시 시도해 보세요.")
         return
+    if st.session_state.get("kr_fast_relaxed"):
+        st.info("설정한 엄격 기준을 통과한 종목이 없어, 현재 시점 3일 스윙 점수 상위 5개 참고 후보를 표시합니다.")
 
     m1, m2, m3 = st.columns(3, gap="small")
     m1.metric("3일 스윙 후보", f"{len(kr_res)}개")
@@ -973,6 +1071,17 @@ def _render_kr_3day_scanner_tab(
                 "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
             },
         )
+
+    kr_yf_map = {item[0]: item[1] for item in KR_LEADER_UNIVERSE}
+    kr_chart_rows = [
+        (
+            f"{r['종목명']} ({r['티커']}) · {int(r['3일 점수'])}점 ({r['셋업 유형']})",
+            kr_yf_map.get(str(r["티커"]), f"{r['티커']}.KS"),
+            f"KRX:{r['티커']}",
+        )
+        for _, r in kr_res.head(15).iterrows()
+    ]
+    _render_inline_swing_chart(st, key_prefix="kr_fast_3d", rows=kr_chart_rows, currency="KRW")
 
     telegram_config = ScannerConfig.from_environment()
     tg_col, csv_col = st.columns(2, gap="small")
@@ -1035,7 +1144,7 @@ def _render_us_scanner_tab(st: Any) -> None:
             "최소 스윙 점수",
             min_value=40,
             max_value=90,
-            value=62,
+            value=60,
             step=2,
             disabled=(us_mode == "pullback"),
             key="us_scan_min_score",
@@ -1045,16 +1154,16 @@ def _render_us_scanner_tab(st: Any) -> None:
             "최대 RSI14",
             min_value=30,
             max_value=85,
-            value=72 if us_mode != "pullback" else 48,
+            value=74 if us_mode != "pullback" else 52,
             step=1,
             key="us_scan_max_rsi",
         )
     with f4:
         min_rvol = st.slider(
             "최소 RVOL",
-            min_value=0.4,
+            min_value=0.3,
             max_value=2.5,
-            value=0.8,
+            value=0.6,
             step=0.1,
             key="us_scan_min_rvol",
         )
@@ -1070,7 +1179,7 @@ def _render_us_scanner_tab(st: Any) -> None:
     with opt_col2:
         req_supertrend = st.checkbox(
             "SuperTrend 상승 추세만",
-            value=True,
+            value=False,
             disabled=(us_mode == "pullback"),
             key="us_scan_req_st",
         )
@@ -1079,6 +1188,7 @@ def _render_us_scanner_tab(st: Any) -> None:
 
     if run_clicked:
         st.session_state["us_scan_complete"] = False
+        st.session_state["us_scan_relaxed"] = False
         try:
             cfg = USScannerConfig(
                 mode=us_mode,
@@ -1088,8 +1198,19 @@ def _render_us_scanner_tab(st: Any) -> None:
                 min_rvol=float(min_rvol),
                 sectors=tuple(selected_sectors),
             )
-            with st.spinner("미국 대표 40대 주도주 3거래일 스윙 조건 병렬 분석 중..."):
+            with st.spinner("미국 대표 40대 주도주 3거래일 스윙 조건 병렬 분석 중 (장중 거래량 자동 보정)..."):
                 us_results = run_us_scanner(cfg)
+                if us_results.empty:
+                    relaxed_cfg = USScannerConfig(
+                        mode="swing_3d",
+                        min_confluence_score=40,
+                        require_supertrend_bull=False,
+                        max_rsi=85.0,
+                        min_rvol=0.0,
+                        sectors=tuple(selected_sectors),
+                    )
+                    us_results = run_us_scanner(relaxed_cfg).head(5)
+                    st.session_state["us_scan_relaxed"] = not us_results.empty
             st.session_state["us_scan_results"] = us_results
             st.session_state["us_scan_complete"] = True
         except Exception as exc:
@@ -1102,8 +1223,10 @@ def _render_us_scanner_tab(st: Any) -> None:
 
     us_results: pd.DataFrame = st.session_state["us_scan_results"]
     if us_results.empty:
-        st.info("조건을 충족하는 미국주식 종목이 없습니다. 최소 점수나 RVOL 기준을 낮춰 다시 검색해 보세요.")
+        st.info("조건을 충족하는 미국주식 종목이 없습니다. 섹터 필터를 비우거나 다시 검색해 보세요.")
         return
+    if st.session_state.get("us_scan_relaxed"):
+        st.info("설정한 엄격 조건 통과 종목이 없어, 현재 기준 3일 스윙 점수 상위 5개 참고 후보를 표시합니다.")
 
     top_m1, top_m2, top_m3 = st.columns(3, gap="small")
     top_m1.metric("3일 스윙 후보", f"{len(us_results)}개")
@@ -1176,6 +1299,16 @@ def _render_us_scanner_tab(st: Any) -> None:
                 "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
             },
         )
+
+    us_chart_rows = [
+        (
+            f"{r['종목명']} ({r['티커']}) · {int(r['TV 점수'])}점 ({r.get('셋업 유형', '')})",
+            str(r["티커"]),
+            str(r["티커"]),
+        )
+        for _, r in us_results.head(15).iterrows()
+    ]
+    _render_inline_swing_chart(st, key_prefix="us_3d", rows=us_chart_rows, currency="USD")
 
     telegram_config = ScannerConfig.from_environment()
     tg_col, csv_col = st.columns(2, gap="small")

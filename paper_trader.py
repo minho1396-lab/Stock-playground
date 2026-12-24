@@ -357,8 +357,10 @@ def update_account(
 def run_daily_update(
     trade_date: str | None = None,
     data_path: str | Path = DEFAULT_DATA_PATH,
+    strategy_mode: str = "swing_3d",
 ) -> dict[str, Any]:
     """Load local KRX credentials, scan candidates, and apply the daily update."""
+    from dataclasses import replace
     from dotenv import load_dotenv
 
     from kr_swing_scanner import (
@@ -384,8 +386,13 @@ def run_daily_update(
     if account["last_updated_date"] == effective_date:
         LOGGER.info("가상계좌 %s 업데이트가 이미 완료되어 스캔을 생략합니다.", effective_date)
         return account
-    candidates = run_scanner(
+    scan_cfg = replace(
         ScannerConfig.from_environment(),
+        strategy_mode=strategy_mode,
+        request_delay_seconds=0.0,
+    )
+    candidates = run_scanner(
+        scan_cfg,
         end_date=effective_date,
         send_alert=False,
     )

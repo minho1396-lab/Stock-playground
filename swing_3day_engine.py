@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -25,6 +27,70 @@ from tv_strategies import (
     compute_vwap_ribbon,
     normalize_ohlcv_frame,
 )
+
+KST = ZoneInfo("Asia/Seoul")
+NY_TZ = ZoneInfo("America/New_York")
+
+
+def compute_effective_rvol(
+    df: pd.DataFrame,
+    raw_rvol_series: pd.Series,
+    *,
+    market: str = "AUTO",
+    as_of: datetime | None = None,
+) -> tuple[float, bool]:
+    """Project intraday partial-bar volume to full-day run-rate RVOL during live sessions.
+
+    Prevents live morning/early-session scans from collapsing RVOL to ~0.1x and rejecting
+    every valid swing candidate. Completed historical bars return exact raw RVOL unchanged.
+    """
+    raw_rvol = float(raw_rvol_series.iloc[-1]) if np.isfinite(raw_rvol_series.iloc[-1]) else 1.0
+    prev_rvol = (
+        float(raw_rvol_series.iloc[-2])
+        if len(raw_rvol_series) >= 2 and np.isfinite(raw_rvol_series.iloc[-2])
+        else raw_rvol
+    )
+    if not isinstance(df.index, pd.DatetimeIndex) or len(df.index) == 0:
+        return round(raw_rvol, 2), False
+
+    last_date = df.index[-1].date()
+    now_utc = as_of if as_of is not None else datetime.now(KST)
+
+    elapsed_ratio: float | None = None
+    if market == "KR":
+        now_kst = now_utc.astimezone(KST) if now_utc.tzinfo else now_utc.replace(tzinfo=KST)
+        if last_date == now_kst.date() and dtime(9, 0) <= now_kst.time() < dtime(15, 30):
+            open_dt = datetime.combine(now_kst.date(), dtime(9, 0), tzinfo=KST)
+            elapsed_min = max(1.0, (now_kst - open_dt).total_seconds() / 60.0)
+            elapsed_ratio = min(1.0, max(0.08, elapsed_min / 390.0))
+    elif market == "US":
+        now_ny = now_utc.astimezone(NY_TZ) if now_utc.tzinfo else now_utc.replace(tzinfo=NY_TZ)
+        if last_date == now_ny.date() and dtime(9, 30) <= now_ny.time() < dtime(16, 0):
+            open_dt = datetime.combine(now_ny.date(), dtime(9, 30), tzinfo=NY_TZ)
+            elapsed_min = max(1.0, (now_ny - open_dt).total_seconds() / 60.0)
+            elapsed_ratio = min(1.0, max(0.08, elapsed_min / 390.0))
+    else:
+        now_ny = now_utc.astimezone(NY_TZ) if now_utc.tzinfo else now_utc.replace(tzinfo=NY_TZ)
+        now_kst = now_utc.astimezone(KST) if now_utc.tzinfo else now_utc.replace(tzinfo=KST)
+        if last_date == now_ny.date() and dtime(9, 30) <= now_ny.time() < dtime(16, 0):
+            open_dt = datetime.combine(now_ny.date(), dtime(9, 30), tzinfo=NY_TZ)
+            elapsed_min = max(1.0, (now_ny - open_dt).total_seconds() / 60.0)
+            elapsed_ratio = min(1.0, max(0.08, elapsed_min / 390.0))
+        elif last_date == now_kst.date() and dtime(9, 0) <= now_kst.time() < dtime(15, 30):
+            open_dt = datetime.combine(now_kst.date(), dtime(9, 0), tzinfo=KST)
+            elapsed_min = max(1.0, (now_kst - open_dt).total_seconds() / 60.0)
+            elapsed_ratio = min(1.0, max(0.08, elapsed_min / 390.0))
+
+    if elapsed_ratio is not None and elapsed_ratio < 0.95:
+        projected = min(raw_rvol / elapsed_ratio, max(prev_rvol * 2.2, 3.5))
+        return round(max(raw_rvol, projected), 2), True
+
+    # Guard against half-day holiday sessions (e.g., Christmas Eve 13:00 ET close)
+    now_ny = now_utc.astimezone(NY_TZ) if now_utc.tzinfo else now_utc.replace(tzinfo=NY_TZ)
+    if market in {"US", "AUTO"} and last_date == now_ny.date() and raw_rvol < 0.45 and prev_rvol >= 0.6:
+        return round(max(raw_rvol * 2.0, prev_rvol * 0.85), 2), True
+
+    return round(raw_rvol, 2), False
 
 
 @dataclass(frozen=True)
@@ -52,6 +118,8 @@ def evaluate_3day_swing(
     *,
     foreign_3d_eok: float | None = None,
     institution_3d_eok: float | None = None,
+    market: str = "AUTO",
+    as_of: datetime | None = None,
 ) -> Swing3DayResult:
     """Score how suitable a stock is right now for a 3-trading-day swing (0~100)."""
     df = normalize_ohlcv_frame(frame)
@@ -66,6 +134,9 @@ def evaluate_3day_swing(
     rsi14_s = _wilder_rsi(close_s, 14)
     ema8_s = close_s.ewm(span=8, adjust=False).mean()
     ema20_s = close_s.ewm(span=20, adjust=False).mean()
+    ema12_s = close_s.ewm(span=12, adjust=False).mean()
+    ema26_s = close_s.ewm(span=26, adjust=False).mean()
+    macd_hist_s = (ema12_s - ema26_s) - (ema12_s - ema26_s).ewm(span=9, adjust=False).mean()
     st_df = compute_supertrend(df, period=10, multiplier=3.0)
     sqz_df = compute_squeeze_momentum(df)
     vwap_df = compute_vwap_ribbon(df, vwap_window=20)
@@ -84,8 +155,17 @@ def evaluate_3day_swing(
     prev_ema8 = float(ema8_s.iloc[-2])
     ema20 = float(ema20_s.iloc[-1])
     vwap20 = float(vwap_df["vwap20"].iloc[-1])
-    rvol = float(vwap_df["rvol"].iloc[-1])
+    inferred_market = market
+    if inferred_market == "AUTO" and (foreign_3d_eok is not None or institution_3d_eok is not None):
+        inferred_market = "KR"
+    rvol, rvol_projected = compute_effective_rvol(
+        df,
+        vwap_df["rvol"],
+        market=inferred_market,
+        as_of=as_of,
+    )
     st_bull = int(st_df["supertrend_dir"].iloc[-1]) == 1
+    macd_rising = bool(float(macd_hist_s.iloc[-1]) > float(macd_hist_s.iloc[-2]))
 
     change_pct = ((close / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
     ret_3d_pct = ((close / float(close_s.iloc[-4])) - 1.0) * 100.0 if len(close_s) >= 4 and close_s.iloc[-4] > 0 else 0.0
@@ -113,11 +193,12 @@ def evaluate_3day_swing(
     high_10d = float(high_s.iloc[-11:-1].max()) if len(high_s) >= 11 else float(high_s.iloc[:-1].max())
     pullback_from_high = (high_10d - float(low_s.iloc[-4:].min())) / high_10d * 100.0 if high_10d > 0 else 0.0
     snapback_hit = False
-    if min_rsi2_3d <= 30.0 and rsi2 > prev_rsi2 and close >= open_p:
+    overextended_short = bool(rsi2 >= 94.0 and ret_3d_pct >= 6.0)
+    if min_rsi2_3d <= 35.0 and rsi2 > prev_rsi2 and close >= open_p and rsi2 <= 82.0:
         f2 += 10
         snapback_hit = True
-        tags.append(f"RSI(2) 스냅백")
-    elif 1.5 <= pullback_from_high <= 9.0 and close > open_p and close > prev_close:
+        tags.append("RSI(2) 스냅백")
+    elif 1.5 <= pullback_from_high <= 9.0 and close > open_p and close > prev_close and rsi2 <= 85.0:
         f2 += 8
         snapback_hit = True
         tags.append("3일 눌림 반등")
@@ -131,9 +212,9 @@ def evaluate_3day_swing(
         f2 += 3
 
     # Guard against chasing already parabolic moves (bad for next 3 days!)
-    if ret_3d_pct < 12.0 and rsi14 <= 72.0:
+    if ret_3d_pct < 9.0 and rsi14 <= 70.0 and not overextended_short:
         f2 += 4
-    elif ret_3d_pct >= 18.0 or rsi14 >= 82.0:
+    elif ret_3d_pct >= 14.0 or rsi14 >= 80.0 or (rsi2 >= 96.0 and ret_3d_pct >= 7.5):
         f2 = max(0, f2 - 6)
     f2 = min(20, f2)
 
@@ -147,7 +228,7 @@ def evaluate_3day_swing(
     prev_sqz_mom = float(sqz_df["squeeze_mom"].iloc[-2]) if np.isfinite(sqz_df["squeeze_mom"].iloc[-2]) else 0.0
 
     if had_contraction and (micro_breakout or sqz_mom > prev_sqz_mom):
-        f3 += 11
+        f3 += 10
         tags.append("변동성 응축 돌파")
     elif had_contraction:
         f3 += 6
@@ -156,19 +237,22 @@ def evaluate_3day_swing(
         tags.append("3일 고점 돌파")
 
     if st_bull:
-        f3 += 6
-    if sqz_mom > prev_sqz_mom:
+        f3 += 5
+    if macd_rising:
         f3 += 3
+        tags.append("MACD 상승")
+    if sqz_mom > prev_sqz_mom:
+        f3 += 2
     f3 = min(20, f3)
 
     # 4. 3-Day Money Flow & Volume Ignition (20 pts)
     f4 = 0
-    if rvol >= 1.4 and close >= open_p:
+    if rvol >= 1.35 and close >= open_p:
         f4 += 10
-        tags.append(f"RVOL {rvol:.1f}x")
-    elif rvol >= 1.1 and close >= open_p:
+        tags.append(f"RVOL {rvol:.1f}x" + ("(장중환산)" if rvol_projected else ""))
+    elif rvol >= 0.95 and close >= open_p:
         f4 += 7
-    elif float(vol_s.iloc[-1]) > float(vol_s.iloc[-2]):
+    elif float(vol_s.iloc[-1]) > float(vol_s.iloc[-2]) or rvol >= 0.7:
         f4 += 4
 
     if foreign_3d_eok is not None or institution_3d_eok is not None:
@@ -220,11 +304,13 @@ def evaluate_3day_swing(
 
     total_score = int(min(100, f1 + f2 + f3 + f4 + f5))
 
-    if snapback_hit and f2 >= 14:
+    if snapback_hit and f2 >= 13:
         setup_type = "3일 눌림 스냅백"
     elif had_contraction and micro_breakout:
         setup_type = "3일 응축 돌파"
-    elif st_bull and f1 >= 14 and f4 >= 14:
+    elif overextended_short:
+        setup_type = "단기 급등 추세"
+    elif st_bull and f1 >= 14 and f4 >= 12:
         setup_type = "단기 모멘텀 가속"
     else:
         setup_type = "단기 스윙 후보"

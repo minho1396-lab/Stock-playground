@@ -1,3 +1,6 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
 
@@ -7,7 +10,7 @@ from kr_fast_scanner import (
     run_kr_fast_3day_scanner,
 )
 from kr_swing_scanner import ScannerConfig, find_swing_candidate
-from swing_3day_engine import evaluate_3day_swing
+from swing_3day_engine import compute_effective_rvol, evaluate_3day_swing
 from us_paper_trader import USMarketDataAPI
 from us_stock_scanner import USScannerConfig, evaluate_us_stock
 
@@ -109,3 +112,38 @@ def test_us_and_kr_scanners_support_3day_swing_mode():
     )
     assert krx_row is not None
     assert krx_row["3일 점수"] >= 60
+
+
+def test_compute_effective_rvol_projects_intraday_us_partial_volume():
+    dates = pd.bdate_range(end="2026-12-24", periods=30)
+    df = pd.DataFrame(
+        {"open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1_000_000.0},
+        index=dates,
+    )
+    raw_rvol = pd.Series([1.0] * 29 + [0.18], index=dates)
+    ny_open_plus_50m = datetime(2026, 12, 24, 10, 20, tzinfo=ZoneInfo("America/New_York"))
+    eff, projected = compute_effective_rvol(df, raw_rvol, market="US", as_of=ny_open_plus_50m)
+    assert projected is True
+    assert eff >= 1.2
+
+    # Completed historical day keeps raw RVOL unchanged
+    next_day = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+    eff_done, projected_done = compute_effective_rvol(df, raw_rvol, market="US", as_of=next_day)
+    assert projected_done is False
+    assert eff_done == 0.18
+
+
+def test_overextended_vertical_surge_is_not_labeled_snapback():
+    dates = pd.bdate_range(end="2026-12-23", periods=80)
+    closes = np.linspace(100.0, 120.0, 80)
+    closes[-4:] = [116.0, 122.0, 129.0, 136.0]
+    opens = closes - 1.5
+    highs = closes + 0.5
+    lows = opens - 0.5
+    volumes = np.full(80, 1_000_000.0)
+    df = pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows, "close": closes, "volume": volumes},
+        index=dates,
+    )
+    res = evaluate_3day_swing(df)
+    assert res.setup_type != "3일 눌림 스냅백"

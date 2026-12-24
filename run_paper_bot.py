@@ -11,7 +11,7 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     try:
-        account = run_daily_update()
+        account = run_daily_update(strategy_mode="swing_3d")
     except Exception:
         logging.getLogger(__name__).exception("MinhoBot 일일 업데이트 실패")
         return 1

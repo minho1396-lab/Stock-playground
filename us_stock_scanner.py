@@ -9,7 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from swing_3day_engine import evaluate_3day_swing
+from swing_3day_engine import compute_effective_rvol, evaluate_3day_swing
 from tv_strategies import analyze_tv_strategies
 from us_paper_trader import USMarketDataAPI
 
@@ -62,10 +62,10 @@ US_SCAN_UNIVERSE: tuple[tuple[str, str, str], ...] = (
 @dataclass(frozen=True)
 class USScannerConfig:
     mode: str = "swing_3d"  # "swing_3d" | "tv_modern" | "pullback"
-    min_confluence_score: int = 62
-    require_supertrend_bull: bool = True
-    max_rsi: float = 72.0
-    min_rvol: float = 0.8
+    min_confluence_score: int = 60
+    require_supertrend_bull: bool = False
+    max_rsi: float = 74.0
+    min_rvol: float = 0.6
     sectors: tuple[str, ...] = ()
     period: str = "6mo"
     max_workers: int = 8
@@ -83,7 +83,7 @@ def evaluate_us_stock(
         return None
 
     if config.mode == "swing_3d":
-        res = evaluate_3day_swing(frame)
+        res = evaluate_3day_swing(frame, market="US")
         if res.score < config.min_confluence_score:
             return None
         if config.require_supertrend_bull and not res.supertrend_bull:
@@ -113,7 +113,7 @@ def evaluate_us_stock(
     last = enriched.iloc[-1]
     prev = enriched.iloc[-2]
     rsi_val = float(last["rsi14"])
-    rvol_val = float(last["rvol"])
+    rvol_val, _ = compute_effective_rvol(enriched, enriched["rvol"], market="US")
     prev_close = float(prev["close"])
     change_pct = ((result.close / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
 

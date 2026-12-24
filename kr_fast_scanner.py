@@ -56,9 +56,9 @@ KR_LEADER_UNIVERSE: tuple[tuple[str, str, str, str], ...] = (
 
 @dataclass(frozen=True)
 class KRFast3DayConfig:
-    min_score: int = 62
+    min_score: int = 60
     require_positive_flow: bool = False
-    min_rvol: float = 0.8
+    min_rvol: float = 0.6
     sectors: tuple[str, ...] = ()
     period: str = "6mo"
     max_workers: int = 8
@@ -80,6 +80,7 @@ def evaluate_kr_3day_stock(
         frame,
         foreign_3d_eok=foreign_3d_eok,
         institution_3d_eok=institution_3d_eok,
+        market="KR",
     )
     if res.score < config.min_score:
         return None
@@ -108,17 +109,24 @@ def evaluate_kr_3day_stock(
     }
 
 
-def _estimate_3d_flow_eok(code: str, fallback_price: float) -> tuple[float, float]:
-    """Estimate recent 3-trading-day foreign & institution net buy (억원)."""
+def _estimate_3d_flow_and_price(code: str, fallback_price: float) -> tuple[float, float, float | None]:
+    """Fetch recent 3-trading-day foreign/institution net buy (억원) and live price."""
     try:
         stock_flow = fetch_stock_realtime_flow(code, limit=3)
+        live_price = stock_flow.price if (stock_flow.price is not None and stock_flow.price > 0) else None
         if not stock_flow.rows:
-            return 0.0, 0.0
+            return 0.0, 0.0, live_price
         f_won = sum(r.foreign_qty * (r.close or fallback_price) for r in stock_flow.rows[:3])
         i_won = sum(r.institution_qty * (r.close or fallback_price) for r in stock_flow.rows[:3])
-        return round(f_won / 100_000_000.0, 1), round(i_won / 100_000_000.0, 1)
+        return round(f_won / 100_000_000.0, 1), round(i_won / 100_000_000.0, 1), live_price
     except Exception:
-        return 0.0, 0.0
+        return 0.0, 0.0, None
+
+
+def _estimate_3d_flow_eok(code: str, fallback_price: float) -> tuple[float, float]:
+    """Estimate recent 3-trading-day foreign & institution net buy (억원)."""
+    f_eok, i_eok, _ = _estimate_3d_flow_and_price(code, fallback_price)
+    return f_eok, i_eok
 
 
 def run_kr_fast_3day_scanner(
@@ -130,7 +138,6 @@ def run_kr_fast_3day_scanner(
 ) -> pd.DataFrame:
     cfg = config or KRFast3DayConfig()
     provider = api or USMarketDataAPI()
-    estimator = flow_estimator or _estimate_3d_flow_eok
 
     targets = [
         item for item in universe if not cfg.sectors or item[3] in cfg.sectors
@@ -144,8 +151,20 @@ def run_kr_fast_3day_scanner(
             frame = provider.get_daily_ohlcv(yf_symbol, period=cfg.period)
             if frame is None or len(frame) < 40:
                 return None
+            frame = frame.copy()
             last_close = float(frame["close"].iloc[-1])
-            f_eok, i_eok = estimator(code, last_close)
+            if flow_estimator is not None:
+                f_eok, i_eok = flow_estimator(code, last_close)
+                live_price = None
+            else:
+                f_eok, i_eok, live_price = _estimate_3d_flow_and_price(code, last_close)
+            if live_price is not None and live_price > 0:
+                last_idx = frame.index[-1]
+                frame.at[last_idx, "close"] = live_price
+                if live_price > float(frame.at[last_idx, "high"]):
+                    frame.at[last_idx, "high"] = live_price
+                if live_price < float(frame.at[last_idx, "low"]):
+                    frame.at[last_idx, "low"] = live_price
             return evaluate_kr_3day_stock(
                 code,
                 name,
