@@ -142,6 +142,8 @@ def test_tradingview_terminal_widgets_use_native_dark_embeds():
     assert "embed-widget-ticker-tape.js" in tape
     assert '"colorTheme": "dark"' in tape
     assert "UPBIT:BTCKRW" in tape
+    assert "AMEX:EWY" in tape
+    assert "KRX:" not in tape
 
     chart = _build_tv_superchart_html("NASDAQ:NVDA", interval="D", height=680)
     assert "embed-widget-advanced-chart.js" in chart

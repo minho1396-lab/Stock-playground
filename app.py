@@ -207,6 +207,14 @@ def _resolve_symbol_query(query: str) -> dict[str, str] | None:
     return {"tv": upper, "data": upper, "code": upper, "name": f"{upper} (US)", "currency": "USD"}
 
 
+def _embed_html(st: Any, components: Any, markup: str, *, height: int) -> None:
+    """Embed third-party HTML via st.iframe when available to avoid v1 deprecation warnings."""
+    if hasattr(st, "iframe"):
+        st.iframe(markup, height=height)
+    else:
+        components.html(markup, height=height, scrolling=False)
+
+
 def _build_tv_ticker_tape_html() -> str:
     config = {
         "symbols": [
@@ -218,7 +226,7 @@ def _build_tv_ticker_tape_html() -> str:
             {"proName": "UPBIT:BTCKRW", "title": "BTC/KRW"},
             {"proName": "UPBIT:ETHKRW", "title": "ETH/KRW"},
             {"proName": "UPBIT:SOLKRW", "title": "SOL/KRW"},
-            {"proName": "KRX:005930", "title": "삼성전자"},
+            {"proName": "AMEX:EWY", "title": "한국 ETF(EWY)"},
             {"proName": "FX_IDC:USDKRW", "title": "USD/KRW"},
         ],
         "showSymbolLogo": True,
@@ -912,7 +920,7 @@ def _render_kr_3day_scanner_tab(
 
     m1, m2, m3 = st.columns(3, gap="small")
     m1.metric("3일 스윙 후보", f"{len(kr_res)}개")
-    m2.metric("최고 3일 점수", f"{int(kr_res['3일 점수'].max())}점", str(kr_res.iloc[0]["종목명"]))
+    m2.metric("최고 3일 점수", f"{int(kr_res['3일 점수'].max())}점", str(kr_res.iloc[0]["종목명"]), delta_color="off")
     m3.metric("평균 3일 기대폭", f"±{float(kr_res['3일 기대폭(%)'].mean()):.1f}%")
 
     view_mode = st.segmented_control(
@@ -1100,7 +1108,7 @@ def _render_us_scanner_tab(st: Any) -> None:
 
     top_m1, top_m2, top_m3 = st.columns(3, gap="small")
     top_m1.metric("3일 스윙 후보", f"{len(us_results)}개")
-    top_m2.metric("최고 스윙 점수", f"{int(us_results['TV 점수'].max())}점", str(us_results.iloc[0]["티커"]))
+    top_m2.metric("최고 스윙 점수", f"{int(us_results['TV 점수'].max())}점", str(us_results.iloc[0]["티커"]), delta_color="off")
     top_m3.metric(
         "평균 3일 기대폭",
         f"±{float(us_results['3일 기대폭(%)'].mean()):.1f}%" if "3일 기대폭(%)" in us_results else f"{float(us_results['RVOL'].mean()):.2f}x",
@@ -1355,13 +1363,20 @@ def _render_paper_dashboard(
         f"총 평가자산 ({equity_unit})",
         f"${equity:,.2f}" if is_usd else f"{equity:,.0f}원",
     )
+    if is_usd:
+        pnl_delta = f"-${abs(pnl):,.2f}" if pnl < -0.005 else (f"+${pnl:,.2f}" if pnl > 0.005 else "$0.00")
+        pnl_zero = abs(pnl) <= 0.005
+    else:
+        pnl_delta = f"{pnl:+,.0f}원" if abs(pnl) >= 0.5 else "0원"
+        pnl_zero = abs(pnl) < 0.5
     kpis[1].metric(
         "누적 수익률",
         f"{return_pct:+.2f}%",
-        delta=f"${pnl:+,.2f}" if is_usd else f"{pnl:+,.0f}원",
+        delta=pnl_delta,
+        delta_color="off" if pnl_zero else "normal",
     )
-    kpis[2].metric("승률", f"{win_rate:.1f}%", f"완료 {len(trades)}건")
-    kpis[3].metric("보유 종목", f"{len(holdings)} / 5", f"현금 {cash_ratio:.1f}%")
+    kpis[2].metric("승률", f"{win_rate:.1f}%", f"완료 {len(trades)}건", delta_color="off")
+    kpis[3].metric("보유 종목", f"{len(holdings)} / 5", f"현금 {cash_ratio:.1f}%", delta_color="off")
 
     tab_overview, tab_logs, tab_settings = st.tabs(
         ["📊 자산 · 보유종목", "📋 거래 · 체결 로그", "⚙️ 전략 · 계좌 관리"]
@@ -1371,15 +1386,19 @@ def _render_paper_dashboard(
         if history:
             frame = pd.DataFrame(history)
             frame["date"] = pd.to_datetime(frame["date"], format="%Y%m%d")
+            few_points = len(frame) <= 3
+            trace_mode = "lines+markers" if few_points else "lines"
+            marker_cfg = {"size": 7} if few_points else None
             figure = make_subplots(specs=[[{"secondary_y": True}]])
             figure.add_trace(
                 go.Scatter(
                     x=frame["date"],
                     y=frame["return_pct"],
                     name="누적 수익률",
-                    mode="lines",
+                    mode=trace_mode,
                     line={"color": accent_color, "width": 2.4},
-                    fill="tozeroy",
+                    marker=marker_cfg,
+                    fill="tozeroy" if not few_points else None,
                     fillcolor="rgba(49, 130, 246, 0.14)",
                     hovertemplate="%{x|%Y-%m-%d}<br>수익률 %{y:+.2f}%<extra></extra>",
                 ),
@@ -1395,8 +1414,9 @@ def _render_paper_dashboard(
                     x=frame["date"],
                     y=frame["equity"],
                     name="총 평가자산",
-                    mode="lines",
+                    mode=trace_mode,
                     line={"color": "#00C48C", "width": 2},
+                    marker=marker_cfg,
                     hovertemplate=equity_hover,
                 ),
                 secondary_y=True,
@@ -1411,9 +1431,37 @@ def _render_paper_dashboard(
                 margin={"l": 8, "r": 8, "t": 28, "b": 16},
                 hovermode="x unified",
             )
-            figure.update_xaxes(gridcolor="rgba(148, 163, 184, 0.08)")
-            figure.update_yaxes(title_text="수익률(%)", gridcolor="rgba(148, 163, 184, 0.08)", secondary_y=False)
-            figure.update_yaxes(title_text=f"자산({equity_unit})", gridcolor="rgba(148, 163, 184, 0.08)", secondary_y=True)
+            xaxis_kwargs: dict[str, Any] = {
+                "gridcolor": "rgba(148, 163, 184, 0.08)",
+                "tickformat": "%Y-%m-%d",
+            }
+            if len(frame) <= 2:
+                xaxis_kwargs["range"] = [
+                    frame["date"].min() - pd.Timedelta(days=1),
+                    frame["date"].max() + pd.Timedelta(days=1),
+                ]
+                xaxis_kwargs["dtick"] = 86_400_000
+            figure.update_xaxes(**xaxis_kwargs)
+
+            ret_min, ret_max = float(frame["return_pct"].min()), float(frame["return_pct"].max())
+            y1_kwargs: dict[str, Any] = {
+                "title_text": "수익률(%)",
+                "gridcolor": "rgba(148, 163, 184, 0.08)",
+                "tickformat": "+.2f",
+            }
+            if (ret_max - ret_min) < 0.1:
+                y1_kwargs["range"] = [min(ret_min - 2.0, -2.0), max(ret_max + 2.0, 2.0)]
+            figure.update_yaxes(**y1_kwargs, secondary_y=False)
+
+            eq_min, eq_max = float(frame["equity"].min()), float(frame["equity"].max())
+            y2_kwargs: dict[str, Any] = {
+                "title_text": f"자산({equity_unit})",
+                "gridcolor": "rgba(148, 163, 184, 0.08)",
+                "tickformat": "$,.0f" if is_usd else ",.0f",
+            }
+            if (eq_max - eq_min) < max(base_capital * 0.001, 1e-6):
+                y2_kwargs["range"] = [base_capital * 0.95, base_capital * 1.05]
+            figure.update_yaxes(**y2_kwargs, secondary_y=True)
             st.plotly_chart(figure, width="stretch", config={"displayModeBar": False, "responsive": True})
         else:
             st.info("우측 상단 '지금 업데이트'를 누르거나 첫 거래일 마감 후 수익률 곡선이 자동 기록됩니다.")
@@ -1511,6 +1559,8 @@ def _render_paper_dashboard(
                     for event in sorted(trade_logs, key=lambda item: item["timestamp"], reverse=True)
                 ]
             )
+            log_frame[rpnl_label] = pd.to_numeric(log_frame[rpnl_label], errors="coerce")
+            log_frame["수익률(%)"] = pd.to_numeric(log_frame["수익률(%)"], errors="coerce")
             st.dataframe(
                 log_frame,
                 width="stretch",
@@ -1783,8 +1833,8 @@ def _build_tv_pro_chart(
         paper_bgcolor="#131722",
         plot_bgcolor="#131722",
         font={"color": "#D1D4DC", "family": "-apple-system, BlinkMacSystemFont, Trebuchet MS, sans-serif", "size": 11},
-        legend={"orientation": "h", "y": 1.04, "x": 0, "font": {"size": 10}},
-        margin={"l": 8, "r": 12, "t": 32, "b": 14},
+        legend={"orientation": "h", "y": 1.07, "x": 0, "font": {"size": 10}},
+        margin={"l": 8, "r": 12, "t": 44, "b": 14},
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
         hoverlabel={"bgcolor": "#1E222D", "bordercolor": "#2A2E39", "font": {"color": "#D1D4DC"}},
@@ -1814,7 +1864,17 @@ def _render_superchart_terminal(
     def _load_quant_ohlcv(data_symbol: str) -> pd.DataFrame:
         if data_symbol.startswith("KRW-"):
             return UpbitPublicAPI(delay_seconds=0.0).get_daily_ohlcv(data_symbol, count=150)
-        return USMarketDataAPI().get_daily_ohlcv(data_symbol, period="6mo")
+        api = USMarketDataAPI()
+        try:
+            df = api.get_daily_ohlcv(data_symbol, period="6mo")
+            if not df.empty:
+                return df
+        except Exception:
+            if not data_symbol.endswith(".KS"):
+                raise
+        if data_symbol.endswith(".KS"):
+            return api.get_daily_ohlcv(data_symbol[:-3] + ".KQ", period="6mo")
+        raise RuntimeError(f"{data_symbol} 시세 데이터가 비어 있습니다.")
 
     # Clean, balanced 2-row control strip (prevents clipping at 1024-1280px viewports)
     row1_sym, row1_search = st.columns([2.2, 1.3], gap="small", vertical_alignment="center")
@@ -1861,22 +1921,36 @@ def _render_superchart_terminal(
         ) or "일봉"
 
     chart_col, dock_col = st.columns([2.85, 1.0], gap="medium")
+    is_krx_symbol = active["tv"].startswith("KRX:")
 
     with chart_col:
-        if chart_mode == "TradingView 차트":
-            components.html(
+        if chart_mode == "TradingView 차트" and not is_krx_symbol:
+            _embed_html(
+                st,
+                components,
                 _build_tv_superchart_html(
                     active["tv"],
                     interval=tf_map[tf_choice],
                     height=665,
                 ),
                 height=672,
-                scrolling=False,
             )
             st.caption(
                 "실시간 TradingView 인터랙티브 차트 · 좌측 드로잉 툴과 상단 보조지표 추가를 자유롭게 활용할 수 있습니다."
             )
         else:
+            if is_krx_symbol and chart_mode == "TradingView 차트":
+                kr_info_col, kr_link_col = st.columns([3.0, 1.1], vertical_alignment="center")
+                with kr_info_col:
+                    st.caption(
+                        "🇰🇷 한국거래소(KRX) 종목은 TradingView 외부 위젯 제한으로 자체 5대 퀀트 인터랙티브 프로 차트로 자동 표시됩니다."
+                    )
+                with kr_link_col:
+                    st.link_button(
+                        "TradingView에서 열기 ↗",
+                        _tradingview_chart_url("KRX", active["code"]),
+                        width="stretch",
+                    )
             try:
                 with st.spinner(f"{active['name']}({active['code']}) 5대 퀀트 시그널 계산 중..."):
                     raw_df = _load_quant_ohlcv(active["data"])
@@ -1888,8 +1962,13 @@ def _render_superchart_terminal(
                     else (lambda v: f"₩{v:,.0f}")
                 )
                 m_cols = st.columns(4, gap="small")
-                m_cols[0].metric("컨플루언스 점수", f"{result.confluence_score} / 100", result.grade)
-                m_cols[1].metric(f"{active['code']} 현재가", fmt(result.close), f"활성 FVG {len(result.fvg_zones)}개")
+                m_cols[0].metric("컨플루언스 점수", f"{result.confluence_score} / 100", result.grade, delta_color="off")
+                m_cols[1].metric(
+                    f"{active['code']} 현재가",
+                    fmt(result.close),
+                    f"활성 FVG {len(result.fvg_zones)}개",
+                    delta_color="off",
+                )
                 m_cols[2].metric(
                     "동적 손절가",
                     fmt(result.dynamic_stop),
@@ -1903,7 +1982,7 @@ def _render_superchart_terminal(
                 st.plotly_chart(
                     _build_tv_pro_chart(result, active["tv"], currency=active["currency"]),
                     width="stretch",
-                    config={"displayModeBar": True, "responsive": True},
+                    config={"displayModeBar": False, "responsive": True},
                 )
                 cards_html = []
                 for sig in result.signals:
@@ -2014,10 +2093,11 @@ def _render_superchart_terminal(
             f'<div class="dock-heading" style="margin-top:14px;"><span>실시간 매매 시그널</span><span class="dock-hint">{html.escape(active["code"])}</span></div>',
             unsafe_allow_html=True,
         )
-        components.html(
-            _build_tv_ta_gauge_html(active["tv"], interval="1D", height=325),
-            height=332,
-            scrolling=False,
+        _embed_html(
+            st,
+            components,
+            _build_tv_ta_gauge_html(active["tv"], interval="1D", height=425),
+            height=432,
         )
 
 
@@ -2048,21 +2128,25 @@ def _render_ai_center_tab(st: Any) -> None:
         "Gemini AI 봇 필터",
         "가동 중" if (ai_enabled and has_gemini_key) else ("키 연결됨(OFF)" if has_gemini_key else "키 미설정"),
         gemini_model,
+        delta_color="off",
     )
     diag[1].metric(
         "업비트 Open API",
         "키 연결됨" if upbit_adapter.is_configured else "키 미설정",
         "실주문 준비" if (upbit_adapter.is_configured and guard_cfg.live_trading) else "DRY RUN 모드",
+        delta_color="off",
     )
     diag[2].metric(
         "한국투자증권(KIS)",
         "키 연결됨" if kis_adapter.is_configured else "키 미설정",
         "모의투자(VTS)" if kis_adapter.is_paper else "실전투자",
+        delta_color="off",
     )
     diag[3].metric(
         "리스크 가드",
         "킬스위치 ON" if guard_cfg.kill_switch else ("실주문 ON" if guard_cfg.live_trading else "안전 잠금"),
         f"₩{guard_cfg.max_order_krw:,.0f} / ${guard_cfg.max_order_usd:,.0f} · {guard_cfg.daily_max_orders}회/일",
+        delta_color="off",
     )
 
     sim_col, broker_col = st.columns([1.0, 1.15], gap="medium")
@@ -2213,10 +2297,18 @@ def _render_ai_center_tab(st: Any) -> None:
                 width="stretch",
             )
         with hook_col:
-            st.code(
-                '{"secret":"YOUR_WEBHOOK_SECRET","action":"BUY","symbol":"{{ticker}}","price":{{close}},"event_id":"{{ticker}}_{{timenow}}"}',
-                language="json",
-            )
+            webhook_sample = json.dumps(
+                {
+                    "secret": "YOUR_WEBHOOK_SECRET",
+                    "action": "BUY",
+                    "symbol": "{{ticker}}",
+                    "price": "{{close}}",
+                    "event_id": "{{ticker}}_{{timenow}}",
+                },
+                indent=2,
+                ensure_ascii=False,
+            ).replace('"{{close}}"', "{{close}}")
+            st.code(webhook_sample, language="json")
         with st.expander("Pine Script v6 전체 소스 보기", expanded=False):
             st.code(pine_source, language="pinescript")
 
@@ -2821,6 +2913,10 @@ def _render_streamlit_app() -> None:
     def _cached_market_briefing(end_date: str) -> MarketBriefing:
         return fetch_market_briefing(end_date)
 
+    @st.cache_data(ttl=30, show_spinner=False)
+    def _cached_realtime_kr_flows() -> RealtimeKRFlows:
+        return fetch_realtime_kr_flows()
+
     @st.cache_data(ttl=3600, show_spinner=False)
     def _cached_rate_spread() -> tuple[RateSpread | None, str | None]:
         try:
@@ -2873,7 +2969,7 @@ def _render_streamlit_app() -> None:
         )
 
     # 1. Live TradingView Ticker Tape
-    components.html(_build_tv_ticker_tape_html(), height=54, scrolling=False)
+    _embed_html(st, components, _build_tv_ticker_tape_html(), height=54)
 
     # 2. Clean Brand Header Bar
     cnn_reading, _ = _cached_cnn_index()
@@ -2986,14 +3082,14 @@ def _render_streamlit_app() -> None:
             _render_us_scanner_tab(st)
 
     def _render_live_kr_flow_fragment(key_prefix: str, compact: bool = False) -> None:
-        @st.fragment(run_every=30)
+        @st.fragment
         def _live_flow_box() -> None:
-            flows: RealtimeKRFlows = fetch_realtime_kr_flows()
+            flows: RealtimeKRFlows = _cached_realtime_kr_flows()
             is_open = any(
                 snap is not None and snap.market_status == "OPEN"
                 for snap in (flows.kospi, flows.kosdaq)
             )
-            badge = "🟢 장중 실시간 · 30초 자동갱신" if is_open else "🟡 최신 마감 집계 · 30초 자동갱신"
+            badge = "🟢 장중 실시간 피드" if is_open else "🟡 최신 마감 집계"
             bizdate = (
                 flows.kospi.bizdate
                 if flows.kospi and flows.kospi.bizdate
@@ -3013,6 +3109,7 @@ def _render_streamlit_app() -> None:
                 )
             with h_right:
                 if st.button("⚡ 새로고침", key=f"refresh_kr_flow_{key_prefix}", width="stretch"):
+                    _cached_realtime_kr_flows.clear()
                     st.rerun(scope="fragment")
 
             if flows.total_foreign_eok is None:
@@ -3023,10 +3120,13 @@ def _render_streamlit_app() -> None:
                 cls = "flow-positive" if val > 0 else ("flow-negative" if val < 0 else "flow-neutral")
                 return f'<div class="flow-value"><span>{label}</span><strong class="{cls}">{val:+,.0f}억</strong></div>'
 
-            tot_cols = st.columns(3, gap="small")
+            has_program = flows.total_program_eok is not None
+            tot_cols = st.columns(4 if has_program else 3, gap="small")
             tot_cols[0].markdown(_flow_tile("외국인 합계 (코스피+코스닥)", flows.total_foreign_eok), unsafe_allow_html=True)
             tot_cols[1].markdown(_flow_tile("기관 합계 (코스피+코스닥)", flows.total_institution_eok or 0.0), unsafe_allow_html=True)
             tot_cols[2].markdown(_flow_tile("개인 합계 (코스피+코스닥)", flows.total_individual_eok or 0.0), unsafe_allow_html=True)
+            if has_program:
+                tot_cols[3].markdown(_flow_tile("프로그램 순매수", flows.total_program_eok or 0.0), unsafe_allow_html=True)
 
             if not compact:
                 split_rows = []
@@ -3131,7 +3231,7 @@ def _render_streamlit_app() -> None:
                 markets=(),
             )
 
-        live_fallback = fetch_realtime_kr_flows()
+        live_fallback = _cached_realtime_kr_flows()
         quote_cards = st.columns(4, gap="small")
         quote_definitions = (
             ("코스피", "kospi", True, ""),
@@ -3158,36 +3258,73 @@ def _render_streamlit_app() -> None:
                     st.markdown(f'<div class="trend-status {trend_class}">{trend_label}</div>', unsafe_allow_html=True)
 
         st.markdown('<div class="section-kicker">S&amp;P 500 LIVE HEATMAP</div>', unsafe_allow_html=True)
-        components.html(_build_tv_heatmap_html(height=460), height=468, scrolling=False)
+        _embed_html(st, components, _build_tv_heatmap_html(height=460), height=468)
 
-        flow_column, breadth_column = st.columns(2, gap="medium")
-        with flow_column:
-            st.subheader("KRX 마감 확정 수급 (기준일)")
-            flow_cards = st.columns(3, gap="small")
-            for column, investor in zip(flow_cards, ("외국인", "기관", "개인")):
-                value = briefing.flows_eok.get(investor)
-                if value is None:
+        has_krx_flows = any(
+            briefing.flows_eok.get(inv) is not None for inv in ("외국인", "기관", "개인")
+        )
+        advancing: int | None = None
+        declining: int | None = None
+        unchanged: int = 0
+        breadth_caption = ""
+        if briefing.breadth is not None:
+            advancing = briefing.breadth.advancing
+            declining = briefing.breadth.declining
+            unchanged = briefing.breadth.unchanged
+            breadth_caption = f"KRX 마감 기준 ({scan_date:%Y.%m.%d})"
+        elif live_fallback.total_rising is not None and live_fallback.total_falling is not None:
+            advancing = live_fallback.total_rising
+            declining = live_fallback.total_falling
+            unchanged = live_fallback.total_steady or 0
+            sub_parts = []
+            if live_fallback.kospi and live_fallback.kospi.rising_count is not None:
+                sub_parts.append(
+                    f"코스피 ↑{live_fallback.kospi.rising_count:,} / ↓{live_fallback.kospi.falling_count:,}"
+                )
+            if live_fallback.kosdaq and live_fallback.kosdaq.rising_count is not None:
+                sub_parts.append(
+                    f"코스닥 ↑{live_fallback.kosdaq.rising_count:,} / ↓{live_fallback.kosdaq.falling_count:,}"
+                )
+            breadth_caption = " · ".join(sub_parts) if sub_parts else "코스피·코스닥 실시간 집계"
+
+        def _render_breadth_block() -> None:
+            st.subheader("상승·하락 종목 비율")
+            if advancing is None or declining is None:
+                st.caption("국내 시장 등락 종목 수를 집계 중입니다.")
+                return
+            total_active = advancing + declining
+            ratio = (advancing / total_active) if total_active > 0 else None
+            pct_text = f" · 상승 비중 **{ratio * 100:.1f}%**" if ratio is not None else ""
+            st.write(
+                f"상승 **{advancing:,}개** · 하락 **{declining:,}개** · 보합 {unchanged:,}개{pct_text}"
+            )
+            if ratio is not None:
+                st.progress(ratio)
+            if breadth_caption:
+                st.caption(breadth_caption)
+
+        if has_krx_flows:
+            flow_column, breadth_column = st.columns(2, gap="medium")
+            with flow_column:
+                st.subheader(f"KRX 마감 확정 수급 ({scan_date:%Y.%m.%d})")
+                flow_cards = st.columns(3, gap="small")
+                for column, investor in zip(flow_cards, ("외국인", "기관", "개인")):
+                    value = briefing.flows_eok.get(investor)
+                    if value is None:
+                        column.markdown(
+                            f'<div class="flow-value"><span>{investor}</span><strong class="flow-neutral">—</strong></div>',
+                            unsafe_allow_html=True,
+                        )
+                        continue
+                    flow_class = "flow-positive" if value > 0 else ("flow-negative" if value < 0 else "flow-neutral")
                     column.markdown(
-                        f'<div class="flow-value"><span>{investor}</span><strong class="flow-neutral">장마감 후 확정</strong></div>',
+                        f'<div class="flow-value"><span>{investor}</span><strong class="{flow_class}">{value:+,.0f}억</strong></div>',
                         unsafe_allow_html=True,
                     )
-                    continue
-                flow_class = "flow-positive" if value > 0 else ("flow-negative" if value < 0 else "flow-neutral")
-                column.markdown(
-                    f'<div class="flow-value"><span>{investor}</span><strong class="{flow_class}">{value:+,.0f}억</strong></div>',
-                    unsafe_allow_html=True,
-                )
-        with breadth_column:
-            st.subheader("상승·하락 종목 비율")
-            if briefing.breadth is None:
-                st.info("데이터 불러오기 실패")
-            else:
-                breadth = briefing.breadth
-                st.write(
-                    f"상승 **{breadth.advancing:,}개** · 하락 **{breadth.declining:,}개** · 보합 {breadth.unchanged:,}개"
-                )
-                if breadth.advance_ratio is not None:
-                    st.progress(breadth.advance_ratio)
+            with breadth_column:
+                _render_breadth_block()
+        else:
+            _render_breadth_block()
 
         if briefing.sectors is not None:
             st.subheader("오늘의 주도 업종 Top 5")
@@ -3207,7 +3344,7 @@ def _render_streamlit_app() -> None:
         calendar_column, rate_column = st.columns([1.25, 1], gap="medium")
         with calendar_column:
             st.markdown('<div class="section-kicker">ECONOMIC CALENDAR</div>', unsafe_allow_html=True)
-            components.html(TRADINGVIEW_ECONOMIC_CALENDAR_HTML, height=480, scrolling=False)
+            _embed_html(st, components, TRADINGVIEW_ECONOMIC_CALENDAR_HTML, height=480)
         with rate_column:
             st.markdown('<div class="section-kicker">KOREA–US RATE SPREAD</div>', unsafe_allow_html=True)
             rate_data, rate_error = _cached_rate_spread()

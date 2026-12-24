@@ -307,3 +307,34 @@ def test_same_date_update_does_not_duplicate_buy_or_snapshot(tmp_path):
     assert "KRW-SOL" not in repeated["holdings"]
     assert len(repeated["history"]) == 1
     assert len(repeated["trade_logs"]) == 1
+
+
+def test_run_daily_update_skips_broken_coin_ohlcv_without_crashing(tmp_path):
+    from upbit_paper_trader import run_daily_update
+
+    path = tmp_path / "upbit_paper.json"
+    dates = pd.date_range("2026-08-20 09:00:00+09:00", periods=120, freq="D")
+    valid_frame = make_signal_frame()
+    valid_frame.index = dates
+
+    class FlakyExchange:
+        def get_top_markets(self, limit=30):
+            return [
+                {"ticker": "KRW-BTC", "name": "비트코인", "turnover_24h": 500_000},
+                {"ticker": "KRW-USDS", "name": "유에스디에스", "turnover_24h": 300_000},
+                {"ticker": "KRW-ETH", "name": "이더리움", "turnover_24h": 200_000},
+            ]
+
+        def get_daily_ohlcv(self, ticker, count=120):
+            if ticker == "KRW-USDS":
+                raise RuntimeError("KRW-USDS 일봉 응답이 비어 있습니다.")
+            return valid_frame
+
+    account = run_daily_update(
+        api=FlakyExchange(),
+        data_path=path,
+        as_of=datetime(2026, 12, 18, 12, tzinfo=KST),
+        strategy_mode="classic",
+    )
+    assert account["last_updated_date"] == "20261218"
+    assert len(account["history"]) == 1

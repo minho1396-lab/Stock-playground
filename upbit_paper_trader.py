@@ -273,11 +273,17 @@ class UpbitPublicAPI:
                     "pyupbit가 설치되지 않았습니다. requirements.txt를 설치하세요."
                 ) from exc
         try:
-            frame = candle_client.get_ohlcv(
-                ticker,
-                interval="day",
-                count=count,
-            )
+            frame = None
+            for attempt in range(2):
+                frame = candle_client.get_ohlcv(
+                    ticker,
+                    interval="day",
+                    count=count,
+                )
+                if frame is not None and not frame.empty:
+                    break
+                if attempt == 0:
+                    time.sleep(max(self.delay_seconds, 0.25))
             if frame is None or frame.empty:
                 raise RuntimeError(f"{ticker} 일봉 응답이 비어 있습니다.")
             return frame
@@ -741,10 +747,17 @@ def run_daily_update(
     bars: dict[str, dict[str, Any]] = {}
     for market in markets:
         ticker = str(market["ticker"])
-        frame = btc_history if ticker == KRW_BTC else closed_daily_candles(
-            exchange.get_daily_ohlcv(ticker),
-            as_of=now,
-        )
+        if ticker == KRW_BTC:
+            frame = btc_history
+        else:
+            try:
+                frame = closed_daily_candles(
+                    exchange.get_daily_ohlcv(ticker),
+                    as_of=now,
+                )
+            except Exception as exc:
+                LOGGER.warning("%s 일봉 조회 실패로 스캔에서 제외합니다: %s", ticker, exc)
+                continue
         if frame.empty:
             LOGGER.warning("%s 확정 일봉 데이터가 없어 스캔에서 제외합니다.", ticker)
             continue

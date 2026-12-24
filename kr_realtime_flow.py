@@ -28,6 +28,7 @@ HEADERS = {
 }
 INDEX_TREND_URL = "https://m.stock.naver.com/api/index/{market}/trend"
 INDEX_BASIC_URL = "https://m.stock.naver.com/api/index/{market}/basic"
+INDEX_INTEGRATION_URL = "https://m.stock.naver.com/api/index/{market}/integration"
 STOCK_INTEGRATION_URL = "https://m.stock.naver.com/api/stock/{code}/integration"
 STOCK_BASIC_URL = "https://m.stock.naver.com/api/stock/{code}/basic"
 
@@ -43,6 +44,10 @@ class MarketFlowSnapshot:
     change_pct: float | None = None
     market_status: str = "UNKNOWN"
     traded_at: str = ""
+    rising_count: int | None = None
+    falling_count: int | None = None
+    steady_count: int | None = None
+    program_total_eok: float | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,10 @@ class RealtimeKRFlows:
     total_institution_eok: float | None
     total_individual_eok: float | None
     fetched_at: str
+    total_program_eok: float | None = None
+    total_rising: int | None = None
+    total_falling: int | None = None
+    total_steady: int | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +100,7 @@ def parse_index_flow(
     market: str,
     trend_payload: dict[str, Any],
     basic_payload: dict[str, Any] | None = None,
+    integration_payload: dict[str, Any] | None = None,
 ) -> MarketFlowSnapshot:
     if not isinstance(trend_payload, dict):
         raise ValueError(f"{market} 수급 응답 형식이 올바르지 않습니다.")
@@ -117,6 +127,30 @@ def parse_index_flow(
         market_status = str(basic_payload.get("marketStatus") or "UNKNOWN").upper()
         traded_at = str(basic_payload.get("localTradedAt") or "")
 
+    rising_count: int | None = None
+    falling_count: int | None = None
+    steady_count: int | None = None
+    program_total_eok: float | None = None
+    if isinstance(integration_payload, dict):
+        updown = integration_payload.get("upDownStockInfo")
+        if isinstance(updown, dict):
+            try:
+                rising_count = int(round(_parse_number(updown.get("riseCount", 0)))) + int(
+                    round(_parse_number(updown.get("upperCount", 0)))
+                )
+                falling_count = int(round(_parse_number(updown.get("fallCount", 0)))) + int(
+                    round(_parse_number(updown.get("lowerCount", 0)))
+                )
+                steady_count = int(round(_parse_number(updown.get("steadyCount", 0))))
+            except ValueError:
+                rising_count = falling_count = steady_count = None
+        prog = integration_payload.get("programTrendInfo")
+        if isinstance(prog, dict) and prog.get("indexTotalReal") is not None:
+            try:
+                program_total_eok = _parse_number(prog["indexTotalReal"])
+            except ValueError:
+                program_total_eok = None
+
     return MarketFlowSnapshot(
         market=market,
         bizdate=bizdate,
@@ -127,6 +161,10 @@ def parse_index_flow(
         change_pct=change_pct,
         market_status=market_status,
         traded_at=traded_at,
+        rising_count=rising_count,
+        falling_count=falling_count,
+        steady_count=steady_count,
+        program_total_eok=program_total_eok,
     )
 
 
@@ -192,15 +230,17 @@ def _fetch_json(url: str, session: Any = requests, timeout: float = 6.0) -> dict
 
 
 def fetch_realtime_kr_flows(session: Any = requests, timeout: float = 6.0) -> RealtimeKRFlows:
-    """Fetch live intraday KOSPI + KOSDAQ investor flows concurrently."""
+    """Fetch live intraday KOSPI + KOSDAQ investor flows, breadth, and program flows concurrently."""
     urls = {
         "kospi_trend": INDEX_TREND_URL.format(market="KOSPI"),
         "kospi_basic": INDEX_BASIC_URL.format(market="KOSPI"),
+        "kospi_int": INDEX_INTEGRATION_URL.format(market="KOSPI"),
         "kosdaq_trend": INDEX_TREND_URL.format(market="KOSDAQ"),
         "kosdaq_basic": INDEX_BASIC_URL.format(market="KOSDAQ"),
+        "kosdaq_int": INDEX_INTEGRATION_URL.format(market="KOSDAQ"),
     }
     results: dict[str, dict[str, Any] | None] = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             key: pool.submit(_fetch_json, url, session, timeout)
             for key, url in urls.items()
@@ -215,14 +255,24 @@ def fetch_realtime_kr_flows(session: Any = requests, timeout: float = 6.0) -> Re
     kospi: MarketFlowSnapshot | None = None
     if results.get("kospi_trend") is not None:
         try:
-            kospi = parse_index_flow("KOSPI", results["kospi_trend"], results.get("kospi_basic"))
+            kospi = parse_index_flow(
+                "KOSPI",
+                results["kospi_trend"],
+                results.get("kospi_basic"),
+                results.get("kospi_int"),
+            )
         except Exception as exc:
             LOGGER.warning("KOSPI 수급 파싱 실패: %s", exc)
 
     kosdaq: MarketFlowSnapshot | None = None
     if results.get("kosdaq_trend") is not None:
         try:
-            kosdaq = parse_index_flow("KOSDAQ", results["kosdaq_trend"], results.get("kosdaq_basic"))
+            kosdaq = parse_index_flow(
+                "KOSDAQ",
+                results["kosdaq_trend"],
+                results.get("kosdaq_basic"),
+                results.get("kosdaq_int"),
+            )
         except Exception as exc:
             LOGGER.warning("KOSDAQ 수급 파싱 실패: %s", exc)
 
@@ -230,6 +280,12 @@ def fetch_realtime_kr_flows(session: Any = requests, timeout: float = 6.0) -> Re
     total_foreign = sum(s.foreign_eok for s in parts) if parts else None
     total_inst = sum(s.institution_eok for s in parts) if parts else None
     total_indiv = sum(s.individual_eok for s in parts) if parts else None
+    prog_vals = [s.program_total_eok for s in parts if s.program_total_eok is not None]
+    total_prog = sum(prog_vals) if prog_vals else None
+    breadth_parts = [s for s in parts if s.rising_count is not None and s.falling_count is not None]
+    total_rising = sum(s.rising_count or 0 for s in breadth_parts) if breadth_parts else None
+    total_falling = sum(s.falling_count or 0 for s in breadth_parts) if breadth_parts else None
+    total_steady = sum(s.steady_count or 0 for s in breadth_parts) if breadth_parts else None
 
     return RealtimeKRFlows(
         kospi=kospi,
@@ -238,6 +294,10 @@ def fetch_realtime_kr_flows(session: Any = requests, timeout: float = 6.0) -> Re
         total_institution_eok=total_inst,
         total_individual_eok=total_indiv,
         fetched_at=datetime.now(KST).strftime("%H:%M:%S"),
+        total_program_eok=total_prog,
+        total_rising=total_rising,
+        total_falling=total_falling,
+        total_steady=total_steady,
     )
 
 

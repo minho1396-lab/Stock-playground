@@ -64,6 +64,32 @@ def test_fetch_realtime_kr_flows_aggregates_kospi_and_kosdaq():
                         "personalValue": "-200",
                     }
                 )
+            if "KOSPI/integration" in url:
+                return FakeResp(
+                    {
+                        "upDownStockInfo": {
+                            "upperCount": "5",
+                            "riseCount": "495",
+                            "lowerCount": "2",
+                            "fallCount": "348",
+                            "steadyCount": "70",
+                        },
+                        "programTrendInfo": {"indexTotalReal": "+2,150"},
+                    }
+                )
+            if "KOSDAQ/integration" in url:
+                return FakeResp(
+                    {
+                        "upDownStockInfo": {
+                            "upperCount": "3",
+                            "riseCount": "797",
+                            "lowerCount": "1",
+                            "fallCount": "799",
+                            "steadyCount": "110",
+                        },
+                        "programTrendInfo": {"indexTotalReal": "-350"},
+                    }
+                )
             return FakeResp(
                 {
                     "closePrice": "2,600.00",
@@ -76,6 +102,10 @@ def test_fetch_realtime_kr_flows_aggregates_kospi_and_kosdaq():
     assert flows.total_foreign_eok == pytest.approx(1500.0)
     assert flows.total_institution_eok == pytest.approx(700.0)
     assert flows.total_individual_eok == pytest.approx(-2200.0)
+    assert flows.total_program_eok == pytest.approx(1800.0)
+    assert flows.total_rising == 1300
+    assert flows.total_falling == 1150
+    assert flows.total_steady == 180
     assert flows.kospi is not None and flows.kosdaq is not None
 
 

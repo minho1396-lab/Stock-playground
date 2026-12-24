@@ -208,7 +208,13 @@ def _ticker_set(index: pd.Index) -> set[str]:
 def _get_stock_api() -> Any:
     global _stock_api
     if _stock_api is None:
-        from pykrx import stock
+        try:
+            from pykrx import stock
+        except Exception as exc:
+            raise RuntimeError(
+                "현재 한국거래소(KRX) 서버 점검 중이라 마감 데이터를 불러올 수 없습니다. "
+                "평일 장 마감 후(16:00~20:00) 다시 시도해 주세요."
+            ) from exc
 
         _stock_api = stock
     return _stock_api
