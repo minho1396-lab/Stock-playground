@@ -7,7 +7,18 @@ os.environ["WEBHOOK_SECRET"] = "test-secret-for-webhook-tests-123456789"
 os.environ["LIVE_TRADING"] = "false"
 os.environ["AI_ENABLED"] = "false"
 
-from app import _parse_cnn_fear_and_greed, app
+from app import (
+    TRADINGVIEW_WATCHLIST,
+    _build_tv_heatmap_html,
+    _build_tv_superchart_html,
+    _build_tv_ta_gauge_html,
+    _build_tv_ticker_tape_html,
+    _parse_cnn_fear_and_greed,
+    _resolve_symbol_query,
+    _summarize_bot_account,
+    _tradingview_chart_url,
+    app,
+)
 
 client = TestClient(app)
 
@@ -92,3 +103,66 @@ def test_live_orders_are_blocked(monkeypatch):
     assert response.status_code == 200
     assert response.json()["accepted"] is False
     assert "Kiwoom API adapter is verified" in response.json()["reason"]
+
+
+def test_tradingview_chart_url_supports_kr_us_and_upbit():
+    assert _tradingview_chart_url("KRX", "005930") == (
+        "https://www.tradingview.com/chart/?symbol=KRX:005930"
+    )
+    assert _tradingview_chart_url("US", "NVDA") == (
+        "https://www.tradingview.com/chart/?symbol=NVDA"
+    )
+    assert _tradingview_chart_url("UPBIT", "KRW-BTC") == (
+        "https://www.tradingview.com/chart/?symbol=UPBIT:BTCKRW"
+    )
+
+
+def test_summarize_bot_account_computes_return_and_counts():
+    summary = _summarize_bot_account(
+        lambda: {
+            "initial_capital": 10_000.0,
+            "cash": 4_000.0,
+            "holdings": {"NVDA": {}},
+            "closed_trades": [{"realized_pnl": 200.0}],
+            "history": [{"date": "20261218", "equity": 10_500.0}],
+            "last_updated_date": "20261218",
+        },
+        default_initial=10_000.0,
+        currency="USD",
+    )
+    assert summary["ok"] is True
+    assert summary["equity"] == pytest.approx(10_500.0)
+    assert summary["return_pct"] == pytest.approx(5.0)
+    assert summary["holdings_count"] == 1
+    assert summary["last_updated"] == "20261218"
+
+
+def test_tradingview_terminal_widgets_use_native_dark_embeds():
+    tape = _build_tv_ticker_tape_html()
+    assert "embed-widget-ticker-tape.js" in tape
+    assert '"colorTheme": "dark"' in tape
+    assert "UPBIT:BTCKRW" in tape
+
+    chart = _build_tv_superchart_html("NASDAQ:NVDA", interval="D", height=680)
+    assert "embed-widget-advanced-chart.js" in chart
+    assert '"symbol": "NASDAQ:NVDA"' in chart
+    assert '"hide_side_toolbar": false' in chart
+    assert '"backgroundColor": "#131722"' in chart
+
+    gauge = _build_tv_ta_gauge_html("UPBIT:BTCKRW")
+    assert "embed-widget-technical-analysis.js" in gauge
+    assert '"symbol": "UPBIT:BTCKRW"' in gauge
+
+    heatmap = _build_tv_heatmap_html()
+    assert "embed-widget-stock-heatmap.js" in heatmap
+    assert "SPX500" in heatmap
+    assert set(TRADINGVIEW_WATCHLIST.keys()) == {"🇺🇸 미국주식", "🪙 코인", "🇰🇷 한국주식"}
+
+
+def test_resolve_symbol_query_supports_korean_names_coins_and_tickers():
+    assert _resolve_symbol_query("삼성전자")["tv"] == "KRX:005930"
+    assert _resolve_symbol_query("비트코인")["tv"] == "UPBIT:BTCKRW"
+    assert _resolve_symbol_query("btc")["tv"] == "UPBIT:BTCKRW"
+    assert _resolve_symbol_query("000660")["tv"] == "KRX:000660"
+    assert _resolve_symbol_query("AMD")["tv"] == "AMD"
+    assert _resolve_symbol_query("   ") is None

@@ -36,6 +36,8 @@ class ScannerConfig:
     request_delay_seconds: float = 1.0
     ohlcv_calendar_days: int = 160
     supply_calendar_days: int = 45
+    strategy_mode: str = "classic"  # "classic" | "swing_3d"
+    min_3day_score: int = 62
 
     def __post_init__(self) -> None:
         if self.min_market_cap < 0 or self.min_trade_value < 0:
@@ -121,6 +123,32 @@ def find_swing_candidate(
 ) -> dict[str, Any] | None:
     if len(data) < 70:
         return None
+
+    if config.strategy_mode == "swing_3d":
+        from swing_3day_engine import evaluate_3day_swing
+
+        foreign_eok = foreign_net_value / 100_000_000.0
+        inst_eok = institution_net_value / 100_000_000.0
+        res = evaluate_3day_swing(
+            data,
+            foreign_3d_eok=foreign_eok,
+            institution_3d_eok=inst_eok,
+        )
+        if res.score < config.min_3day_score:
+            return None
+        return {
+            "종목명": name,
+            "티커": ticker,
+            "현재가": int(round(res.close)),
+            "등락률(%)": res.change_pct,
+            "3일 점수": res.score,
+            "셋업 유형": res.setup_type,
+            "RSI14": res.rsi14,
+            "외인(억)": int(foreign_eok),
+            "기관(억)": int(inst_eok),
+            "추천손절(-2ATR)": int(round(res.stop_3d)),
+            "1차익절(+3ATR)": int(round(res.target_3d)),
+        }
 
     frame = add_indicators(data)
     today = frame.iloc[-1]

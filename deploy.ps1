@@ -152,9 +152,11 @@ crontab -l 2>/dev/null | awk '
         "# BEGIN MINHO_UPBIT_PAPER_BOT" \
         "CRON_TZ=Asia/Seoul" \
         "5 9 * * * cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_upbit_bot.py >> $HOME/Stock-playground/upbit_bot.log 2>&1" \
+        "10 7 * * 2-6 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_us_paper_bot.py >> $HOME/Stock-playground/us_paper_bot.log 2>&1" \
+        "10 16 * * 1-5 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_paper_bot.py >> $HOME/Stock-playground/kr_paper_bot.log 2>&1" \
         "# END MINHO_UPBIT_PAPER_BOT"
 } | crontab -
-echo "Upbit paper bot cron registered for 09:05 Asia/Seoul."
+echo "All 3 paper bots cron registered (Upbit 09:05, US 07:10 Tue-Sat, KR 16:10 Mon-Fri KST)."
 
 sudo systemctl restart minho-playground
 for attempt in $(seq 1 30); do

@@ -18,8 +18,10 @@ import numpy as np
 import pandas as pd
 import requests
 
+from ai_decider import evaluate_trade_candidate_sync
 from paper_trader import MAX_HOLDINGS
 from trade_logging import record_trade_event
+from tv_strategies import analyze_tv_strategies
 
 INITIAL_CAPITAL = 10_000_000
 START_DATE = date(2026, 12, 12)
@@ -364,6 +366,7 @@ def find_candidate(
     frame: pd.DataFrame,
     btc_is_bullish: bool,
     turnover_24h: float = 0.0,
+    strategy_mode: str = "classic",
 ) -> dict[str, Any] | None:
     if not btc_is_bullish or len(frame) < 70:
         return None
@@ -383,24 +386,40 @@ def find_candidate(
         return None
     if today["atr14"] <= 0 or today["volume_ma20_prev"] <= 0:
         return None
-    trend_ok = (
-        today["close"] > today["ma60"]
-        and today["ma20"] > today["ma60"]
-    )
-    pullback_ok = (
-        recent["rsi14"].min() <= 45
-        or recent["low"].min() <= today["ma20"] * 1.03
-    )
-    bounce_ok = (
-        today["close"] > today["open"]
-        and today["rsi14"] > previous["rsi14"]
-        and today["volume"] >= today["volume_ma20_prev"] * 1.5
-    )
     close = float(today["close"])
     atr = float(today["atr14"])
-    stop_price = close - 2 * atr
-    target_price = close + 3 * atr
-    if not (trend_ok and pullback_ok and bounce_ok and stop_price > 0):
+    tv_result = analyze_tv_strategies(frame)
+
+    if strategy_mode == "tv_modern":
+        modern_ok = (
+            tv_result.confluence_score >= 65
+            and tv_result.supertrend_direction == 1
+            and close > float(today["open"])
+        )
+        if not modern_ok:
+            return None
+        stop_price = tv_result.dynamic_stop
+        target_price = tv_result.dynamic_target
+    else:
+        trend_ok = (
+            today["close"] > today["ma60"]
+            and today["ma20"] > today["ma60"]
+        )
+        pullback_ok = (
+            recent["rsi14"].min() <= 45
+            or recent["low"].min() <= today["ma20"] * 1.03
+        )
+        bounce_ok = (
+            today["close"] > today["open"]
+            and today["rsi14"] > previous["rsi14"]
+            and today["volume"] >= today["volume_ma20_prev"] * 1.5
+        )
+        stop_price = close - 2 * atr
+        target_price = close + 3 * atr
+        if not (trend_ok and pullback_ok and bounce_ok):
+            return None
+
+    if not (0 < stop_price < close < target_price):
         return None
     return {
         "ticker": ticker,
@@ -411,6 +430,8 @@ def find_candidate(
         "stop_price": stop_price,
         "target_price": target_price,
         "turnover_24h": float(turnover_24h),
+        "tv_score": tv_result.confluence_score,
+        "tv_tags": ", ".join(tv_result.active_tags[:3]),
     }
 
 
@@ -418,6 +439,7 @@ def scan_candidates(
     markets: list[dict[str, Any]],
     daily_frames: dict[str, pd.DataFrame],
     btc_is_bullish: bool,
+    strategy_mode: str = "classic",
 ) -> pd.DataFrame:
     candidates: list[dict[str, Any]] = []
     for market in markets:
@@ -431,10 +453,17 @@ def scan_candidates(
             frame=frame,
             btc_is_bullish=btc_is_bullish,
             turnover_24h=float(market.get("turnover_24h", 0)),
+            strategy_mode=strategy_mode,
         )
         if result is not None:
             candidates.append(result)
-    candidates.sort(key=lambda item: item["turnover_24h"], reverse=True)
+    if strategy_mode == "tv_modern":
+        candidates.sort(
+            key=lambda item: (item.get("tv_score", 0), item["turnover_24h"]),
+            reverse=True,
+        )
+    else:
+        candidates.sort(key=lambda item: item["turnover_24h"], reverse=True)
     return pd.DataFrame(candidates)
 
 
@@ -501,6 +530,7 @@ def update_account(
     candidates: pd.DataFrame,
     daily_bars: dict[str, dict[str, Any]],
     data_path: str | Path = DEFAULT_DATA_PATH,
+    ai_evaluator: Any | None = None,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -590,12 +620,42 @@ def update_account(
                     buy_fee = gross_cost * BUY_FEE_RATE
                 if quantity <= 0:
                     continue
+                name = str(candidate.get("name", ticker))
+                tv_score = candidate.get("tv_score")
+                tv_tags = str(candidate.get("tv_tags", "") or "").strip()
+                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(
+                    market="UPBIT",
+                    action="BUY",
+                    symbol=ticker,
+                    name=name,
+                    price=close_price,
+                    stop_price=stop_price,
+                    target_price=target_price,
+                    tv_score=int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
+                    extra_context=tv_tags,
+                )
+                if not ai_check.skipped:
+                    account.setdefault("ai_decisions", []).append(
+                        {
+                            "timestamp": datetime.now(KST).isoformat(timespec="seconds"),
+                            "ticker": ticker,
+                            "name": name,
+                            "approved": ai_check.approved,
+                            "score": ai_check.score,
+                            "reason": ai_check.reason,
+                            "model": ai_check.model,
+                        }
+                    )
+                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    if not ai_check.approved:
+                        LOGGER.info("코인 AI 필터 거절(%s): %s", ticker, ai_check.reason)
+                        continue
+
                 account["cash"] = round(
                     float(account["cash"]) - gross_cost - buy_fee,
                     2,
                 )
-                name = str(candidate.get("name", ticker))
-                account["holdings"][ticker] = {
+                holding_record: dict[str, Any] = {
                     "ticker": ticker,
                     "name": name,
                     "buy_date": date_key,
@@ -606,6 +666,20 @@ def update_account(
                     "target_price": target_price,
                     "current_price": close_price,
                 }
+                if tv_score is not None and pd.notna(tv_score):
+                    holding_record["tv_score"] = int(tv_score)
+                if tv_tags:
+                    holding_record["tv_tags"] = tv_tags
+                if not ai_check.skipped:
+                    holding_record["ai_score"] = ai_check.score
+                    holding_record["ai_reason"] = ai_check.reason
+                account["holdings"][ticker] = holding_record
+                reason_parts = ["스캔 통과 진입"]
+                if tv_score is not None and pd.notna(tv_score) and tv_tags:
+                    reason_parts.append(f"TV {int(tv_score)}점 ({tv_tags})")
+                if not ai_check.skipped:
+                    reason_parts.append(f"AI {ai_check.score}점 ({ai_check.reason})")
+                entry_reason = " · ".join(reason_parts)
                 record_trade_event(
                     account,
                     side="매수",
@@ -614,7 +688,7 @@ def update_account(
                     price=close_price,
                     quantity=quantity,
                     fee_tax=buy_fee,
-                    reason="스캔 통과 진입",
+                    reason=entry_reason,
                 )
 
         equity = float(account["cash"]) + sum(
@@ -640,6 +714,7 @@ def run_daily_update(
     api: UpbitPublicAPI | None = None,
     data_path: str | Path = DEFAULT_DATA_PATH,
     as_of: datetime | None = None,
+    strategy_mode: str = "classic",
 ) -> dict[str, Any]:
     exchange = api or UpbitPublicAPI()
     now = as_of or datetime.now(KST)
@@ -691,5 +766,7 @@ def run_daily_update(
                 raise RuntimeError(f"{ticker} 보유 종목의 확정 일봉 데이터를 찾지 못했습니다.")
             bars[ticker] = held_history.iloc[-1].to_dict()
 
-    candidates = scan_candidates(markets, frames, btc_is_bullish)
+    candidates = scan_candidates(
+        markets, frames, btc_is_bullish, strategy_mode=strategy_mode
+    )
     return update_account(trade_day, candidates, bars, data_path)

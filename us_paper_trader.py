@@ -1,0 +1,698 @@
+"""Public-data-only US stock paper trading bot for MinhoBot."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import tempfile
+from contextlib import contextmanager
+from datetime import date, datetime, time as dt_time
+from pathlib import Path
+from typing import Any, Generator
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+from ai_decider import evaluate_trade_candidate_sync
+from paper_trader import MAX_HOLDINGS
+from trade_logging import record_trade_event
+from tv_strategies import analyze_tv_strategies
+
+INITIAL_CAPITAL = 10_000.0
+START_DATE = date(2026, 12, 12)
+BUY_FEE_RATE = 0.0007
+SELL_FEE_RATE = 0.0007
+DEFAULT_DATA_PATH = Path(__file__).parent / "data" / "us_paper.json"
+SPY_TICKER = "SPY"
+LOGGER = logging.getLogger(__name__)
+NY_TZ = ZoneInfo("America/New_York")
+US_MARKET_CLOSE = dt_time(16, 15)
+
+US_UNIVERSE: tuple[tuple[str, str], ...] = (
+    ("NVDA", "엔비디아"),
+    ("AAPL", "애플"),
+    ("MSFT", "마이크로소프트"),
+    ("AMZN", "아마존"),
+    ("GOOGL", "알파벳"),
+    ("META", "메타"),
+    ("TSLA", "테슬라"),
+    ("AVGO", "브로드컴"),
+    ("LLY", "일라이릴리"),
+    ("JPM", "JP모건"),
+    ("V", "비자"),
+    ("MA", "마스터카드"),
+    ("UNH", "유나이티드헬스"),
+    ("XOM", "엑슨모빌"),
+    ("COST", "코스트코"),
+    ("NFLX", "넷플릭스"),
+    ("AMD", "AMD"),
+    ("PLTR", "팔란티어"),
+    ("ORCL", "오라클"),
+    ("CRM", "세일즈포스"),
+    ("ADBE", "어도비"),
+    ("QCOM", "퀄컴"),
+    ("MU", "마이크론"),
+    ("CRWD", "크라우드스트라이크"),
+    ("PANW", "팔로알토"),
+    ("HD", "홈디포"),
+    ("WMT", "월마트"),
+    ("JNJ", "존슨앤드존슨"),
+    ("PG", "프록터앤드갬블"),
+    ("BAC", "뱅크오브아메리카"),
+)
+
+
+def new_account() -> dict[str, Any]:
+    return {
+        "initial_capital": INITIAL_CAPITAL,
+        "currency": "USD",
+        "start_date": START_DATE.isoformat(),
+        "cash": INITIAL_CAPITAL,
+        "holdings": {},
+        "history": [],
+        "closed_trades": [],
+        "trade_logs": [],
+        "last_updated_date": None,
+    }
+
+
+def load_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
+    path = Path(data_path)
+    if not path.exists():
+        return new_account()
+    try:
+        account = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"미국주식 가상계좌 파일을 읽지 못했습니다: {path}") from exc
+    required = {
+        "initial_capital",
+        "cash",
+        "holdings",
+        "history",
+        "closed_trades",
+        "trade_logs",
+        "last_updated_date",
+    }
+    if not isinstance(account, dict) or not required.issubset(account):
+        raise RuntimeError(f"미국주식 가상계좌 파일 형식이 올바르지 않습니다: {path}")
+    if (
+        not isinstance(account["holdings"], dict)
+        or not isinstance(account["history"], list)
+        or not isinstance(account["closed_trades"], list)
+        or not isinstance(account["trade_logs"], list)
+    ):
+        raise RuntimeError(f"미국주식 가상계좌 데이터 구조가 올바르지 않습니다: {path}")
+    account.setdefault("currency", "USD")
+    account.setdefault("start_date", START_DATE.isoformat())
+    return account
+
+
+def _account_start_date(account: dict[str, Any]) -> date:
+    value = account.get("start_date", START_DATE.isoformat())
+    try:
+        if isinstance(value, str) and len(value) == 8:
+            return datetime.strptime(value, "%Y%m%d").date()
+        return date.fromisoformat(str(value))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("미국주식 계좌 시작일 형식이 올바르지 않습니다.") from exc
+
+
+def reset_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
+    path = Path(data_path)
+    with _account_lock(path):
+        account = new_account()
+        _save_account(account, path)
+        return account
+
+
+def _save_account(account: dict[str, Any], data_path: Path) -> None:
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=data_path.parent,
+            prefix=f".{data_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temp_file:
+            temp_path = temp_file.name
+            json.dump(account, temp_file, ensure_ascii=False, indent=2)
+            temp_file.write("\n")
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, data_path)
+    except OSError as exc:
+        raise RuntimeError(f"미국주식 가상계좌 파일을 저장하지 못했습니다: {data_path}") from exc
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+@contextmanager
+def _account_lock(data_path: Path) -> Generator[None, None, None]:
+    lock_path = data_path.with_suffix(data_path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            if lock_file.read(1) == b"":
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _normalize_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    cleaned = frame.copy()
+    if isinstance(cleaned.columns, pd.MultiIndex):
+        cleaned.columns = cleaned.columns.get_level_values(0)
+    rename_map = {str(col): str(col).strip().lower() for col in cleaned.columns}
+    cleaned = cleaned.rename(columns=rename_map)
+    required = ("open", "high", "low", "close", "volume")
+    missing = [col for col in required if col not in cleaned.columns]
+    if missing:
+        raise ValueError(f"미국주식 OHLCV 데이터에 열이 없습니다: {', '.join(missing)}")
+    cleaned = cleaned.loc[:, list(required)].dropna()
+    return cleaned
+
+
+class USMarketDataAPI:
+    """yfinance-backed public market data provider for US equities."""
+
+    def __init__(self, downloader: Any | None = None) -> None:
+        self.downloader = downloader
+
+    def get_universe(self) -> list[dict[str, str]]:
+        return [{"ticker": ticker, "name": name} for ticker, name in US_UNIVERSE]
+
+    def get_daily_ohlcv(self, ticker: str, period: str = "6mo") -> pd.DataFrame:
+        downloader = self.downloader
+        if downloader is None:
+            try:
+                import yfinance as yf
+            except ImportError as exc:
+                raise RuntimeError(
+                    "yfinance가 설치되지 않았습니다. requirements.txt를 설치하세요."
+                ) from exc
+            frame = yf.download(
+                ticker,
+                period=period,
+                interval="1d",
+                auto_adjust=True,
+                progress=False,
+                threads=False,
+            )
+        else:
+            frame = downloader(ticker, period=period)
+        normalized = _normalize_ohlcv(frame)
+        if normalized.empty:
+            raise RuntimeError(f"{ticker} 미국주식 일봉 데이터가 비어 있습니다.")
+        return normalized
+
+
+def closed_us_daily_candles(
+    frame: pd.DataFrame,
+    as_of: datetime | None = None,
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame.copy()
+    result = frame.copy()
+    index = pd.DatetimeIndex(pd.to_datetime(result.index))
+    if index.tz is not None:
+        index = index.tz_convert(NY_TZ).tz_localize(None)
+    result.index = index
+    now_ny = as_of or datetime.now(NY_TZ)
+    if now_ny.tzinfo is None:
+        now_ny = now_ny.replace(tzinfo=NY_TZ)
+    else:
+        now_ny = now_ny.astimezone(NY_TZ)
+    today_ny = now_ny.date()
+    market_closed_today = now_ny.time() >= US_MARKET_CLOSE
+    mask = [
+        (ts.date() < today_ny) or (ts.date() == today_ny and market_closed_today)
+        for ts in index
+    ]
+    return result.loc[mask]
+
+
+def _market_bullish(spy_frame: pd.DataFrame) -> bool:
+    if len(spy_frame) < 20:
+        raise RuntimeError("SPY 시장 필터에 필요한 확정 일봉 20개가 부족합니다.")
+    closes = pd.to_numeric(spy_frame["close"], errors="raise")
+    sma20 = closes.rolling(20, min_periods=20).mean().iloc[-1]
+    return bool(closes.iloc[-1] > sma20)
+
+
+def _add_indicators(frame: pd.DataFrame) -> pd.DataFrame:
+    result = _normalize_ohlcv(frame)
+    for col in ("open", "high", "low", "close", "volume"):
+        result[col] = pd.to_numeric(result[col], errors="raise")
+    close = result["close"]
+    delta = close.diff()
+    gains = delta.clip(lower=0)
+    losses = -delta.clip(upper=0)
+    avg_gain = gains.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    avg_loss = losses.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    strength = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + strength)
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100)
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain == 0), 50)
+    result["rsi14"] = rsi
+    result["ma20"] = close.rolling(20, min_periods=20).mean()
+    result["ma60"] = close.rolling(60, min_periods=60).mean()
+    result["volume_ma20_prev"] = (
+        result["volume"].shift(1).rolling(20, min_periods=20).mean()
+    )
+    prev_close = close.shift(1)
+    true_range = pd.concat(
+        [
+            result["high"] - result["low"],
+            (result["high"] - prev_close).abs(),
+            (result["low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    result["atr14"] = true_range.ewm(
+        alpha=1 / 14, min_periods=14, adjust=False
+    ).mean()
+    return result
+
+
+def find_candidate(
+    ticker: str,
+    name: str,
+    frame: pd.DataFrame,
+    spy_is_bullish: bool,
+    strategy_mode: str = "classic",
+) -> dict[str, Any] | None:
+    if not spy_is_bullish or len(frame) < 70:
+        return None
+    analyzed = _add_indicators(frame)
+    today = analyzed.iloc[-1]
+    previous = analyzed.iloc[-2]
+    recent = analyzed.iloc[-5:]
+    needed = [
+        today["ma20"],
+        today["ma60"],
+        today["rsi14"],
+        previous["rsi14"],
+        today["atr14"],
+        today["volume_ma20_prev"],
+    ]
+    if not np.isfinite(np.asarray(needed, dtype=float)).all():
+        return None
+    if today["atr14"] <= 0 or today["volume_ma20_prev"] <= 0:
+        return None
+
+    close = float(today["close"])
+    atr = float(today["atr14"])
+    tv_result = analyze_tv_strategies(frame)
+
+    if strategy_mode == "tv_modern":
+        modern_ok = (
+            tv_result.confluence_score >= 65
+            and tv_result.supertrend_direction == 1
+            and close > float(today["open"])
+        )
+        if not modern_ok:
+            return None
+        stop_price = tv_result.dynamic_stop
+        target_price = tv_result.dynamic_target
+    else:
+        trend_ok = today["close"] > today["ma60"] and today["ma20"] > today["ma60"]
+        pullback_ok = (
+            recent["rsi14"].min() <= 45
+            or recent["low"].min() <= today["ma20"] * 1.03
+        )
+        bounce_ok = (
+            today["close"] > today["open"]
+            and today["rsi14"] > previous["rsi14"]
+            and today["volume"] >= today["volume_ma20_prev"] * 1.2
+        )
+        stop_price = close - 2 * atr
+        target_price = close + 3 * atr
+        if not (trend_ok and pullback_ok and bounce_ok):
+            return None
+
+    if not (0 < stop_price < close < target_price):
+        return None
+    return {
+        "ticker": ticker,
+        "name": name,
+        "current_price": round(close, 4),
+        "rsi14": float(today["rsi14"]),
+        "change_pct": (close / float(previous["close"]) - 1.0) * 100.0,
+        "stop_price": round(stop_price, 4),
+        "target_price": round(target_price, 4),
+        "dollar_volume": float(close * float(today["volume"])),
+        "tv_score": tv_result.confluence_score,
+        "tv_tags": ", ".join(tv_result.active_tags[:3]),
+    }
+
+
+def scan_candidates(
+    universe: list[dict[str, str]],
+    daily_frames: dict[str, pd.DataFrame],
+    spy_is_bullish: bool,
+    strategy_mode: str = "classic",
+) -> pd.DataFrame:
+    candidates: list[dict[str, Any]] = []
+    for item in universe:
+        ticker = str(item["ticker"])
+        frame = daily_frames.get(ticker)
+        if frame is None or frame.empty:
+            continue
+        candidate = find_candidate(
+            ticker=ticker,
+            name=str(item.get("name", ticker)),
+            frame=frame,
+            spy_is_bullish=spy_is_bullish,
+            strategy_mode=strategy_mode,
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    if strategy_mode == "tv_modern":
+        candidates.sort(
+            key=lambda row: (row.get("tv_score", 0), row["dollar_volume"]),
+            reverse=True,
+        )
+    else:
+        candidates.sort(key=lambda row: row["dollar_volume"], reverse=True)
+    return pd.DataFrame(candidates)
+
+
+def _validated_bar(bar: dict[str, Any], ticker: str) -> dict[str, float]:
+    fields = ("open", "high", "low", "close")
+    try:
+        prices = {field: float(bar[field]) for field in fields}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"{ticker} 미국주식 일봉 가격 형식이 올바르지 않습니다.") from exc
+    if not all(math.isfinite(value) and value > 0 for value in prices.values()):
+        raise RuntimeError(f"{ticker} 미국주식 일봉 가격이 유효하지 않습니다.")
+    return prices
+
+
+def _close_position(
+    account: dict[str, Any],
+    ticker: str,
+    position: dict[str, Any],
+    trade_date: str,
+    price: float,
+    reason: str,
+) -> None:
+    quantity = float(position["shares"])
+    buy_cost = float(position["buy_price"]) * quantity + float(position["buy_fee"])
+    gross_proceeds = price * quantity
+    sell_fee = gross_proceeds * SELL_FEE_RATE
+    net_proceeds = gross_proceeds - sell_fee
+    realized_pnl = net_proceeds - buy_cost
+    return_pct = realized_pnl / buy_cost * 100.0
+    account["cash"] = round(float(account["cash"]) + net_proceeds, 4)
+    account["closed_trades"].append(
+        {
+            "ticker": ticker,
+            "name": position["name"],
+            "buy_date": position["buy_date"],
+            "sell_date": trade_date,
+            "buy_price": position["buy_price"],
+            "sell_price": round(price, 4),
+            "shares": quantity,
+            "return_pct": round(return_pct, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "reason": "손절" if reason == "손절" else "목표익절",
+        }
+    )
+    record_trade_event(
+        account,
+        side="손절" if reason == "손절" else "목표익절",
+        ticker=ticker,
+        name=str(position["name"]),
+        price=price,
+        quantity=quantity,
+        fee_tax=sell_fee,
+        reason="-2 ATR 손절" if reason == "손절" else "+3 ATR 목표익절",
+        realized_pnl=realized_pnl,
+        return_pct=return_pct,
+    )
+    del account["holdings"][ticker]
+
+
+def update_account(
+    trade_date: str | date,
+    candidates: pd.DataFrame,
+    daily_bars: dict[str, dict[str, Any]],
+    data_path: str | Path = DEFAULT_DATA_PATH,
+    ai_evaluator: Any | None = None,
+) -> dict[str, Any]:
+    if isinstance(trade_date, datetime):
+        parsed_date = trade_date.date()
+    elif isinstance(trade_date, date):
+        parsed_date = trade_date
+    else:
+        parsed_date = datetime.strptime(trade_date, "%Y%m%d").date()
+    date_key = parsed_date.strftime("%Y%m%d")
+    path = Path(data_path)
+    account = load_account(path)
+    if parsed_date <= _account_start_date(account):
+        return account
+
+    with _account_lock(path):
+        account = load_account(path)
+        if parsed_date <= _account_start_date(account):
+            return account
+        last_date = account["last_updated_date"]
+        if last_date == date_key:
+            LOGGER.info("미국주식 가상계좌 %s 업데이트가 이미 완료되었습니다.", date_key)
+            return account
+        if last_date and date_key < last_date:
+            raise ValueError(
+                f"미국주식 계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요."
+            )
+
+        for ticker, position in list(account["holdings"].items()):
+            if ticker not in daily_bars:
+                raise RuntimeError(
+                    f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다."
+                )
+            prices = _validated_bar(daily_bars[ticker], ticker)
+            stop_price = float(position["stop_price"])
+            target_price = float(position["target_price"])
+            if prices["low"] <= stop_price:
+                fill_price = (
+                    prices["open"] if prices["open"] < stop_price else stop_price
+                )
+                _close_position(account, ticker, position, date_key, fill_price, "손절")
+            elif prices["high"] >= target_price:
+                fill_price = (
+                    prices["open"] if prices["open"] > target_price else target_price
+                )
+                _close_position(
+                    account, ticker, position, date_key, fill_price, "목표익절"
+                )
+            else:
+                position["current_price"] = round(prices["close"], 4)
+
+        if not candidates.empty:
+            ordered = candidates.sort_values(
+                "dollar_volume", ascending=False, kind="stable"
+            )
+            for _, candidate in ordered.iterrows():
+                if len(account["holdings"]) >= MAX_HOLDINGS:
+                    break
+                ticker = str(candidate["ticker"]).upper()
+                if ticker in account["holdings"]:
+                    continue
+                close_price = float(candidate["current_price"])
+                stop_price = float(candidate["stop_price"])
+                target_price = float(candidate["target_price"])
+                if not all(
+                    math.isfinite(val) and val > 0
+                    for val in (close_price, stop_price, target_price)
+                ) or not stop_price < close_price < target_price:
+                    LOGGER.warning("%s: 유효하지 않은 진입 가격으로 매수를 건너뜁니다.", ticker)
+                    continue
+
+                slots_left = MAX_HOLDINGS - len(account["holdings"])
+                allocation = min(
+                    float(account["cash"]) / slots_left,
+                    INITIAL_CAPITAL * 0.2,
+                )
+                quantity = math.floor(
+                    allocation / (close_price * (1.0 + BUY_FEE_RATE)) * 10_000
+                ) / 10_000
+                if quantity <= 0:
+                    continue
+                gross_cost = close_price * quantity
+                buy_fee = gross_cost * BUY_FEE_RATE
+                if gross_cost + buy_fee > float(account["cash"]) + 1e-6:
+                    continue
+                name = str(candidate.get("name", ticker))
+                tv_score = candidate.get("tv_score")
+                tv_tags = str(candidate.get("tv_tags", "") or "").strip()
+                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(
+                    market="US",
+                    action="BUY",
+                    symbol=ticker,
+                    name=name,
+                    price=close_price,
+                    stop_price=stop_price,
+                    target_price=target_price,
+                    tv_score=int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
+                    extra_context=tv_tags,
+                )
+                if not ai_check.skipped:
+                    account.setdefault("ai_decisions", []).append(
+                        {
+                            "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
+                            "ticker": ticker,
+                            "name": name,
+                            "approved": ai_check.approved,
+                            "score": ai_check.score,
+                            "reason": ai_check.reason,
+                            "model": ai_check.model,
+                        }
+                    )
+                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    if not ai_check.approved:
+                        LOGGER.info("미국주식 AI 필터 거절(%s): %s", ticker, ai_check.reason)
+                        continue
+
+                account["cash"] = round(
+                    float(account["cash"]) - gross_cost - buy_fee, 4
+                )
+                holding_record: dict[str, Any] = {
+                    "ticker": ticker,
+                    "name": name,
+                    "buy_date": date_key,
+                    "buy_price": round(close_price, 4),
+                    "shares": quantity,
+                    "buy_fee": round(buy_fee, 4),
+                    "stop_price": round(stop_price, 4),
+                    "target_price": round(target_price, 4),
+                    "current_price": round(close_price, 4),
+                }
+                if tv_score is not None and pd.notna(tv_score):
+                    holding_record["tv_score"] = int(tv_score)
+                if tv_tags:
+                    holding_record["tv_tags"] = tv_tags
+                if not ai_check.skipped:
+                    holding_record["ai_score"] = ai_check.score
+                    holding_record["ai_reason"] = ai_check.reason
+                account["holdings"][ticker] = holding_record
+                reason_parts = ["스캔 통과 진입"]
+                if tv_score is not None and pd.notna(tv_score) and tv_tags:
+                    reason_parts.append(f"TV {int(tv_score)}점 ({tv_tags})")
+                if not ai_check.skipped:
+                    reason_parts.append(f"AI {ai_check.score}점 ({ai_check.reason})")
+                entry_reason = " · ".join(reason_parts)
+                record_trade_event(
+                    account,
+                    side="매수",
+                    ticker=ticker,
+                    name=name,
+                    price=close_price,
+                    quantity=quantity,
+                    fee_tax=buy_fee,
+                    reason=entry_reason,
+                )
+
+        equity = float(account["cash"]) + sum(
+            float(pos["current_price"]) * float(pos["shares"])
+            for pos in account["holdings"].values()
+        )
+        account["history"].append(
+            {
+                "date": date_key,
+                "equity": round(equity, 2),
+                "return_pct": round(
+                    (equity / float(account["initial_capital"]) - 1.0) * 100.0,
+                    4,
+                ),
+            }
+        )
+        account["last_updated_date"] = date_key
+        _save_account(account, path)
+        return account
+
+
+def run_daily_update(
+    api: USMarketDataAPI | None = None,
+    data_path: str | Path = DEFAULT_DATA_PATH,
+    as_of: datetime | None = None,
+    strategy_mode: str = "classic",
+) -> dict[str, Any]:
+    provider = api or USMarketDataAPI()
+    now_ny = as_of or datetime.now(NY_TZ)
+    spy_history = closed_us_daily_candles(
+        provider.get_daily_ohlcv(SPY_TICKER),
+        as_of=now_ny,
+    )
+    if spy_history.empty:
+        raise RuntimeError("SPY 확정 일봉 데이터를 찾지 못했습니다.")
+    trade_day = spy_history.index[-1].date()
+    trade_date = trade_day.strftime("%Y%m%d")
+    account = load_account(data_path)
+    if trade_day <= _account_start_date(account):
+        LOGGER.info("미국주식 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
+        return account
+    if account["last_updated_date"] == trade_date:
+        LOGGER.info("미국주식 가상계좌 %s 업데이트가 이미 완료되었습니다.", trade_date)
+        return account
+
+    universe = provider.get_universe()
+    spy_is_bullish = _market_bullish(spy_history)
+    frames: dict[str, pd.DataFrame] = {}
+    bars: dict[str, dict[str, Any]] = {}
+    for item in universe:
+        ticker = item["ticker"]
+        try:
+            frame = closed_us_daily_candles(
+                provider.get_daily_ohlcv(ticker),
+                as_of=now_ny,
+            )
+        except Exception as exc:
+            LOGGER.warning("%s 미국주식 일봉 조회 실패로 스캔 제외: %s", ticker, exc)
+            continue
+        if frame.empty or frame.index[-1].date() != trade_day:
+            continue
+        frames[ticker] = frame
+        bars[ticker] = frame.iloc[-1].to_dict()
+
+    for ticker in account["holdings"]:
+        if ticker not in bars:
+            held_frame = closed_us_daily_candles(
+                provider.get_daily_ohlcv(ticker),
+                as_of=now_ny,
+            )
+            if held_frame.empty or held_frame.index[-1].date() != trade_day:
+                raise RuntimeError(
+                    f"{ticker} 보유 종목의 미국주식 확정 일봉 데이터를 찾지 못했습니다."
+                )
+            bars[ticker] = held_frame.iloc[-1].to_dict()
+
+    candidates = scan_candidates(
+        universe, frames, spy_is_bullish, strategy_mode=strategy_mode
+    )
+    return update_account(trade_day, candidates, bars, data_path)

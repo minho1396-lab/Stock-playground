@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -126,28 +127,21 @@ def _log_data_failure(label: str, exc: Exception) -> None:
 
 
 def fetch_market_briefing(end_date: str) -> MarketBriefing:
-    """Fetch independent daily market indicators, retaining partial results."""
+    """Fetch independent daily market indicators concurrently, retaining partial results."""
     from pykrx import stock
 
     end = datetime.strptime(end_date, "%Y%m%d")
     start_date = (end - timedelta(days=75)).strftime("%Y%m%d")
-    quotes: dict[str, MarketQuote | None] = {}
 
-    for key, name, ticker in (
-        ("kospi", "코스피", "1001"),
-        ("kosdaq", "코스닥", "2001"),
-    ):
+    def _fetch_krx_index(name: str, ticker: str) -> MarketQuote | None:
         try:
             history = stock.get_index_ohlcv_by_date(start_date, end_date, ticker)
-            quotes[key] = _quote_from_closes(history["종가"], include_sma20=True)
+            return _quote_from_closes(history["종가"], include_sma20=True)
         except Exception as exc:
             _log_data_failure(name, exc)
-            quotes[key] = None
+            return None
 
-    for key, name, symbol in (
-        ("usdkrw", "원/달러 환율", "KRW=X"),
-        ("nasdaq", "나스닥", "^IXIC"),
-    ):
+    def _fetch_yf_quote(name: str, symbol: str) -> MarketQuote | None:
         try:
             import yfinance as yf
 
@@ -158,17 +152,12 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             )
             if "Close" not in history:
                 raise ValueError("종가 데이터 열이 없습니다.")
-            quotes[key] = _quote_from_closes(history["Close"])
+            return _quote_from_closes(history["Close"])
         except Exception as exc:
             _log_data_failure(name, exc)
-            quotes[key] = None
+            return None
 
-    flows_eok: dict[str, float | None] = {}
-    for key, investor in (
-        ("외국인", "외국인"),
-        ("기관", "기관합계"),
-        ("개인", "개인"),
-    ):
+    def _fetch_flow(investor: str) -> float | None:
         try:
             data = stock.get_market_net_purchases_of_equities_by_ticker(
                 end_date,
@@ -181,20 +170,45 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             net_value = pd.to_numeric(data[NET_BUY_COLUMN], errors="coerce").dropna()
             if net_value.empty:
                 raise ValueError("유효한 순매수 금액이 없습니다.")
-            flows_eok[key] = float(net_value.sum()) / 100_000_000
+            return float(net_value.sum()) / 100_000_000
         except Exception as exc:
             _log_data_failure(f"{investor} 수급", exc)
-            flows_eok[key] = None
+            return None
 
-    classification_frames: list[pd.DataFrame] = []
-    successful_markets: list[str] = []
-    for market in MARKETS:
+    def _fetch_classification(market: str) -> pd.DataFrame | None:
         try:
             raw_frame = stock.get_market_sector_classifications(end_date, market)
-            classification_frames.append(_clean_classifications(raw_frame))
-            successful_markets.append(market)
+            return _clean_classifications(raw_frame)
         except Exception as exc:
             _log_data_failure(f"{market} 업종·등락률", exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=9) as pool:
+        quote_futures = {
+            "kospi": pool.submit(_fetch_krx_index, "코스피", "1001"),
+            "kosdaq": pool.submit(_fetch_krx_index, "코스닥", "2001"),
+            "usdkrw": pool.submit(_fetch_yf_quote, "원/달러 환율", "KRW=X"),
+            "nasdaq": pool.submit(_fetch_yf_quote, "나스닥", "^IXIC"),
+        }
+        flow_futures = {
+            "외국인": pool.submit(_fetch_flow, "외국인"),
+            "기관": pool.submit(_fetch_flow, "기관합계"),
+            "개인": pool.submit(_fetch_flow, "개인"),
+        }
+        class_futures = [
+            (market, pool.submit(_fetch_classification, market))
+            for market in MARKETS
+        ]
+
+        quotes = {key: fut.result() for key, fut in quote_futures.items()}
+        flows_eok = {key: fut.result() for key, fut in flow_futures.items()}
+        classification_frames: list[pd.DataFrame] = []
+        successful_markets: list[str] = []
+        for market, fut in class_futures:
+            frame = fut.result()
+            if frame is not None:
+                classification_frames.append(frame)
+                successful_markets.append(market)
 
     markets = tuple(successful_markets)
     breadth: MarketBreadth | None = None

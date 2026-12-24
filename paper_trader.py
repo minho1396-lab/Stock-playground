@@ -11,9 +11,11 @@ from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Generator
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from ai_decider import evaluate_trade_candidate_sync
 from trade_logging import record_trade_event
 
 INITIAL_CAPITAL = 10_000_000
@@ -191,6 +193,7 @@ def update_account(
     candidates: pd.DataFrame,
     api: Any,
     data_path: str | Path = DEFAULT_DATA_PATH,
+    ai_evaluator: Any | None = None,
 ) -> dict[str, Any]:
     """Apply one close's exits, entries, and equity snapshot exactly once."""
     if isinstance(trade_date, datetime):
@@ -266,10 +269,46 @@ def update_account(
                     continue
                 notional = close_price * shares
                 buy_fee = notional * BUY_FEE_RATE
+                name = str(candidate.get("종목명", ticker))
+                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(
+                    market="KRX",
+                    action="BUY",
+                    symbol=ticker,
+                    name=name,
+                    price=close_price,
+                    stop_price=stop_price,
+                    target_price=target_price,
+                    tv_score=(
+                        int(candidate["3일 점수"])
+                        if "3일 점수" in candidate and pd.notna(candidate["3일 점수"])
+                        else None
+                    ),
+                    extra_context=(
+                        f"외인={candidate.get('외인(억)', 0)}억, "
+                        f"기관={candidate.get('기관(억)', 0)}억, RSI={candidate.get('RSI14', '')}"
+                    ),
+                )
+                if not ai_check.skipped:
+                    account.setdefault("ai_decisions", []).append(
+                        {
+                            "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
+                            "ticker": ticker,
+                            "name": name,
+                            "approved": ai_check.approved,
+                            "score": ai_check.score,
+                            "reason": ai_check.reason,
+                            "model": ai_check.model,
+                        }
+                    )
+                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    if not ai_check.approved:
+                        LOGGER.info("AI 필터 거절(%s %s): %s", ticker, name, ai_check.reason)
+                        continue
+
                 account["cash"] = round(float(account["cash"]) - notional - buy_fee, 2)
-                account["holdings"][ticker] = {
+                holding_record: dict[str, Any] = {
                     "ticker": ticker,
-                    "name": str(candidate.get("종목명", ticker)),
+                    "name": name,
                     "buy_date": date_key,
                     "buy_price": close_price,
                     "shares": shares,
@@ -278,15 +317,24 @@ def update_account(
                     "target_price": target_price,
                     "current_price": close_price,
                 }
+                if not ai_check.skipped:
+                    holding_record["ai_score"] = ai_check.score
+                    holding_record["ai_reason"] = ai_check.reason
+                account["holdings"][ticker] = holding_record
+                entry_reason = (
+                    f"스캔 통과 진입 · AI {ai_check.score}점 ({ai_check.reason})"
+                    if not ai_check.skipped
+                    else "스캔 통과 진입"
+                )
                 record_trade_event(
                     account,
                     side="매수",
                     ticker=ticker,
-                    name=str(candidate.get("종목명", ticker)),
+                    name=name,
                     price=close_price,
                     quantity=shares,
                     fee_tax=buy_fee,
-                    reason="스캔 통과 진입",
+                    reason=entry_reason,
                 )
 
         equity = float(account["cash"]) + sum(

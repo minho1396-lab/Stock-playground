@@ -1,0 +1,216 @@
+import asyncio
+
+import pandas as pd
+import pytest
+
+import ai_decider
+from broker_adapters import (
+    KISBrokerAdapter,
+    OrderGuard,
+    RiskGuardConfig,
+    UpbitBrokerAdapter,
+    encode_hs256_jwt,
+)
+from paper_trader import update_account as update_kr_account
+from upbit_paper_trader import update_account as update_coin_account
+from us_paper_trader import update_account as update_us_account
+
+
+class _FakeGeminiResp:
+    def __init__(self, text: str):
+        self._text = text
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"candidates": [{"content": {"parts": [{"text": self._text}]}}]}
+
+
+class _FakeAsyncClient:
+    def __init__(self, text: str, **kwargs):
+        self._text = text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def post(self, url, headers, json):
+        return _FakeGeminiResp(self._text)
+
+
+def test_structured_ai_candidate_evaluation_approves_and_rejects(monkeypatch):
+    monkeypatch.setenv("AI_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        ai_decider.httpx,
+        "AsyncClient",
+        lambda **kwargs: _FakeAsyncClient(
+            '```json\n{"decision":"APPROVE","score":84,"reason":"수급 및 손익비 우수"}\n```',
+            **kwargs,
+        ),
+    )
+
+    approved = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US",
+            action="BUY",
+            symbol="NVDA",
+            name="엔비디아",
+            price=140.0,
+            stop_price=134.0,
+            target_price=152.0,
+            tv_score=82,
+        )
+    )
+    assert approved.approved is True
+    assert approved.score == 84
+    assert "수급" in approved.reason
+
+    # Below min_score threshold is rejected safely
+    low_score = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US",
+            action="BUY",
+            symbol="NVDA",
+            name="엔비디아",
+            price=140.0,
+            min_score=90,
+        )
+    )
+    assert low_score.approved is False
+    assert "점수 미달" in low_score.reason
+
+
+def test_ai_pre_buy_filter_blocks_and_logs_across_all_three_bots(tmp_path):
+    approve_fn = lambda **kwargs: ai_decider.AIDecision(True, 85, "AI 승인", "gemini-2.5-flash")
+    reject_fn = lambda **kwargs: ai_decider.AIDecision(False, 32, "변동성 과다 거절", "gemini-2.5-flash")
+
+    # 1. US Bot: Rejected candidate is NOT bought, decision is logged
+    us_path = tmp_path / "us.json"
+    us_cands = pd.DataFrame(
+        [
+            {
+                "ticker": "NVDA",
+                "name": "엔비디아",
+                "current_price": 100.0,
+                "stop_price": 94.0,
+                "target_price": 112.0,
+                "dollar_volume": 1e9,
+            }
+        ]
+    )
+    us_rej = update_us_account("20261216", us_cands, {}, data_path=us_path, ai_evaluator=reject_fn)
+    assert "NVDA" not in us_rej["holdings"]
+    assert us_rej["ai_decisions"][-1]["approved"] is False
+    assert us_rej["ai_decisions"][-1]["score"] == 32
+
+    # 2. Coin Bot: Approved candidate is bought and records AI score
+    coin_path = tmp_path / "coin.json"
+    coin_cands = pd.DataFrame(
+        [
+            {
+                "ticker": "KRW-SOL",
+                "name": "솔라나",
+                "current_price": 200_000.0,
+                "stop_price": 185_000.0,
+                "target_price": 230_000.0,
+                "turnover_24h": 5e10,
+            }
+        ]
+    )
+    coin_ok = update_coin_account("20261216", coin_cands, {}, data_path=coin_path, ai_evaluator=approve_fn)
+    assert "KRW-SOL" in coin_ok["holdings"]
+    assert coin_ok["holdings"]["KRW-SOL"]["ai_score"] == 85
+    assert "AI 85점" in coin_ok["trade_logs"][-1]["reason"]
+
+    # 3. KR Bot: Approved candidate records AI score & reason
+    kr_path = tmp_path / "kr.json"
+    kr_cands = pd.DataFrame(
+        [
+            {
+                "티커": "005930",
+                "종목명": "삼성전자",
+                "현재가": 80_000,
+                "추천손절(-2ATR)": 76_000,
+                "1차익절(+3ATR)": 86_000,
+                "외인(억)": 120,
+                "기관(억)": 80,
+                "RSI14": 44.0,
+            }
+        ]
+    )
+    kr_ok = update_kr_account("20261216", kr_cands, api=None, data_path=kr_path, ai_evaluator=approve_fn)
+    assert "005930" in kr_ok["holdings"]
+    assert kr_ok["holdings"]["005930"]["ai_score"] == 85
+    assert "AI 85점" in kr_ok["trade_logs"][-1]["reason"]
+
+
+def test_upbit_and_kis_adapters_enforce_guards_and_dry_run():
+    jwt_token = encode_hs256_jwt({"access_key": "k", "nonce": "n"}, "secret")
+    assert len(jwt_token.split(".")) == 3
+
+    # Kill-switch blocks orders immediately
+    killed_guard = OrderGuard(RiskGuardConfig(live_trading=True, kill_switch=True))
+    upbit_killed = UpbitBrokerAdapter("ak", "sk", guard=killed_guard)
+    res_killed = upbit_killed.submit_market_order(market="KRW-BTC", side="BUY", krw_amount=50_000)
+    assert res_killed.accepted is False
+    assert "킬스위치" in res_killed.message
+
+    # Notional cap blocks oversized orders
+    cap_guard = OrderGuard(RiskGuardConfig(live_trading=False, max_order_krw=100_000, max_order_usd=150))
+    upbit_cap = UpbitBrokerAdapter("", "", guard=cap_guard)
+    res_over = upbit_cap.submit_market_order(market="KRW-BTC", side="BUY", krw_amount=150_000)
+    assert res_over.accepted is False
+    assert "한도" in res_over.message
+
+    # Valid dry-run Upbit + KIS KR + KIS US orders pass cleanly
+    dry_guard = OrderGuard(RiskGuardConfig(live_trading=False, max_order_krw=300_000, max_order_usd=500))
+    upbit_dry = UpbitBrokerAdapter("", "", guard=dry_guard)
+    u_ok = upbit_dry.submit_market_order(market="KRW-BTC", side="BUY", krw_amount=100_000)
+    assert u_ok.accepted is True and u_ok.dry_run is True
+
+    kis_dry = KISBrokerAdapter("", "", "1234567801", is_paper=True, guard=dry_guard)
+    kr_ok = kis_dry.submit_kr_order(ticker="005930", side="BUY", quantity=2, price=80_000)
+    assert kr_ok.accepted is True and kr_ok.dry_run is True and kr_ok.paper_account is True
+
+    us_ok = kis_dry.submit_us_order(ticker="NVDA", side="BUY", quantity=2, price=140.0)
+    assert us_ok.accepted is True and us_ok.dry_run is True and us_ok.raw["ORD_DVSN"] == "00"
+
+
+def test_kis_live_paper_vts_order_calls_official_endpoints():
+    calls = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def post(self, url, headers=None, json=None, timeout=10):
+            calls.append((url, headers, json))
+            if url.endswith("/oauth2/tokenP"):
+                return FakeResp({"access_token": "tok-123", "expires_in": 3600})
+            return FakeResp({"rt_cd": "0", "msg1": "모의주문 완료", "output": {"ODNO": "00012345"}})
+
+    live_guard = OrderGuard(RiskGuardConfig(live_trading=True, max_order_krw=500_000, max_order_usd=500))
+    kis = KISBrokerAdapter(
+        "appk",
+        "apps",
+        "50123456-01",
+        is_paper=True,
+        guard=live_guard,
+        session=FakeSession(),
+    )
+    res = kis.submit_kr_order(ticker="005930", side="BUY", quantity=1, price=80_000)
+    assert res.accepted is True
+    assert res.dry_run is False
+    assert res.order_id == "00012345"
+    assert calls[1][1]["tr_id"] == "VTTC0802U"
