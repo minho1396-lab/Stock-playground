@@ -537,6 +537,7 @@ def update_account(
     daily_bars: dict[str, dict[str, Any]],
     data_path: str | Path = DEFAULT_DATA_PATH,
     ai_evaluator: Any | None = None,
+    force_rescan: bool = False,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -554,35 +555,42 @@ def update_account(
         if parsed_date <= _account_start_date(account):
             return account
         last_date = account["last_updated_date"]
-        if last_date == date_key:
+        same_day_rescan = last_date == date_key and force_rescan
+        if last_date == date_key and not force_rescan:
             LOGGER.info("업비트 가상계좌 %s 업데이트가 이미 완료되었습니다.", date_key)
             return account
         if last_date and date_key < last_date:
             raise ValueError(f"업비트 계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요.")
 
-        for ticker, position in list(account["holdings"].items()):
-            if ticker not in daily_bars:
-                raise RuntimeError(f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다.")
-            prices = _validated_bar(daily_bars[ticker], ticker)
-            stop_price = float(position["stop_price"])
-            target_price = float(position["target_price"])
-            if prices["low"] <= stop_price:
-                fill_price = prices["open"] if prices["open"] < stop_price else stop_price
-                _close_position(account, ticker, position, date_key, fill_price, "손절")
-            elif prices["high"] >= target_price:
-                fill_price = (
-                    prices["open"] if prices["open"] > target_price else target_price
-                )
-                _close_position(
-                    account,
-                    ticker,
-                    position,
-                    date_key,
-                    fill_price,
-                    "목표익절",
-                )
-            else:
-                position["current_price"] = prices["close"]
+        if not same_day_rescan:
+            for ticker, position in list(account["holdings"].items()):
+                if ticker not in daily_bars:
+                    raise RuntimeError(f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다.")
+                prices = _validated_bar(daily_bars[ticker], ticker)
+                stop_price = float(position["stop_price"])
+                target_price = float(position["target_price"])
+                if prices["low"] <= stop_price:
+                    fill_price = prices["open"] if prices["open"] < stop_price else stop_price
+                    _close_position(account, ticker, position, date_key, fill_price, "손절")
+                elif prices["high"] >= target_price:
+                    fill_price = (
+                        prices["open"] if prices["open"] > target_price else target_price
+                    )
+                    _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        fill_price,
+                        "목표익절",
+                    )
+                else:
+                    position["current_price"] = prices["close"]
+        else:
+            for ticker, position in account["holdings"].items():
+                if ticker in daily_bars:
+                    prices = _validated_bar(daily_bars[ticker], ticker)
+                    position["current_price"] = prices["close"]
 
         if not candidates.empty:
             ordered_candidates = candidates.sort_values(
@@ -701,16 +709,18 @@ def update_account(
             float(position["current_price"]) * float(position["shares"])
             for position in account["holdings"].values()
         )
-        account["history"].append(
-            {
-                "date": date_key,
-                "equity": round(equity, 2),
-                "return_pct": round(
-                    (equity / float(account["initial_capital"]) - 1) * 100,
-                    4,
-                ),
-            }
-        )
+        snapshot = {
+            "date": date_key,
+            "equity": round(equity, 2),
+            "return_pct": round(
+                (equity / float(account["initial_capital"]) - 1) * 100,
+                4,
+            ),
+        }
+        if same_day_rescan and account["history"] and account["history"][-1].get("date") == date_key:
+            account["history"][-1] = snapshot
+        else:
+            account["history"].append(snapshot)
         account["last_updated_date"] = date_key
         _save_account(account, path)
         return account
@@ -721,6 +731,7 @@ def run_daily_update(
     data_path: str | Path = DEFAULT_DATA_PATH,
     as_of: datetime | None = None,
     strategy_mode: str = "classic",
+    force_rescan: bool = False,
 ) -> dict[str, Any]:
     exchange = api or UpbitPublicAPI()
     now = as_of or datetime.now(KST)
@@ -737,7 +748,9 @@ def run_daily_update(
     if trade_day <= _account_start_date(account):
         LOGGER.info("업비트 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
         return account
-    if account["last_updated_date"] == trade_date:
+    if account["last_updated_date"] == trade_date and not (
+        force_rescan and len(account["holdings"]) < MAX_HOLDINGS
+    ):
         LOGGER.info("업비트 가상계좌 %s 업데이트가 이미 완료되어 조회를 생략합니다.", trade_date)
         return account
 
@@ -782,4 +795,10 @@ def run_daily_update(
     candidates = scan_candidates(
         markets, frames, btc_is_bullish, strategy_mode=strategy_mode
     )
-    return update_account(trade_day, candidates, bars, data_path)
+    return update_account(
+        trade_day,
+        candidates,
+        bars,
+        data_path,
+        force_rescan=force_rescan,
+    )

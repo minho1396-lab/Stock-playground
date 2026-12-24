@@ -465,6 +465,7 @@ def update_account(
     daily_bars: dict[str, dict[str, Any]],
     data_path: str | Path = DEFAULT_DATA_PATH,
     ai_evaluator: Any | None = None,
+    force_rescan: bool = False,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -483,7 +484,8 @@ def update_account(
         if parsed_date <= _account_start_date(account):
             return account
         last_date = account["last_updated_date"]
-        if last_date == date_key:
+        same_day_rescan = last_date == date_key and force_rescan
+        if last_date == date_key and not force_rescan:
             LOGGER.info("미국주식 가상계좌 %s 업데이트가 이미 완료되었습니다.", date_key)
             return account
         if last_date and date_key < last_date:
@@ -491,28 +493,34 @@ def update_account(
                 f"미국주식 계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요."
             )
 
-        for ticker, position in list(account["holdings"].items()):
-            if ticker not in daily_bars:
-                raise RuntimeError(
-                    f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다."
-                )
-            prices = _validated_bar(daily_bars[ticker], ticker)
-            stop_price = float(position["stop_price"])
-            target_price = float(position["target_price"])
-            if prices["low"] <= stop_price:
-                fill_price = (
-                    prices["open"] if prices["open"] < stop_price else stop_price
-                )
-                _close_position(account, ticker, position, date_key, fill_price, "손절")
-            elif prices["high"] >= target_price:
-                fill_price = (
-                    prices["open"] if prices["open"] > target_price else target_price
-                )
-                _close_position(
-                    account, ticker, position, date_key, fill_price, "목표익절"
-                )
-            else:
-                position["current_price"] = round(prices["close"], 4)
+        if not same_day_rescan:
+            for ticker, position in list(account["holdings"].items()):
+                if ticker not in daily_bars:
+                    raise RuntimeError(
+                        f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다."
+                    )
+                prices = _validated_bar(daily_bars[ticker], ticker)
+                stop_price = float(position["stop_price"])
+                target_price = float(position["target_price"])
+                if prices["low"] <= stop_price:
+                    fill_price = (
+                        prices["open"] if prices["open"] < stop_price else stop_price
+                    )
+                    _close_position(account, ticker, position, date_key, fill_price, "손절")
+                elif prices["high"] >= target_price:
+                    fill_price = (
+                        prices["open"] if prices["open"] > target_price else target_price
+                    )
+                    _close_position(
+                        account, ticker, position, date_key, fill_price, "목표익절"
+                    )
+                else:
+                    position["current_price"] = round(prices["close"], 4)
+        else:
+            for ticker, position in account["holdings"].items():
+                if ticker in daily_bars:
+                    prices = _validated_bar(daily_bars[ticker], ticker)
+                    position["current_price"] = round(prices["close"], 4)
 
         if not candidates.empty:
             ordered = candidates.sort_values(
@@ -622,16 +630,18 @@ def update_account(
             float(pos["current_price"]) * float(pos["shares"])
             for pos in account["holdings"].values()
         )
-        account["history"].append(
-            {
-                "date": date_key,
-                "equity": round(equity, 2),
-                "return_pct": round(
-                    (equity / float(account["initial_capital"]) - 1.0) * 100.0,
-                    4,
-                ),
-            }
-        )
+        snapshot = {
+            "date": date_key,
+            "equity": round(equity, 2),
+            "return_pct": round(
+                (equity / float(account["initial_capital"]) - 1.0) * 100.0,
+                4,
+            ),
+        }
+        if same_day_rescan and account["history"] and account["history"][-1].get("date") == date_key:
+            account["history"][-1] = snapshot
+        else:
+            account["history"].append(snapshot)
         account["last_updated_date"] = date_key
         _save_account(account, path)
         return account
@@ -642,7 +652,10 @@ def run_daily_update(
     data_path: str | Path = DEFAULT_DATA_PATH,
     as_of: datetime | None = None,
     strategy_mode: str = "classic",
+    force_rescan: bool = False,
 ) -> dict[str, Any]:
+    from concurrent.futures import ThreadPoolExecutor
+
     provider = api or USMarketDataAPI()
     now_ny = as_of or datetime.now(NY_TZ)
     spy_history = closed_us_daily_candles(
@@ -657,7 +670,9 @@ def run_daily_update(
     if trade_day <= _account_start_date(account):
         LOGGER.info("미국주식 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
         return account
-    if account["last_updated_date"] == trade_date:
+    if account["last_updated_date"] == trade_date and not (
+        force_rescan and len(account["holdings"]) < MAX_HOLDINGS
+    ):
         LOGGER.info("미국주식 가상계좌 %s 업데이트가 이미 완료되었습니다.", trade_date)
         return account
 
@@ -665,20 +680,24 @@ def run_daily_update(
     spy_is_bullish = _market_bullish(spy_history)
     frames: dict[str, pd.DataFrame] = {}
     bars: dict[str, dict[str, Any]] = {}
-    for item in universe:
-        ticker = item["ticker"]
+
+    def _fetch_one(ticker: str) -> tuple[str, pd.DataFrame | None]:
         try:
             frame = closed_us_daily_candles(
                 provider.get_daily_ohlcv(ticker),
                 as_of=now_ny,
             )
+            return ticker, frame
         except Exception as exc:
             LOGGER.warning("%s 미국주식 일봉 조회 실패로 스캔 제외: %s", ticker, exc)
-            continue
-        if frame.empty or frame.index[-1].date() != trade_day:
-            continue
-        frames[ticker] = frame
-        bars[ticker] = frame.iloc[-1].to_dict()
+            return ticker, None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for ticker, frame in pool.map(_fetch_one, [item["ticker"] for item in universe]):
+            if frame is None or frame.empty or frame.index[-1].date() != trade_day:
+                continue
+            frames[ticker] = frame
+            bars[ticker] = frame.iloc[-1].to_dict()
 
     for ticker in account["holdings"]:
         if ticker not in bars:
@@ -695,4 +714,10 @@ def run_daily_update(
     candidates = scan_candidates(
         universe, frames, spy_is_bullish, strategy_mode=strategy_mode
     )
-    return update_account(trade_day, candidates, bars, data_path)
+    return update_account(
+        trade_day,
+        candidates,
+        bars,
+        data_path,
+        force_rescan=force_rescan,
+    )

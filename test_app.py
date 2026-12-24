@@ -162,9 +162,12 @@ def test_tradingview_terminal_widgets_use_native_dark_embeds():
 
 
 def test_resolve_symbol_query_supports_korean_names_coins_and_tickers():
-    assert _resolve_symbol_query("삼성전자")["tv"] == "KRX:005930"
-    assert _resolve_symbol_query("비트코인")["tv"] == "UPBIT:BTCKRW"
-    assert _resolve_symbol_query("btc")["tv"] == "UPBIT:BTCKRW"
-    assert _resolve_symbol_query("000660")["tv"] == "KRX:000660"
-    assert _resolve_symbol_query("AMD")["tv"] == "AMD"
-    assert _resolve_symbol_query("   ") is None
+    assert _resolve_symbol_query("삼성전자", allow_network=False)["tv"] == "KRX:005930"
+    assert _resolve_symbol_query("카카오", allow_network=False)["tv"] == "KRX:035720"
+    assert _resolve_symbol_query("셀트리온", allow_network=False)["tv"] == "KRX:068270"
+    assert _resolve_symbol_query("비트코인", allow_network=False)["tv"] == "UPBIT:BTCKRW"
+    assert _resolve_symbol_query("btc", allow_network=False)["tv"] == "UPBIT:BTCKRW"
+    assert _resolve_symbol_query("000660", allow_network=False)["tv"] == "KRX:000660"
+    assert _resolve_symbol_query("AMD", allow_network=False)["tv"] == "AMD"
+    assert _resolve_symbol_query("존재하지않는종목", allow_network=False) is None
+    assert _resolve_symbol_query("   ", allow_network=False) is None

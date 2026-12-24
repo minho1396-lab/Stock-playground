@@ -40,6 +40,13 @@ from kr_swing_scanner import (
     run_scanner,
     send_telegram,
 )
+from live_market_tracker import (
+    LiveQuote,
+    fetch_live_bot_prices,
+    fetch_live_ohlcv,
+    fetch_live_ticker_ribbon,
+    search_symbol_live,
+)
 from market_briefing import MarketBriefing, fetch_market_briefing
 from models import OrderResult, WebhookEvent
 from paper_trader import (
@@ -168,43 +175,9 @@ TRADINGVIEW_WATCHLIST: dict[str, tuple[dict[str, str], ...]] = {
 }
 
 
-def _resolve_symbol_query(query: str) -> dict[str, str] | None:
-    """Resolve Korean names, bare tickers, or TradingView symbols intuitively."""
-    cleaned = query.strip()
-    if not cleaned:
-        return None
-    upper = cleaned.upper()
-
-    # Exact match across curated watchlist (code, tv symbol, data symbol, or Korean name)
-    for items in TRADINGVIEW_WATCHLIST.values():
-        for item in items:
-            if (
-                upper in {item["tv"].upper(), item["code"].upper(), item["data"].upper()}
-                or cleaned in item["name"]
-            ):
-                return dict(item)
-
-    if ":" in upper:
-        exchange, sym = upper.split(":", 1)
-        if exchange == "UPBIT":
-            coin = sym.removesuffix("KRW")
-            return {"tv": upper, "data": f"KRW-{coin}", "code": coin, "name": f"{coin} (업비트)", "currency": "KRW"}
-        if exchange == "KRX":
-            return {"tv": upper, "data": f"{sym}.KS", "code": sym, "name": f"KRX {sym}", "currency": "KRW"}
-        return {"tv": upper, "data": sym, "code": sym, "name": upper, "currency": "USD"}
-
-    if upper.startswith("KRW-"):
-        coin = upper.split("-", 1)[1]
-        return {"tv": f"UPBIT:{coin}KRW", "data": upper, "code": coin, "name": f"{coin} (업비트)", "currency": "KRW"}
-
-    if upper.isdigit() and len(upper) == 6:
-        return {"tv": f"KRX:{upper}", "data": f"{upper}.KS", "code": upper, "name": f"KRX {upper}", "currency": "KRW"}
-
-    known_coins = {"BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "SUI", "AVAX", "LINK", "SHIB"}
-    if upper in known_coins:
-        return {"tv": f"UPBIT:{upper}KRW", "data": f"KRW-{upper}", "code": upper, "name": f"{upper} (업비트)", "currency": "KRW"}
-
-    return {"tv": upper, "data": upper, "code": upper, "name": f"{upper} (US)", "currency": "USD"}
+def _resolve_symbol_query(query: str, *, allow_network: bool = True) -> dict[str, str] | None:
+    """Resolve Korean names, US names, crypto aliases, or tickers via local universe + Naver autocomplete."""
+    return search_symbol_live(query, TRADINGVIEW_WATCHLIST, allow_network=allow_network)
 
 
 def _embed_html(st: Any, components: Any, markup: str, *, height: int) -> None:
@@ -639,10 +612,16 @@ def _render_scanner_tab(
                 min_trade_value=int(min_trade_value_eok * 100_000_000),
                 supply_days=supply_days,
                 rsi_pullback_max=float(rsi_pullback_max),
+                request_delay_seconds=0.0,
             )
             end_date = scan_date.strftime("%Y%m%d")
-            with st.spinner("PyKRX 데이터 조회 및 종목 분석 중입니다..."):
-                results = run_scanner(config, end_date=end_date, send_alert=False)
+            with st.spinner("PyKRX 수급 상위 종목 병렬 스캔 중 (최대 25초)..."):
+                results = run_scanner(
+                    config,
+                    end_date=end_date,
+                    send_alert=False,
+                    max_duration_seconds=25.0,
+                )
             st.session_state["scan_results"] = add_scan_presentation_columns(results)
             st.session_state["scan_date"] = end_date
             st.session_state["scan_complete"] = True
@@ -858,10 +837,16 @@ def _render_kr_3day_scanner_tab(
                         rsi_pullback_max=float(rsi_pullback_max),
                         strategy_mode="swing_3d",
                         min_3day_score=62,
+                        request_delay_seconds=0.0,
                     )
                     end_date = scan_date.strftime("%Y%m%d")
-                    with st.spinner("KRX 전종목 3거래일 수급 및 단기 스윙 분석 중..."):
-                        results = run_scanner(config, end_date=end_date, send_alert=False)
+                    with st.spinner("KRX 수급 상위 종목 3거래일 스윙 병렬 분석 중 (최대 25초)..."):
+                        results = run_scanner(
+                            config,
+                            end_date=end_date,
+                            send_alert=False,
+                            max_duration_seconds=25.0,
+                        )
                     if not results.empty and "3일 점수" in results.columns:
                         results = results.sort_values("3일 점수", ascending=False).reset_index(drop=True)
                     st.session_state["scan_results"] = add_scan_presentation_columns(results)
@@ -1171,11 +1156,11 @@ def _render_us_scanner_tab(st: Any) -> None:
             column_config={
                 "종목명": st.column_config.TextColumn("종목명", width="medium"),
                 "티커": st.column_config.TextColumn("티커", width="small"),
-                "섹터": st.column_config.TextColumn("섹터", width="small"),
+                "섹터": st.column_config.TextColumn("섹터", width="medium"),
                 "현재가($)": st.column_config.NumberColumn("현재가", format="$%,.2f", width="small"),
                 "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
                 "TV 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
-                "셋업 유형": st.column_config.TextColumn("셋업", width="small"),
+                "셋업 유형": st.column_config.TextColumn("셋업", width="medium"),
                 "RSI(2)": st.column_config.NumberColumn("RSI(2)", format="%.1f", width="small"),
                 "RSI14": st.column_config.NumberColumn("RSI14", format="%.1f", width="small"),
                 "RVOL": st.column_config.NumberColumn("RVOL", format="%.2fx", width="small"),
@@ -1234,6 +1219,7 @@ def _summarize_bot_account(
     *,
     default_initial: float,
     currency: str,
+    live_quotes: dict[str, LiveQuote] | None = None,
 ) -> dict[str, Any]:
     try:
         account = loader()
@@ -1247,10 +1233,26 @@ def _summarize_bot_account(
             "closed_count": 0,
             "last_updated": "오류",
             "currency": currency,
+            "is_live": False,
+            "holdings_tickers": (),
         }
     initial = float(account.get("initial_capital", default_initial))
     history = account.get("history", [])
-    equity = float(history[-1]["equity"]) if history else float(account.get("cash", initial))
+    holdings = account.get("holdings", {}) or {}
+    is_live = False
+    if holdings and live_quotes:
+        live_holdings_val = 0.0
+        for ticker, pos in holdings.items():
+            q = live_quotes.get(ticker)
+            if q is not None and q.price > 0:
+                price = q.price
+                is_live = True
+            else:
+                price = float(pos.get("current_price", pos.get("buy_price", 0.0)))
+            live_holdings_val += price * float(pos.get("shares", 0.0))
+        equity = float(account.get("cash", 0.0)) + live_holdings_val
+    else:
+        equity = float(history[-1]["equity"]) if history else float(account.get("cash", initial))
     pnl = equity - initial
     return_pct = (pnl / initial * 100.0) if initial else 0.0
     return {
@@ -1258,10 +1260,12 @@ def _summarize_bot_account(
         "equity": equity,
         "pnl": pnl,
         "return_pct": return_pct,
-        "holdings_count": len(account.get("holdings", {})),
+        "holdings_count": len(holdings),
         "closed_count": len(account.get("closed_trades", account.get("trades", []))),
         "last_updated": account.get("last_updated_date") or "대기 중",
         "currency": currency,
+        "is_live": is_live,
+        "holdings_tickers": tuple(sorted(holdings.keys())),
     }
 
 
@@ -1280,6 +1284,8 @@ def _render_paper_dashboard(
     update_runner: Any,
     reset_runner: Any,
     supports_tv_mode: bool = False,
+    live_quotes_provider: Any | None = None,
+    clear_live_quotes: Any | None = None,
 ) -> None:
     try:
         account = account_loader()
@@ -1320,7 +1326,26 @@ def _render_paper_dashboard(
         capital_label = f"{base_capital:,.0f}원"
         equity_unit = "원"
 
-    equity = float(history[-1]["equity"]) if history else float(account["cash"])
+    # Real-time mark-to-market price tracking overlay for held positions
+    live_quotes: dict[str, LiveQuote] = {}
+    if holdings and live_quotes_provider is not None:
+        try:
+            live_quotes = live_quotes_provider(chart_exchange, tuple(sorted(holdings.keys())))
+        except Exception as exc:
+            LOGGER.warning("%s 실시간 시세 트래킹 실패: %s", title, exc)
+            live_quotes = {}
+
+    live_tracked = bool(holdings and any(t in live_quotes for t in holdings))
+    live_time = next((q.fetched_at for q in live_quotes.values() if q.fetched_at), "")
+
+    if live_tracked:
+        live_holdings_val = sum(
+            (live_quotes[t].price if t in live_quotes else float(pos["current_price"])) * float(pos["shares"])
+            for t, pos in holdings.items()
+        )
+        equity = float(account["cash"]) + live_holdings_val
+    else:
+        equity = float(history[-1]["equity"]) if history else float(account["cash"])
     pnl = equity - base_capital
     return_pct = (pnl / base_capital * 100.0) if base_capital else 0.0
     account_start_date = str(account.get("start_date", start_date_label)).replace("-", ".")
@@ -1331,8 +1356,26 @@ def _render_paper_dashboard(
     mode_state_key = f"bot_strategy_mode_{account_id}"
     selected_mode = st.session_state.get(mode_state_key, "tv_modern" if supports_tv_mode else "classic")
 
-    # Intuitive top bar: Bot info on left, immediate primary action on right
-    head_left, head_right = st.columns([3.4, 1.1], vertical_alignment="center")
+    # Show persisted feedback from previous update click (never lost on st.rerun!)
+    feedback_key = f"bot_update_feedback_{account_id}"
+    feedback = st.session_state.pop(feedback_key, None)
+    if feedback:
+        level, msg = feedback
+        if level == "success":
+            st.success(msg)
+        elif level == "info":
+            st.info(msg)
+        else:
+            st.warning(msg)
+
+    tracking_pill = (
+        f'<span class="soft-pill" style="color:#10B981;border-color:rgba(16,185,129,0.35);">🟢 실시간 시세 트래킹 · {html.escape(live_time)}</span>'
+        if live_tracked
+        else '<span class="soft-pill">대기/종가 기준</span>'
+    )
+
+    # Intuitive top bar: Bot info on left, immediate primary + live refresh buttons on right
+    head_left, head_mid, head_right = st.columns([3.0, 0.95, 1.05], vertical_alignment="center")
     with head_left:
         st.markdown(
             f"""
@@ -1341,13 +1384,24 @@ def _render_paper_dashboard(
                 <span class="accent-dot" style="background:{accent_color};"></span>
                 <span class="bot-header-title">{html.escape(title)}</span>
                 <span class="soft-pill">초기자본 {html.escape(capital_label)}</span>
-                <span class="soft-pill">최근 반영: {html.escape(str(account['last_updated_date'] or '대기 중'))}</span>
+                <span class="soft-pill">확정 반영: {html.escape(str(account['last_updated_date'] or '대기 중'))}</span>
+                {tracking_pill}
               </div>
               <p class="bot-header-sub">{html.escape(subtitle)} · 시작일 {html.escape(account_start_date)}</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
+    with head_mid:
+        if st.button(
+            "⚡ 시세 갱신",
+            key=f"refresh_live_{account_id}",
+            width="stretch",
+        ):
+            if clear_live_quotes is not None:
+                clear_live_quotes()
+            st.session_state[feedback_key] = ("info", f"{title} 보유 종목 실시간 시세를 새로 조회했습니다.")
+            st.rerun()
     with head_right:
         if st.button(
             "↻ 지금 업데이트",
@@ -1355,13 +1409,38 @@ def _render_paper_dashboard(
             type="primary",
             width="stretch",
         ):
+            prev_date = account.get("last_updated_date")
+            prev_count = len(holdings)
             try:
-                with st.spinner(f"{title} 최신 데이터 반영 중..."):
+                with st.spinner(f"{title} 최신 확정 데이터 및 전략 스캔 반영 중..."):
                     if supports_tv_mode:
-                        update_runner(strategy_mode=selected_mode)
+                        updated = update_runner(strategy_mode=selected_mode, force_rescan=True)
                     else:
-                        update_runner()
-                st.success("가상계좌 업데이트를 완료했습니다.")
+                        updated = update_runner()
+                if clear_live_quotes is not None:
+                    clear_live_quotes()
+                new_date = updated.get("last_updated_date")
+                new_count = len(updated.get("holdings", {}))
+                if new_count > prev_count:
+                    st.session_state[feedback_key] = (
+                        "success",
+                        f"{title} 업데이트 완료: 신규 {new_count - prev_count}종목 편입 (총 보유 {new_count}/5 · 기준일 {new_date})",
+                    )
+                elif new_date != prev_date:
+                    st.session_state[feedback_key] = (
+                        "success",
+                        f"{title} 업데이트 완료: 기준일 {new_date} 반영 (보유 {new_count}/5)",
+                    )
+                elif new_count == 0:
+                    st.session_state[feedback_key] = (
+                        "info",
+                        f"기준일({new_date}) 스캔을 완료했으나 현재 시장 필터·전략 조건을 충족하는 신규 진입 종목이 없습니다.",
+                    )
+                else:
+                    st.session_state[feedback_key] = (
+                        "info",
+                        f"최신 확정 거래일({new_date})이 이미 반영되어 있으며 보유 {new_count}/5 종목의 실시간 시세를 갱신했습니다.",
+                    )
                 st.rerun()
             except Exception as exc:
                 LOGGER.exception("수동 가상계좌 업데이트 실패")
@@ -1478,21 +1557,40 @@ def _render_paper_dashboard(
         else:
             st.info("우측 상단 '지금 업데이트'를 누르거나 첫 거래일 마감 후 수익률 곡선이 자동 기록됩니다.")
 
-        st.markdown('<div class="sub-label">현재 보유 포지션</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sub-label">현재 보유 포지션 (실시간 시세 트래킹)</div>', unsafe_allow_html=True)
         if holdings:
             holding_rows = []
             for ticker, position in holdings.items():
                 quantity = float(position["shares"])
                 buy_cost = float(position["buy_price"]) * quantity + float(position["buy_fee"])
-                marked_value = float(position["current_price"]) * quantity
+                quote = live_quotes.get(ticker)
+                live_price = quote.price if (quote is not None and quote.price > 0) else float(position["current_price"])
+                marked_value = live_price * quantity
+                unrealized_pct = (marked_value / buy_cost - 1.0) * 100.0 if buy_cost else 0.0
+                stop_p = float(position["stop_price"])
+                target_p = float(position["target_price"])
+                to_target = ((target_p / live_price - 1.0) * 100.0) if live_price else 0.0
+                to_stop = ((stop_p / live_price - 1.0) * 100.0) if live_price else 0.0
+                if live_price <= stop_p:
+                    track_status = "🔴 손절가 도달"
+                elif live_price >= target_p:
+                    track_status = "🟢 목표가 도달"
+                elif to_stop > -2.5:
+                    track_status = f"⚠️ 손절 근접 ({to_stop:+.1f}%)"
+                elif to_target < 3.0:
+                    track_status = f"🎯 목표 근접 ({to_target:+.1f}%)"
+                else:
+                    track_status = f"목표 {to_target:+.1f}% · 손절 {to_stop:+.1f}%"
                 row_data: dict[str, Any] = {
                     "종목명(코드)": f"{position['name']} ({ticker})",
                     "매수일": position["buy_date"],
                     "매수가": position["buy_price"],
-                    "현재가": position["current_price"],
-                    "평가손익(%)": (marked_value / buy_cost - 1.0) * 100.0 if buy_cost else 0.0,
-                    "손절가": position["stop_price"],
-                    "목표가": position["target_price"],
+                    "실시간 현재가": live_price,
+                    "평가손익(%)": unrealized_pct,
+                    "당일(%)": quote.change_pct if (quote is not None and quote.change_pct is not None) else 0.0,
+                    "트래킹 상태": track_status,
+                    "손절가": stop_p,
+                    "목표가": target_p,
                     "차트": _tradingview_chart_url(chart_exchange, ticker),
                 }
                 if position.get("tv_score") is not None:
@@ -1500,14 +1598,17 @@ def _render_paper_dashboard(
                 if position.get("ai_score") is not None:
                     row_data["AI 심사"] = f"{int(position['ai_score'])}점 · {position.get('ai_reason', '')}".strip(" ·")
                 holding_rows.append(row_data)
+            holdings_df = pd.DataFrame(holding_rows)
             st.dataframe(
-                pd.DataFrame(holding_rows),
+                holdings_df.style.map(_signed_number_style, subset=["평가손익(%)", "당일(%)"]),
                 width="stretch",
                 hide_index=True,
                 column_config={
                     "매수가": st.column_config.NumberColumn(format=price_format),
-                    "현재가": st.column_config.NumberColumn(format=price_format),
+                    "실시간 현재가": st.column_config.NumberColumn(format=price_format),
                     "평가손익(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "당일(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "트래킹 상태": st.column_config.TextColumn(width="medium"),
                     "손절가": st.column_config.NumberColumn(format=price_format),
                     "목표가": st.column_config.NumberColumn(format=price_format),
                     "차트": st.column_config.LinkColumn(display_text="차트 ↗", width="small"),
@@ -1884,35 +1985,44 @@ def _render_superchart_terminal(
         st.session_state["active_tv_item"] = dict(default_item)
     active = st.session_state["active_tv_item"]
 
+    @st.cache_data(ttl=120, show_spinner=False)
+    def _load_quant_ohlcv(data_symbol: str, timeframe: str) -> pd.DataFrame:
+        return fetch_live_ohlcv(data_symbol, timeframe)
+
     @st.cache_data(ttl=300, show_spinner=False)
-    def _load_quant_ohlcv(data_symbol: str) -> pd.DataFrame:
-        if data_symbol.startswith("KRW-"):
-            return UpbitPublicAPI(delay_seconds=0.0).get_daily_ohlcv(data_symbol, count=150)
-        api = USMarketDataAPI()
-        try:
-            df = api.get_daily_ohlcv(data_symbol, period="6mo")
-            if not df.empty:
-                return df
-        except Exception:
-            if not data_symbol.endswith(".KS"):
-                raise
-        if data_symbol.endswith(".KS"):
-            return api.get_daily_ohlcv(data_symbol[:-3] + ".KQ", period="6mo")
-        raise RuntimeError(f"{data_symbol} 시세 데이터가 비어 있습니다.")
+    def _cached_resolve_symbol(q: str) -> dict[str, str] | None:
+        return _resolve_symbol_query(q)
+
+    def _on_search_submit() -> None:
+        q = str(st.session_state.get("tv_smart_search") or "").strip()
+        if not q:
+            st.session_state["_tv_search_error"] = ""
+            return
+        hit = _cached_resolve_symbol(q)
+        if hit is not None:
+            st.session_state["active_tv_item"] = dict(hit)
+            st.session_state["_tv_search_error"] = ""
+        else:
+            st.session_state["_tv_search_error"] = (
+                f"'{q}' 종목을 찾지 못했습니다. 정확한 한글 종목명(예: 삼성전자, 카카오, 셀트리온) 또는 영문 티커(NVDA, BTC)를 입력해 주세요."
+            )
+
+    def _select_watchlist_item(item: dict[str, str]) -> None:
+        st.session_state["active_tv_item"] = dict(item)
+        st.session_state["tv_smart_search"] = ""
+        st.session_state["_tv_search_error"] = ""
 
     # Clean, balanced 2-row control strip (prevents clipping at 1024-1280px viewports)
     row1_sym, row1_search = st.columns([2.2, 1.3], gap="small", vertical_alignment="center")
     with row1_search:
-        search_query = st.text_input(
+        st.text_input(
             "종목 검색",
-            value="",
-            placeholder="🔍 종목 검색 (삼성전자, TSLA, BTC...)",
+            placeholder="🔍 종목 검색 (삼성전자, 카카오, TSLA, BTC...)",
             label_visibility="collapsed",
             key="tv_smart_search",
+            on_change=_on_search_submit,
         )
-        resolved = _resolve_symbol_query(search_query)
-        if resolved is not None:
-            active = resolved
+    active = st.session_state["active_tv_item"]
     with row1_sym:
         st.markdown(
             f"""
@@ -1924,6 +2034,8 @@ def _render_superchart_terminal(
             """,
             unsafe_allow_html=True,
         )
+    if st.session_state.get("_tv_search_error"):
+        st.warning(st.session_state["_tv_search_error"])
 
     row2_mode, row2_tf = st.columns([1.4, 2.1], gap="small", vertical_alignment="center")
     with row2_mode:
@@ -1960,14 +2072,14 @@ def _render_superchart_terminal(
                 height=672,
             )
             st.caption(
-                "실시간 TradingView 인터랙티브 차트 · 좌측 드로잉 툴과 상단 보조지표 추가를 자유롭게 활용할 수 있습니다."
+                f"실시간 TradingView 인터랙티브 차트 ({tf_choice}) · 좌측 드로잉 툴과 상단 보조지표 추가를 자유롭게 활용할 수 있습니다."
             )
         else:
             if is_krx_symbol and chart_mode == "TradingView 차트":
                 kr_info_col, kr_link_col = st.columns([3.0, 1.1], vertical_alignment="center")
                 with kr_info_col:
                     st.caption(
-                        "🇰🇷 한국거래소(KRX) 종목은 TradingView 외부 위젯 제한으로 자체 5대 퀀트 인터랙티브 프로 차트로 자동 표시됩니다."
+                        f"🇰🇷 한국거래소(KRX) 종목은 TradingView 외부 위젯 제한으로 자체 5대 퀀트 인터랙티브 차트({tf_choice})로 실시간 동기화됩니다."
                     )
                 with kr_link_col:
                     st.link_button(
@@ -1976,8 +2088,8 @@ def _render_superchart_terminal(
                         width="stretch",
                     )
             try:
-                with st.spinner(f"{active['name']}({active['code']}) 5대 퀀트 시그널 계산 중..."):
-                    raw_df = _load_quant_ohlcv(active["data"])
+                with st.spinner(f"{active['name']}({active['code']}) {tf_choice} 5대 퀀트 시그널 계산 중..."):
+                    raw_df = _load_quant_ohlcv(active["data"], tf_choice)
                     result = analyze_tv_strategies(raw_df)
 
                 fmt = (
@@ -1986,7 +2098,7 @@ def _render_superchart_terminal(
                     else (lambda v: f"₩{v:,.0f}")
                 )
                 m_cols = st.columns(4, gap="small")
-                m_cols[0].metric("컨플루언스 점수", f"{result.confluence_score} / 100", result.grade, delta_color="off", delta_arrow="off")
+                m_cols[0].metric(f"컨플루언스 ({tf_choice})", f"{result.confluence_score} / 100", result.grade, delta_color="off", delta_arrow="off")
                 m_cols[1].metric(
                     f"{active['code']} 현재가",
                     fmt(result.close),
@@ -2105,14 +2217,14 @@ def _render_superchart_terminal(
 
         for item in TRADINGVIEW_WATCHLIST[wl_market]:
             is_selected = active["tv"] == item["tv"]
-            if st.button(
+            st.button(
                 f"{item['code']}  ·  {item['name']}",
                 key=f"wl_btn_{item['tv']}",
                 type="primary" if is_selected else "secondary",
                 width="stretch",
-            ):
-                st.session_state["active_tv_item"] = dict(item)
-                st.rerun()
+                on_click=_select_watchlist_item,
+                args=(item,),
+            )
 
         st.markdown(
             f'<div class="dock-heading" style="margin-top:14px;"><span>실시간 매매 시그널</span><span class="dock-hint">{html.escape(active["code"])}</span></div>',
@@ -2387,7 +2499,10 @@ def _render_streamlit_app() -> None:
             font-family: 'Pretendard', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
             font-variant-numeric: tabular-nums;
         }
-        [data-testid="stHeader"],
+        [data-testid="stHeader"] {
+            background: transparent !important;
+            height: 2.1rem !important;
+        }
         [data-testid="stToolbar"],
         [data-testid="stDecoration"],
         #MainMenu,
@@ -2396,8 +2511,45 @@ def _render_streamlit_app() -> None:
         }
         [data-testid="stMainBlockContainer"] {
             max-width: 1580px !important;
-            padding: 0.55rem 1.35rem 2.5rem !important;
+            padding: 0.25rem 1.35rem 2.5rem !important;
         }
+        /* Native Live Ticker Ribbon (zero-iframe, zero-overlap) */
+        .live-ticker-bar {
+            display: flex;
+            align-items: center;
+            overflow: hidden;
+            white-space: nowrap;
+            height: 40px;
+            padding: 0 12px;
+            margin: 0 0 10px;
+            border-radius: 10px;
+            background: #111622;
+            border: 1px solid var(--border);
+        }
+        .live-ticker-track {
+            display: inline-flex;
+            align-items: center;
+            gap: 22px;
+            animation: mvTickerScroll 38s linear infinite;
+        }
+        .live-ticker-bar:hover .live-ticker-track {
+            animation-play-state: paused;
+        }
+        @keyframes mvTickerScroll {
+            0% { transform: translateX(0); }
+            100% { transform: translateX(-50%); }
+        }
+        .tk-item {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: .78rem;
+        }
+        .tk-label { color: #CBD5E1; font-weight: 700; }
+        .tk-price { color: #FFFFFF; font-weight: 600; }
+        .tk-up { color: #10B981; font-weight: 700; }
+        .tk-down { color: #F43F5E; font-weight: 700; }
+        .tk-flat { color: #94A3B8; font-weight: 600; }
         [data-testid="stSidebar"] > div:first-child {
             background: #0F131C !important;
             border-right: 1px solid var(--border) !important;
@@ -2737,9 +2889,8 @@ def _render_streamlit_app() -> None:
         }
         [data-testid="stIFrame"] {
             border: 1px solid var(--border) !important;
-            border-radius: 12px !important;
-            overflow: hidden !important;
-            background: #131722 !important;
+            border-radius: 0 !important;
+            background: transparent !important;
         }
         [data-testid="stButton"] > button,
         [data-testid="stDownloadButton"] > button {
@@ -2946,6 +3097,14 @@ def _render_streamlit_app() -> None:
     def _cached_realtime_kr_flows() -> RealtimeKRFlows:
         return fetch_realtime_kr_flows()
 
+    @st.cache_data(ttl=30, show_spinner=False)
+    def _cached_live_bot_prices(chart_exchange: str, tickers_key: tuple[str, ...]) -> dict[str, LiveQuote]:
+        return fetch_live_bot_prices(chart_exchange, list(tickers_key))
+
+    @st.cache_data(ttl=45, show_spinner=False)
+    def _cached_ticker_ribbon() -> list[Any]:
+        return fetch_live_ticker_ribbon()
+
     @st.cache_data(ttl=3600, show_spinner=False)
     def _cached_rate_spread() -> tuple[RateSpread | None, str | None]:
         try:
@@ -2997,8 +3156,28 @@ def _render_streamlit_app() -> None:
             unsafe_allow_html=True,
         )
 
-    # 1. Live TradingView Ticker Tape
-    _embed_html(st, components, _build_tv_ticker_tape_html(), height=54)
+    # 1. Zero-iframe Native Live Market Ticker Ribbon
+    ribbon_items = _cached_ticker_ribbon()
+    if ribbon_items:
+        item_spans = []
+        for tk in ribbon_items:
+            if tk.change_pct is None:
+                chg_html = ""
+            else:
+                cls = "tk-up" if tk.change_pct > 0 else ("tk-down" if tk.change_pct < 0 else "tk-flat")
+                chg_html = f'<span class="{cls}">{tk.change_pct:+.2f}%</span>'
+            item_spans.append(
+                f'<span class="tk-item">'
+                f'<span class="tk-label">{html.escape(tk.label)}</span>'
+                f'<span class="tk-price">{html.escape(tk.price_text)}</span>'
+                f'{chg_html}'
+                f'</span>'
+            )
+        joined_ribbon = "".join(item_spans)
+        st.markdown(
+            f'<div class="live-ticker-bar"><div class="live-ticker-track">{joined_ribbon}{joined_ribbon}</div></div>',
+            unsafe_allow_html=True,
+        )
 
     # 2. Clean Brand Header Bar
     cnn_reading, _ = _cached_cnn_index()
@@ -3035,20 +3214,29 @@ def _render_streamlit_app() -> None:
         unsafe_allow_html=True,
     )
 
-    # 3. Intuitive 3-Bot Live Portfolio Strip
-    kr_summary = _summarize_bot_account(load_account, default_initial=float(INITIAL_CAPITAL), currency="KRW")
-    us_summary = _summarize_bot_account(load_us_account, default_initial=float(US_INITIAL_CAPITAL), currency="USD")
-    coin_summary = _summarize_bot_account(load_upbit_account, default_initial=float(INITIAL_CAPITAL), currency="KRW")
+    # 3. Intuitive 3-Bot Live Portfolio Strip (with Real-Time Mark-to-Market Tracking)
+    kr_raw_acct = _summarize_bot_account(load_account, default_initial=float(INITIAL_CAPITAL), currency="KRW")
+    us_raw_acct = _summarize_bot_account(load_us_account, default_initial=float(US_INITIAL_CAPITAL), currency="USD")
+    coin_raw_acct = _summarize_bot_account(load_upbit_account, default_initial=float(INITIAL_CAPITAL), currency="KRW")
+
+    kr_live_q = _cached_live_bot_prices("KRX", kr_raw_acct["holdings_tickers"]) if kr_raw_acct["holdings_tickers"] else {}
+    us_live_q = _cached_live_bot_prices("US", us_raw_acct["holdings_tickers"]) if us_raw_acct["holdings_tickers"] else {}
+    coin_live_q = _cached_live_bot_prices("UPBIT", coin_raw_acct["holdings_tickers"]) if coin_raw_acct["holdings_tickers"] else {}
+
+    kr_summary = _summarize_bot_account(load_account, default_initial=float(INITIAL_CAPITAL), currency="KRW", live_quotes=kr_live_q)
+    us_summary = _summarize_bot_account(load_us_account, default_initial=float(US_INITIAL_CAPITAL), currency="USD", live_quotes=us_live_q)
+    coin_summary = _summarize_bot_account(load_upbit_account, default_initial=float(INITIAL_CAPITAL), currency="KRW", live_quotes=coin_live_q)
 
     def _sleek_bot_card(label: str, dot_color: str, s: dict[str, Any]) -> str:
         eq = f"${s['equity']:,.2f}" if s["currency"] == "USD" else f"₩{s['equity']:,.0f}"
         ret = float(s["return_pct"])
         pill_cls = "ret-up" if ret > 0 else ("ret-down" if ret < 0 else "ret-flat")
+        live_tag = ' · <span style="color:#10B981;">LIVE</span>' if s.get("is_live") else ""
         return (
             f'<div class="bot-card">'
             f'  <div class="bot-card-top">'
             f'    <span class="bot-card-name"><span class="accent-dot" style="background:{dot_color};"></span>{html.escape(label)}</span>'
-            f'    <span class="bot-card-slots">보유 {s["holdings_count"]}/5 · {html.escape(str(s["last_updated"]))}</span>'
+            f'    <span class="bot-card-slots">보유 {s["holdings_count"]}/5 · {html.escape(str(s["last_updated"]))}{live_tag}</span>'
             f"  </div>"
             f'  <div class="bot-card-body">'
             f'    <span class="bot-card-amount">{eq}</span>'
@@ -3206,6 +3394,8 @@ def _render_streamlit_app() -> None:
             account_loader=load_account,
             update_runner=run_daily_update,
             reset_runner=reset_account,
+            live_quotes_provider=_cached_live_bot_prices,
+            clear_live_quotes=_cached_live_bot_prices.clear,
         )
 
     with us_bot_tab:
@@ -3223,6 +3413,8 @@ def _render_streamlit_app() -> None:
             update_runner=run_us_daily_update,
             reset_runner=reset_us_account,
             supports_tv_mode=True,
+            live_quotes_provider=_cached_live_bot_prices,
+            clear_live_quotes=_cached_live_bot_prices.clear,
         )
 
     with coin_bot_tab:
@@ -3240,6 +3432,8 @@ def _render_streamlit_app() -> None:
             update_runner=run_upbit_daily_update,
             reset_runner=reset_upbit_account,
             supports_tv_mode=True,
+            live_quotes_provider=_cached_live_bot_prices,
+            clear_live_quotes=_cached_live_bot_prices.clear,
         )
 
     with market_tab:
@@ -3350,6 +3544,7 @@ def _render_streamlit_app() -> None:
                         f'<div class="flow-value"><span>{investor}</span><strong class="{flow_class}">{value:+,.0f}억</strong></div>',
                         unsafe_allow_html=True,
                     )
+                st.caption("※ KRX 장마감 최종 확정 집계 기준 (상단 실시간 잠정치와 소폭 차이 발생 가능)")
             with breadth_column:
                 _render_breadth_block()
         else:

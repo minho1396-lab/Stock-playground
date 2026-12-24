@@ -277,35 +277,46 @@ def run_scanner(
     config: ScannerConfig,
     end_date: str | None = None,
     send_alert: bool = True,
+    max_duration_seconds: float | None = None,
 ) -> pd.DataFrame:
+    from concurrent.futures import ThreadPoolExecutor
+
+    started_at = time.monotonic()
     _require_krx_credentials()
     stock_api = _get_stock_api()
-    if end_date is None:
-        end_date = get_recent_business_day(stock_api)
-    datetime.strptime(end_date, "%Y%m%d")
-    start_ohlcv = (
-        datetime.strptime(end_date, "%Y%m%d") - timedelta(days=config.ohlcv_calendar_days)
-    ).strftime("%Y%m%d")
-    supply_start_date = get_recent_supply_start(end_date, config.supply_days, stock_api)
+    try:
+        if end_date is None:
+            end_date = get_recent_business_day(stock_api)
+        datetime.strptime(end_date, "%Y%m%d")
+        start_ohlcv = (
+            datetime.strptime(end_date, "%Y%m%d") - timedelta(days=config.ohlcv_calendar_days)
+        ).strftime("%Y%m%d")
+        supply_start_date = get_recent_supply_start(end_date, config.supply_days, stock_api)
 
-    LOGGER.info("기준일: %s | 코스피·코스닥 스윙 후보 스캔 시작", end_date)
-    cap_data = stock_api.get_market_cap(end_date, market="ALL")
-    _validate_market_data(cap_data, ("시가총액", "거래대금"), "시가총액 조회")
-    liquid = cap_data[
-        (cap_data["시가총액"] >= config.min_market_cap)
-        & (cap_data["거래대금"] >= config.min_trade_value)
-    ]
-    liquid_tickers = _ticker_set(liquid.index)
-    LOGGER.info("1차 유동성 필터 통과: %d개", len(liquid_tickers))
-    if not liquid_tickers:
-        return _report_no_results(end_date, config, send_alert)
+        LOGGER.info("기준일: %s | 코스피·코스닥 스윙 후보 스캔 시작", end_date)
+        cap_data = stock_api.get_market_cap(end_date, market="ALL")
+        _validate_market_data(cap_data, ("시가총액", "거래대금"), "시가총액 조회")
+        liquid = cap_data[
+            (cap_data["시가총액"] >= config.min_market_cap)
+            & (cap_data["거래대금"] >= config.min_trade_value)
+        ]
+        liquid_tickers = _ticker_set(liquid.index)
+        LOGGER.info("1차 유동성 필터 통과: %d개", len(liquid_tickers))
+        if not liquid_tickers:
+            return _report_no_results(end_date, config, send_alert)
 
-    foreign_data = stock_api.get_market_net_purchases_of_equities_by_ticker(
-        supply_start_date, end_date, market="ALL", investor="외국인"
-    )
-    institution_data = stock_api.get_market_net_purchases_of_equities_by_ticker(
-        supply_start_date, end_date, market="ALL", investor="기관합계"
-    )
+        foreign_data = stock_api.get_market_net_purchases_of_equities_by_ticker(
+            supply_start_date, end_date, market="ALL", investor="외국인"
+        )
+        institution_data = stock_api.get_market_net_purchases_of_equities_by_ticker(
+            supply_start_date, end_date, market="ALL", investor="기관합계"
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            "한국거래소(KRX) 서버 응답이 지연되거나 점검 중입니다. "
+            "상단 '⚡ 주도주 30종목 · 실시간 3일 스윙' 탭은 장중·야간 언제든 즉시 검색할 수 있습니다."
+        ) from exc
+
     supply_column = "순매수거래대금"
     _validate_market_data(foreign_data, (supply_column,), "외국인 수급 조회")
     _validate_market_data(institution_data, (supply_column,), "기관 수급 조회")
@@ -320,7 +331,15 @@ def run_scanner(
     institution_buy = _ticker_set(
         institution_data.index[institution_data[supply_column] > 0]
     )
-    candidates = sorted(liquid_tickers & foreign_buy & institution_buy)
+    candidates = sorted(
+        liquid_tickers & foreign_buy & institution_buy,
+        key=lambda t: float(foreign_data.loc[t, supply_column]) + float(institution_data.loc[t, supply_column]),
+        reverse=True,
+    )
+    if max_duration_seconds is not None and len(candidates) > 60:
+        LOGGER.info("빠른 웹 스캔을 위해 수급 상위 60종목으로 압축합니다 (전체 %d개).", len(candidates))
+        candidates = candidates[:60]
+
     LOGGER.info(
         "2차 수급 필터 통과: %d개 (%s~%s)",
         len(candidates),
@@ -330,32 +349,51 @@ def run_scanner(
 
     results: list[dict[str, Any]] = []
     skipped = 0
-    for ticker in candidates:
-        try:
-            history = stock_api.get_market_ohlcv(start_ohlcv, end_date, ticker)
-            if history.empty:
-                LOGGER.warning("%s: OHLCV 데이터가 없습니다.", ticker)
+
+    def _analyze_one(ticker: str) -> dict[str, Any] | None:
+        if max_duration_seconds is not None and (time.monotonic() - started_at) > max_duration_seconds:
+            return None
+        history = stock_api.get_market_ohlcv(start_ohlcv, end_date, ticker)
+        if history.empty:
+            LOGGER.warning("%s: OHLCV 데이터가 없습니다.", ticker)
+            return None
+        return find_swing_candidate(
+            ticker=ticker,
+            name=stock_api.get_market_ticker_name(ticker),
+            data=history,
+            foreign_net_value=int(foreign_data.loc[ticker, supply_column]),
+            institution_net_value=int(institution_data.loc[ticker, supply_column]),
+            config=config,
+        )
+
+    if config.request_delay_seconds <= 0.05 and len(candidates) > 1:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for fut in [pool.submit(_analyze_one, ticker) for ticker in candidates]:
+                try:
+                    res = fut.result(timeout=15)
+                    if res is not None:
+                        results.append(res)
+                except Exception as exc:
+                    LOGGER.warning("KRX 종목 병렬 분석 건너뜀: %s", exc)
+                    skipped += 1
+    else:
+        for ticker in candidates:
+            if max_duration_seconds is not None and (time.monotonic() - started_at) > max_duration_seconds:
+                LOGGER.warning("KRX 스캔 제한시간(%.0fs) 도달로 현재까지 결과를 반환합니다.", max_duration_seconds)
+                break
+            try:
+                result = _analyze_one(ticker)
+                if result is not None:
+                    results.append(result)
+            except (KeyError, ValueError, TypeError, requests.RequestException, RuntimeError) as exc:
+                LOGGER.warning("%s: 종목 분석을 건너뜁니다: %s", ticker, exc)
                 skipped += 1
-                continue
-            result = find_swing_candidate(
-                ticker=ticker,
-                name=stock_api.get_market_ticker_name(ticker),
-                data=history,
-                foreign_net_value=int(foreign_data.loc[ticker, supply_column]),
-                institution_net_value=int(institution_data.loc[ticker, supply_column]),
-                config=config,
-            )
-            if result is not None:
-                results.append(result)
-        except (KeyError, ValueError, TypeError, requests.RequestException, RuntimeError) as exc:
-            LOGGER.warning("%s: 종목 분석을 건너뜁니다: %s", ticker, exc)
-            skipped += 1
-        except Exception:
-            LOGGER.exception("%s: 예상하지 못한 오류로 종목 분석을 건너뜁니다.", ticker)
-            skipped += 1
-        finally:
-            if config.request_delay_seconds:
-                time.sleep(config.request_delay_seconds)
+            except Exception:
+                LOGGER.exception("%s: 예상하지 못한 오류로 종목 분석을 건너뜁니다.", ticker)
+                skipped += 1
+            finally:
+                if config.request_delay_seconds:
+                    time.sleep(config.request_delay_seconds)
 
     if skipped:
         LOGGER.warning("데이터 오류 등으로 건너뛴 종목: %d개", skipped)
