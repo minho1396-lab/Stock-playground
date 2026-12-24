@@ -516,6 +516,15 @@ def _signed_number_style(value: float) -> str:
     return "font-variant-numeric: tabular-nums;"
 
 
+def _signed_text_style(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.startswith("+"):
+        return "color: #089981; font-variant-numeric: tabular-nums;"
+    if text.startswith("-"):
+        return "color: #F23645; font-variant-numeric: tabular-nums;"
+    return "color: #64748B; font-variant-numeric: tabular-nums;"
+
+
 def _build_rate_spread_figure(history: pd.DataFrame) -> go.Figure:
     grid_color = "#2A2E39"
     korean_rate = history["한국 단기금리"]
@@ -920,7 +929,7 @@ def _render_kr_3day_scanner_tab(
 
     m1, m2, m3 = st.columns(3, gap="small")
     m1.metric("3일 스윙 후보", f"{len(kr_res)}개")
-    m2.metric("최고 3일 점수", f"{int(kr_res['3일 점수'].max())}점", str(kr_res.iloc[0]["종목명"]), delta_color="off")
+    m2.metric("최고 3일 점수", f"{int(kr_res['3일 점수'].max())}점", str(kr_res.iloc[0]["종목명"]), delta_color="off", delta_arrow="off")
     m3.metric("평균 3일 기대폭", f"±{float(kr_res['3일 기대폭(%)'].mean()):.1f}%")
 
     view_mode = st.segmented_control(
@@ -1108,7 +1117,7 @@ def _render_us_scanner_tab(st: Any) -> None:
 
     top_m1, top_m2, top_m3 = st.columns(3, gap="small")
     top_m1.metric("3일 스윙 후보", f"{len(us_results)}개")
-    top_m2.metric("최고 스윙 점수", f"{int(us_results['TV 점수'].max())}점", str(us_results.iloc[0]["티커"]), delta_color="off")
+    top_m2.metric("최고 스윙 점수", f"{int(us_results['TV 점수'].max())}점", str(us_results.iloc[0]["티커"]), delta_color="off", delta_arrow="off")
     top_m3.metric(
         "평균 3일 기대폭",
         f"±{float(us_results['3일 기대폭(%)'].mean()):.1f}%" if "3일 기대폭(%)" in us_results else f"{float(us_results['RVOL'].mean()):.2f}x",
@@ -1374,9 +1383,10 @@ def _render_paper_dashboard(
         f"{return_pct:+.2f}%",
         delta=pnl_delta,
         delta_color="off" if pnl_zero else "normal",
+        delta_arrow="off" if pnl_zero else "auto",
     )
-    kpis[2].metric("승률", f"{win_rate:.1f}%", f"완료 {len(trades)}건", delta_color="off")
-    kpis[3].metric("보유 종목", f"{len(holdings)} / 5", f"현금 {cash_ratio:.1f}%", delta_color="off")
+    kpis[2].metric("승률", f"{win_rate:.1f}%", f"완료 {len(trades)}건", delta_color="off", delta_arrow="off")
+    kpis[3].metric("보유 종목", f"{len(holdings)} / 5", f"현금 {cash_ratio:.1f}%", delta_color="off", delta_arrow="off")
 
     tab_overview, tab_logs, tab_settings = st.tabs(
         ["📊 자산 · 보유종목", "📋 거래 · 체결 로그", "⚙️ 전략 · 계좌 관리"]
@@ -1436,9 +1446,11 @@ def _render_paper_dashboard(
                 "tickformat": "%Y-%m-%d",
             }
             if len(frame) <= 2:
+                min_dt = frame["date"].min().to_pydatetime() - timedelta(days=1)
+                max_dt = frame["date"].max().to_pydatetime() + timedelta(days=1)
                 xaxis_kwargs["range"] = [
-                    frame["date"].min() - pd.Timedelta(days=1),
-                    frame["date"].max() + pd.Timedelta(days=1),
+                    min_dt.strftime("%Y-%m-%d"),
+                    max_dt.strftime("%Y-%m-%d"),
                 ]
                 xaxis_kwargs["dtick"] = 86_400_000
             figure.update_xaxes(**xaxis_kwargs)
@@ -1542,6 +1554,20 @@ def _render_paper_dashboard(
             amt_label = f"체결금액({equity_unit})"
             fee_label = f"수수료({equity_unit})"
             rpnl_label = f"실현손익({equity_unit})"
+
+            def _fmt_opt_pnl(val: Any) -> str:
+                if val is None or pd.isna(val):
+                    return "—"
+                num = float(val)
+                if is_usd:
+                    return f"-${abs(num):,.2f}" if num < 0 else f"+${num:,.2f}"
+                return f"{num:+,.0f}원"
+
+            def _fmt_opt_pct(val: Any) -> str:
+                if val is None or pd.isna(val):
+                    return "—"
+                return f"{float(val):+.2f}%"
+
             log_frame = pd.DataFrame(
                 [
                     {
@@ -1553,16 +1579,14 @@ def _render_paper_dashboard(
                         amt_label: event["amount"],
                         fee_label: event["fee_tax"],
                         "사유": event["reason"],
-                        rpnl_label: event["realized_pnl"],
-                        "수익률(%)": event["return_pct"],
+                        rpnl_label: _fmt_opt_pnl(event.get("realized_pnl")),
+                        "수익률(%)": _fmt_opt_pct(event.get("return_pct")),
                     }
                     for event in sorted(trade_logs, key=lambda item: item["timestamp"], reverse=True)
                 ]
             )
-            log_frame[rpnl_label] = pd.to_numeric(log_frame[rpnl_label], errors="coerce")
-            log_frame["수익률(%)"] = pd.to_numeric(log_frame["수익률(%)"], errors="coerce")
             st.dataframe(
-                log_frame,
+                log_frame.style.map(_signed_text_style, subset=[rpnl_label, "수익률(%)"]),
                 width="stretch",
                 hide_index=True,
                 column_config={
@@ -1570,8 +1594,8 @@ def _render_paper_dashboard(
                     "수량": st.column_config.NumberColumn(format=qty_col_format),
                     amt_label: st.column_config.NumberColumn(format=amount_col_format),
                     fee_label: st.column_config.NumberColumn(format=fee_col_format),
-                    rpnl_label: st.column_config.NumberColumn(format=pnl_col_format),
-                    "수익률(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                    rpnl_label: st.column_config.TextColumn(),
+                    "수익률(%)": st.column_config.TextColumn(),
                 },
             )
         else:
@@ -1962,12 +1986,13 @@ def _render_superchart_terminal(
                     else (lambda v: f"₩{v:,.0f}")
                 )
                 m_cols = st.columns(4, gap="small")
-                m_cols[0].metric("컨플루언스 점수", f"{result.confluence_score} / 100", result.grade, delta_color="off")
+                m_cols[0].metric("컨플루언스 점수", f"{result.confluence_score} / 100", result.grade, delta_color="off", delta_arrow="off")
                 m_cols[1].metric(
                     f"{active['code']} 현재가",
                     fmt(result.close),
                     f"활성 FVG {len(result.fvg_zones)}개",
                     delta_color="off",
+                    delta_arrow="off",
                 )
                 m_cols[2].metric(
                     "동적 손절가",
@@ -2129,24 +2154,28 @@ def _render_ai_center_tab(st: Any) -> None:
         "가동 중" if (ai_enabled and has_gemini_key) else ("키 연결됨(OFF)" if has_gemini_key else "키 미설정"),
         gemini_model,
         delta_color="off",
+        delta_arrow="off",
     )
     diag[1].metric(
         "업비트 Open API",
         "키 연결됨" if upbit_adapter.is_configured else "키 미설정",
         "실주문 준비" if (upbit_adapter.is_configured and guard_cfg.live_trading) else "DRY RUN 모드",
         delta_color="off",
+        delta_arrow="off",
     )
     diag[2].metric(
         "한국투자증권(KIS)",
         "키 연결됨" if kis_adapter.is_configured else "키 미설정",
         "모의투자(VTS)" if kis_adapter.is_paper else "실전투자",
         delta_color="off",
+        delta_arrow="off",
     )
     diag[3].metric(
         "리스크 가드",
         "킬스위치 ON" if guard_cfg.kill_switch else ("실주문 ON" if guard_cfg.live_trading else "안전 잠금"),
         f"₩{guard_cfg.max_order_krw:,.0f} / ${guard_cfg.max_order_usd:,.0f} · {guard_cfg.daily_max_orders}회/일",
         delta_color="off",
+        delta_arrow="off",
     )
 
     sim_col, broker_col = st.columns([1.0, 1.15], gap="medium")
