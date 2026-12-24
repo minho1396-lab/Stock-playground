@@ -11,6 +11,7 @@ from tv_strategies import (
     compute_supertrend,
     compute_ut_bot,
     compute_vwap_ribbon,
+    extract_numbered_trade_points,
 )
 from upbit_paper_trader import find_candidate as find_upbit_candidate
 from us_paper_trader import find_candidate as find_us_candidate
@@ -98,6 +99,36 @@ def test_analyze_tv_strategies_handles_korean_columns_and_builds_pro_chart():
     fig = _build_tv_pro_chart(result, "NVDA", currency="USD")
     assert len(fig.data) >= 8
     assert fig.layout.height == 640
+
+
+def test_extract_numbered_trade_points_marks_buy_and_sell_123():
+    dates = pd.bdate_range(end="2026-12-23", periods=110)
+    t = np.linspace(0, 5.2 * np.pi, 110)
+    closes = 100.0 + 18.0 * np.sin(t) + np.linspace(0, 14.0, 110)
+    opens = np.roll(closes, 1)
+    opens[0] = closes[0] - 0.5
+    highs = np.maximum(opens, closes) + 1.8
+    lows = np.minimum(opens, closes) - 1.8
+    volumes = np.full(110, 1_000_000.0)
+    volumes[::7] = 1_900_000.0
+    osc_df = pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows, "close": closes, "volume": volumes},
+        index=dates,
+    )
+    result = analyze_tv_strategies(osc_df)
+    assert "macd" in result.enriched.columns
+    assert "macd_signal" in result.enriched.columns
+
+    points, assessment = extract_numbered_trade_points(result.enriched)
+    buys = [p for p in points if p.side == "BUY"]
+    sells = [p for p in points if p.side == "SELL"]
+    assert 1 <= len(buys) <= 3
+    assert 1 <= len(sells) <= 3
+    assert [p.label for p in buys] == [f"매수 {i}" for i in range(1, len(buys) + 1)]
+    assert [p.label for p in sells] == [f"매도 {i}" for i in range(1, len(sells) + 1)]
+    assert 0 <= assessment["buy_score"] <= 100
+    assert 0 <= assessment["sell_score"] <= 100
+    assert assessment["verdict"]
 
 
 def test_bots_support_tv_modern_strategy_mode():

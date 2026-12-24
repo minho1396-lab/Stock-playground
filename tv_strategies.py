@@ -26,6 +26,21 @@ class StrategySignal:
 
 
 @dataclass(frozen=True)
+class TradeSignalPoint:
+    side: str  # "BUY" | "SELL"
+    number: int  # 1, 2, 3
+    label: str  # "매수 1", "매도 1", ...
+    timestamp: Any
+    price: float
+    marker_price: float
+    score: int
+    grade: str
+    rsi14: float
+    macd_state: str
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class TVConfluenceResult:
     confluence_score: int
     grade: str
@@ -438,6 +453,8 @@ def compute_momentum_divergence(df: pd.DataFrame) -> dict[str, Any]:
 
     return {
         "rsi": rsi,
+        "macd": macd,
+        "macd_signal": macd_signal,
         "macd_hist": macd_hist,
         "adx": adx,
         "plus_di": plus_di,
@@ -448,6 +465,297 @@ def compute_momentum_divergence(df: pd.DataFrame) -> dict[str, Any]:
         "macd_bullish": macd_bullish,
         "adx_strong_bull": bool(adx.iloc[-1] >= 20.0 and plus_di.iloc[-1] > minus_di.iloc[-1]),
     }
+
+
+def extract_numbered_trade_points(
+    enriched: pd.DataFrame,
+    *,
+    lookback_bars: int = 90,
+    max_per_side: int = 3,
+    min_gap: int = 6,
+) -> tuple[list[TradeSignalPoint], dict[str, Any]]:
+    """Score every visible bar using RSI, MACD, SuperTrend, VWAP/EMA, and RVOL,
+    then pick clean non-overlapping numbered BUY (1,2,3) and SELL (1,2,3) points.
+    """
+    window = enriched.tail(lookback_bars).copy()
+    n = len(window)
+    if n < 5:
+        return [], {
+            "buy_score": 50,
+            "sell_score": 50,
+            "verdict": "⚪ 데이터 부족 · 관망",
+            "rsi14": 50.0,
+            "macd_state": "중립",
+            "drivers": "분석 봉 수 부족",
+        }
+
+    closes = window["close"].to_numpy(dtype=float)
+    opens = window["open"].to_numpy(dtype=float)
+    highs = window["high"].to_numpy(dtype=float)
+    lows = window["low"].to_numpy(dtype=float)
+    rsis = window["rsi14"].fillna(50.0).to_numpy(dtype=float)
+    macds = (
+        window["macd"].fillna(0.0).to_numpy(dtype=float)
+        if "macd" in window.columns
+        else window["macd_hist"].fillna(0.0).to_numpy(dtype=float)
+    )
+    macd_sigs = (
+        window["macd_signal"].fillna(0.0).to_numpy(dtype=float)
+        if "macd_signal" in window.columns
+        else np.zeros(n, dtype=float)
+    )
+    macd_hists = window["macd_hist"].fillna(0.0).to_numpy(dtype=float)
+    st_dirs = window["supertrend_dir"].fillna(1).to_numpy(dtype=int)
+    ut_buys = window["ut_buy"].fillna(False).to_numpy(dtype=bool)
+    ut_sells = window["ut_sell"].fillna(False).to_numpy(dtype=bool)
+    vwaps = window["vwap20"].bfill().to_numpy(dtype=float)
+    ema21s = window["ema21"].bfill().to_numpy(dtype=float)
+    ema55s = window["ema55"].bfill().to_numpy(dtype=float)
+    atrs = window["atr14"].bfill().fillna(window["close"] * 0.02).to_numpy(dtype=float)
+    rvols = window["rvol"].fillna(1.0).to_numpy(dtype=float)
+    sqz_moms = window["squeeze_mom"].fillna(0.0).to_numpy(dtype=float)
+
+    buy_scores = np.zeros(n, dtype=int)
+    sell_scores = np.zeros(n, dtype=int)
+    buy_reasons_list: list[list[str]] = [[] for _ in range(n)]
+    sell_reasons_list: list[list[str]] = [[] for _ in range(n)]
+    macd_states: list[str] = ["중립"] * n
+
+    for i in range(1, n):
+        rsi, prev_rsi = float(rsis[i]), float(rsis[i - 1])
+        m, pm = float(macds[i]), float(macds[i - 1])
+        ms, pms = float(macd_sigs[i]), float(macd_sigs[i - 1])
+        mh, pmh = float(macd_hists[i]), float(macd_hists[i - 1])
+        c, pc, o, h, l = float(closes[i]), float(closes[i - 1]), float(opens[i]), float(highs[i]), float(lows[i])
+        st_d, pst_d = int(st_dirs[i]), int(st_dirs[i - 1])
+        vw, pvw = float(vwaps[i]), float(vwaps[i - 1])
+        e21, e55 = float(ema21s[i]), float(ema55s[i])
+        atr = max(float(atrs[i]), c * 0.005)
+        rvol = float(rvols[i])
+        sqz, psqz = float(sqz_moms[i]), float(sqz_moms[i - 1])
+
+        golden_cross = m > ms and pm <= pms
+        dead_cross = m < ms and pm >= pms
+        if golden_cross:
+            macd_states[i] = "골든크로스"
+        elif dead_cross:
+            macd_states[i] = "데드크로스"
+        elif mh > 0 and mh > pmh:
+            macd_states[i] = "상승 가속"
+        elif mh > pmh:
+            macd_states[i] = "반등 전환"
+        elif mh < 0 and mh < pmh:
+            macd_states[i] = "하락 가속"
+        else:
+            macd_states[i] = "둔화"
+
+        # --- BUY Suitability (0-100) ---
+        b_score = 0
+        b_why: list[str] = []
+        if rsi <= 35.0 and rsi > prev_rsi:
+            b_score += 26
+            b_why.append(f"RSI {rsi:.0f} 과매도 반등")
+        elif 35.0 < rsi <= 48.0 and rsi > prev_rsi:
+            b_score += 18
+            b_why.append(f"RSI {rsi:.0f} 눌림 반등")
+        elif 48.0 < rsi <= 62.0 and rsi > prev_rsi:
+            b_score += 10
+            b_why.append(f"RSI {rsi:.0f} 상승")
+        elif rsi < 30.0:
+            b_score += 14
+            b_why.append(f"RSI {rsi:.0f} 과매도")
+
+        if golden_cross:
+            b_score += 26
+            b_why.append("MACD 골든크로스")
+        elif mh > 0 and mh > pmh:
+            b_score += 16
+            b_why.append("MACD 상승 가속")
+        elif mh > pmh and pmh < 0:
+            b_score += 14
+            b_why.append("MACD 저점 반전")
+
+        if (st_d == 1 and pst_d == -1) or ut_buys[i]:
+            b_score += 20
+            b_why.append("SuperTrend·UT 매수 전환")
+        elif st_d == 1:
+            b_score += 10
+            b_why.append("SuperTrend 상승 추세")
+
+        if c > vw and pc <= pvw:
+            b_score += 15
+            b_why.append("VWAP 상향 돌파")
+        elif c >= e21 and e21 >= e55:
+            b_score += 10
+            b_why.append("EMA 정배열 지지")
+        elif l <= e21 * 1.015 and c > o:
+            b_score += 9
+            b_why.append("EMA21 눌림 지지")
+
+        if c > o and rvol >= 1.25:
+            b_score += 13
+            b_why.append(f"거래량 {rvol:.1f}x 양봉")
+        elif c > o:
+            b_score += 6
+            b_why.append("양봉 반등")
+        elif sqz > psqz:
+            b_score += 5
+            b_why.append("스퀴즈 반등")
+
+        buy_scores[i] = min(100, b_score)
+        buy_reasons_list[i] = b_why[:4]
+
+        # --- SELL Pressure (0-100) ---
+        s_score = 0
+        s_why: list[str] = []
+        if rsi >= 68.0 and rsi < prev_rsi:
+            s_score += 26
+            s_why.append(f"RSI {rsi:.0f} 과매수 꺾임")
+        elif rsi >= 70.0:
+            s_score += 20
+            s_why.append(f"RSI {rsi:.0f} 과매수 경계")
+        elif 55.0 <= rsi < 68.0 and rsi < prev_rsi - 2.0:
+            s_score += 12
+            s_why.append(f"RSI {rsi:.0f} 모멘텀 둔화")
+
+        if dead_cross:
+            s_score += 26
+            s_why.append("MACD 데드크로스")
+        elif mh < pmh and pmh > 0:
+            s_score += 16
+            s_why.append("MACD 고점 둔화")
+        elif mh < 0 and mh < pmh:
+            s_score += 14
+            s_why.append("MACD 하락 가속")
+
+        if (st_d == -1 and pst_d == 1) or ut_sells[i]:
+            s_score += 20
+            s_why.append("SuperTrend·UT 매도 전환")
+        elif st_d == -1:
+            s_score += 10
+            s_why.append("SuperTrend 하락 추세")
+
+        if c < vw and pc >= pvw:
+            s_score += 15
+            s_why.append("VWAP 하향 이탈")
+        elif c > e21 + 2.0 * atr and c < o:
+            s_score += 14
+            s_why.append("단기 과열 저항")
+        elif c < e21 and e21 < e55:
+            s_score += 9
+            s_why.append("EMA 역배열 저항")
+
+        if c < o and rvol >= 1.25:
+            s_score += 13
+            s_why.append(f"거래량 {rvol:.1f}x 음봉")
+        elif c < o:
+            s_score += 6
+            s_why.append("음봉 전환")
+        elif sqz < psqz:
+            s_score += 5
+            s_why.append("스퀴즈 약화")
+
+        sell_scores[i] = min(100, s_score)
+        sell_reasons_list[i] = s_why[:4]
+
+    def _pick_peaks(scores: np.ndarray, opposite: np.ndarray, threshold: int) -> list[int]:
+        ranked: list[tuple[int, int]] = []
+        for idx in range(2, n):
+            sc = int(scores[idx])
+            if sc < threshold or sc < int(opposite[idx]):
+                continue
+            lo = max(1, idx - 2)
+            hi = min(n, idx + 3)
+            if sc >= int(scores[lo:hi].max()):
+                ranked.append((sc, idx))
+        ranked.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+        picked: list[int] = []
+        for _sc, idx in ranked:
+            if all(abs(idx - prev_idx) >= min_gap for prev_idx in picked):
+                picked.append(idx)
+                if len(picked) >= max_per_side:
+                    break
+        return sorted(picked)
+
+    buy_indices = _pick_peaks(buy_scores, sell_scores, threshold=52)
+    if len(buy_indices) < max_per_side:
+        buy_indices = _pick_peaks(buy_scores, sell_scores, threshold=38)
+
+    sell_indices = _pick_peaks(sell_scores, buy_scores, threshold=52)
+    if len(sell_indices) < max_per_side:
+        sell_indices = _pick_peaks(sell_scores, buy_scores, threshold=38)
+
+    # Prevent same-bar collision
+    buy_set = set(buy_indices)
+    sell_indices = [idx for idx in sell_indices if idx not in buy_set or sell_scores[idx] > buy_scores[idx]]
+    sell_set = set(sell_indices)
+    buy_indices = [idx for idx in buy_indices if idx not in sell_set]
+
+    price_span = max(float(highs.max() - lows.min()), float(closes[-1]) * 0.02)
+    offset = price_span * 0.032
+
+    points: list[TradeSignalPoint] = []
+    for num, idx in enumerate(buy_indices, start=1):
+        sc = int(buy_scores[idx])
+        grade = "적극 매수" if sc >= 74 else ("분할 매수" if sc >= 58 else "관심 매수")
+        points.append(
+            TradeSignalPoint(
+                side="BUY",
+                number=num,
+                label=f"매수 {num}",
+                timestamp=window.index[idx],
+                price=float(closes[idx]),
+                marker_price=float(lows[idx]) - offset,
+                score=sc,
+                grade=grade,
+                rsi14=round(float(rsis[idx]), 1),
+                macd_state=macd_states[idx],
+                reasons=tuple(buy_reasons_list[idx] or ["RSI/MACD 지지 반등"]),
+            )
+        )
+
+    for num, idx in enumerate(sell_indices, start=1):
+        sc = int(sell_scores[idx])
+        grade = "강력 매도(익절)" if sc >= 74 else ("분할 익절" if sc >= 58 else "경계 매도")
+        points.append(
+            TradeSignalPoint(
+                side="SELL",
+                number=num,
+                label=f"매도 {num}",
+                timestamp=window.index[idx],
+                price=float(closes[idx]),
+                marker_price=float(highs[idx]) + offset,
+                score=sc,
+                grade=grade,
+                rsi14=round(float(rsis[idx]), 1),
+                macd_state=macd_states[idx],
+                reasons=tuple(sell_reasons_list[idx] or ["RSI/MACD 저항 둔화"]),
+            )
+        )
+
+    cur_buy = int(buy_scores[-1])
+    cur_sell = int(sell_scores[-1])
+    if cur_buy >= 74 and cur_buy > cur_sell:
+        verdict = "🟢 적극 매수 적정"
+    elif cur_buy >= 56 and cur_buy >= cur_sell:
+        verdict = "🟡 분할 매수 검토"
+    elif cur_sell >= 68 and cur_sell > cur_buy:
+        verdict = "🔴 매수 비적정 · 익절/경계"
+    else:
+        verdict = "⚪ 관망 / 눌림 대기"
+
+    drivers = (
+        buy_reasons_list[-1] if cur_buy >= cur_sell else sell_reasons_list[-1]
+    ) or ["추세 중립"]
+    assessment = {
+        "buy_score": cur_buy,
+        "sell_score": cur_sell,
+        "verdict": verdict,
+        "rsi14": round(float(rsis[-1]), 1),
+        "macd_state": macd_states[-1],
+        "drivers": " · ".join(drivers[:3]),
+    }
+    return points, assessment
 
 
 def analyze_tv_strategies(frame: pd.DataFrame) -> TVConfluenceResult:
@@ -472,6 +780,8 @@ def analyze_tv_strategies(frame: pd.DataFrame) -> TVConfluenceResult:
                 {
                     "atr14": atr14,
                     "rsi14": mom["rsi"],
+                    "macd": mom["macd"],
+                    "macd_signal": mom["macd_signal"],
                     "macd_hist": mom["macd_hist"],
                     "adx14": mom["adx"],
                 },

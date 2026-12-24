@@ -57,7 +57,12 @@ from paper_trader import (
 )
 from rate_spread import RateSpread, fetch_rate_spread
 from scan_presentation import add_scan_presentation_columns
-from tv_strategies import TVConfluenceResult, analyze_tv_strategies
+from tv_strategies import (
+    TVConfluenceResult,
+    TradeSignalPoint,
+    analyze_tv_strategies,
+    extract_numbered_trade_points,
+)
 from upbit_paper_trader import (
     UpbitPublicAPI,
     load_account as load_upbit_account,
@@ -1763,18 +1768,22 @@ def _build_tv_pro_chart(
     result: TVConfluenceResult,
     symbol_label: str,
     currency: str = "USD",
+    trade_points: list[TradeSignalPoint] | None = None,
 ) -> go.Figure:
-    """Build a 3-panel TradingView-native dark interactive Plotly Pro Chart."""
+    """Build a 3-panel dark interactive Pro Chart with numbered Buy/Sell 1,2,3 points, MACD, and RSI."""
     df = result.enriched.tail(90).copy()
+    if trade_points is None:
+        trade_points, _ = extract_numbered_trade_points(result.enriched)
+
     fig = make_subplots(
         rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.03,
-        row_heights=[0.58, 0.22, 0.20],
+        vertical_spacing=0.035,
+        row_heights=[0.56, 0.23, 0.21],
     )
 
-    # Panel 1: TradingView Candles + SuperTrend + VWAP + EMA + UT Bot + SMC FVG
+    # Panel 1: Candlesticks + SuperTrend + VWAP + EMA + SMC FVG + Numbered Buy/Sell 1,2,3
     fig.add_trace(
         go.Candlestick(
             x=df.index,
@@ -1799,7 +1808,7 @@ def _build_tv_pro_chart(
             y=st_bull,
             mode="lines",
             name="SuperTrend ↑",
-            line={"color": "#089981", "width": 2.0},
+            line={"color": "#089981", "width": 1.9},
             connectgaps=False,
         ),
         row=1,
@@ -1811,7 +1820,7 @@ def _build_tv_pro_chart(
             y=st_bear,
             mode="lines",
             name="SuperTrend ↓",
-            line={"color": "#F23645", "width": 2.0},
+            line={"color": "#F23645", "width": 1.9},
             connectgaps=False,
         ),
         row=1,
@@ -1823,7 +1832,7 @@ def _build_tv_pro_chart(
             y=df["vwap20"],
             mode="lines",
             name="20D VWAP",
-            line={"color": "#F0B90B", "width": 1.8, "dash": "dot"},
+            line={"color": "#D4AF63", "width": 1.6, "dash": "dot"},
         ),
         row=1,
         col=1,
@@ -1834,7 +1843,7 @@ def _build_tv_pro_chart(
             y=df["ema21"],
             mode="lines",
             name="EMA 21",
-            line={"color": "#2962FF", "width": 1.3},
+            line={"color": "#3B82F6", "width": 1.25},
         ),
         row=1,
         col=1,
@@ -1845,44 +1854,123 @@ def _build_tv_pro_chart(
             y=df["ema55"],
             mode="lines",
             name="EMA 55",
-            line={"color": "#AB47BC", "width": 1.3},
+            line={"color": "#A855F7", "width": 1.25},
         ),
         row=1,
         col=1,
     )
 
-    buys = df[df["ut_buy"]]
-    if not buys.empty:
+    price_fmt = (lambda v: f"${v:,.2f}") if currency == "USD" else (lambda v: f"₩{v:,.0f}")
+    buy_pts = [p for p in trade_points if p.side == "BUY"]
+    sell_pts = [p for p in trade_points if p.side == "SELL"]
+
+    if buy_pts:
         fig.add_trace(
             go.Scatter(
-                x=buys.index,
-                y=buys["low"] * 0.985,
-                mode="markers+text",
-                name="UT Bot BUY",
-                text=["BUY"] * len(buys),
-                textposition="bottom center",
-                textfont={"color": "#089981", "size": 9},
-                marker={"symbol": "triangle-up", "size": 9, "color": "#089981"},
+                x=[p.timestamp for p in buy_pts],
+                y=[p.marker_price for p in buy_pts],
+                mode="markers",
+                name="매수 포인트 (1·2·3)",
+                marker={
+                    "symbol": "triangle-up",
+                    "size": 13,
+                    "color": "#10B981",
+                    "line": {"color": "#FFFFFF", "width": 1.2},
+                },
+                customdata=[
+                    [p.label, p.grade, p.score, price_fmt(p.price), p.rsi14, p.macd_state, " · ".join(p.reasons)]
+                    for p in buy_pts
+                ],
+                hovertemplate=(
+                    "<b>%{customdata[0]} (%{customdata[1]} · %{customdata[2]}점)</b><br>"
+                    "가격: %{customdata[3]}<br>"
+                    "RSI14: %{customdata[4]} · MACD: %{customdata[5]}<br>"
+                    "근거: %{customdata[6]}<extra></extra>"
+                ),
             ),
             row=1,
             col=1,
         )
-    sells = df[df["ut_sell"]]
-    if not sells.empty:
+        for p in buy_pts:
+            fig.add_annotation(
+                x=p.timestamp,
+                y=p.marker_price,
+                text=f"<b>{p.label}</b>",
+                showarrow=False,
+                yshift=-18,
+                font={"color": "#062118", "size": 10},
+                bgcolor="#10B981",
+                bordercolor="#A7F3D0",
+                borderwidth=1,
+                borderpad=3,
+                row=1,
+                col=1,
+            )
+
+    if sell_pts:
         fig.add_trace(
             go.Scatter(
-                x=sells.index,
-                y=sells["high"] * 1.015,
-                mode="markers+text",
-                name="UT Bot SELL",
-                text=["SELL"] * len(sells),
-                textposition="top center",
-                textfont={"color": "#F23645", "size": 9},
-                marker={"symbol": "triangle-down", "size": 9, "color": "#F23645"},
+                x=[p.timestamp for p in sell_pts],
+                y=[p.marker_price for p in sell_pts],
+                mode="markers",
+                name="매도 포인트 (1·2·3)",
+                marker={
+                    "symbol": "triangle-down",
+                    "size": 13,
+                    "color": "#F43F5E",
+                    "line": {"color": "#FFFFFF", "width": 1.2},
+                },
+                customdata=[
+                    [p.label, p.grade, p.score, price_fmt(p.price), p.rsi14, p.macd_state, " · ".join(p.reasons)]
+                    for p in sell_pts
+                ],
+                hovertemplate=(
+                    "<b>%{customdata[0]} (%{customdata[1]} · %{customdata[2]}점)</b><br>"
+                    "가격: %{customdata[3]}<br>"
+                    "RSI14: %{customdata[4]} · MACD: %{customdata[5]}<br>"
+                    "근거: %{customdata[6]}<extra></extra>"
+                ),
             ),
             row=1,
             col=1,
         )
+        for p in sell_pts:
+            fig.add_annotation(
+                x=p.timestamp,
+                y=p.marker_price,
+                text=f"<b>{p.label}</b>",
+                showarrow=False,
+                yshift=18,
+                font={"color": "#FFFFFF", "size": 10},
+                bgcolor="#F43F5E",
+                bordercolor="#FECDD3",
+                borderwidth=1,
+                borderpad=3,
+                row=1,
+                col=1,
+            )
+
+    # Reference dynamic stop & target guides
+    fig.add_hline(
+        y=result.dynamic_target,
+        line_dash="dot",
+        line_color="rgba(16, 185, 129, 0.42)",
+        annotation_text=f"목표 {price_fmt(result.dynamic_target)}",
+        annotation_position="top left",
+        annotation_font={"color": "#34D399", "size": 9},
+        row=1,
+        col=1,
+    )
+    fig.add_hline(
+        y=result.dynamic_stop,
+        line_dash="dot",
+        line_color="rgba(244, 63, 94, 0.42)",
+        annotation_text=f"손절 {price_fmt(result.dynamic_stop)}",
+        annotation_position="bottom left",
+        annotation_font={"color": "#FB7185", "size": 9},
+        row=1,
+        col=1,
+    )
 
     first_x = df.index[0]
     last_x = df.index[-1]
@@ -1897,45 +1985,57 @@ def _build_tv_pro_chart(
             x1=last_x,
             y0=zone["bottom"],
             y1=zone["top"],
-            fillcolor="rgba(8, 153, 129, 0.14)" if is_bull else "rgba(242, 54, 69, 0.14)",
-            line={"color": "rgba(8, 153, 129, 0.5)" if is_bull else "rgba(242, 54, 69, 0.5)", "width": 1},
+            fillcolor="rgba(8, 153, 129, 0.12)" if is_bull else "rgba(242, 54, 69, 0.12)",
+            line={"color": "rgba(8, 153, 129, 0.42)" if is_bull else "rgba(242, 54, 69, 0.42)", "width": 1},
             row=1,
             col=1,
         )
 
-    # Panel 2: TTM Squeeze Momentum
-    mom = df["squeeze_mom"].fillna(0.0)
-    mom_diff = mom.diff().fillna(0.0)
-    bar_colors = [
-        "#26A69A" if (v >= 0 and d >= 0) else
-        "#13534D" if (v >= 0 and d < 0) else
-        "#EF5350" if (v < 0 and d < 0) else
-        "#7E282A"
-        for v, d in zip(mom, mom_diff)
+    # Panel 2: MACD (12, 26, 9)
+    macd_hist = df["macd_hist"].fillna(0.0)
+    hist_diff = macd_hist.diff().fillna(0.0)
+    hist_colors = [
+        "#10B981" if (v >= 0 and d >= 0) else
+        "#065F46" if (v >= 0 and d < 0) else
+        "#F43F5E" if (v < 0 and d < 0) else
+        "#881337"
+        for v, d in zip(macd_hist, hist_diff)
     ]
     fig.add_trace(
         go.Bar(
             x=df.index,
-            y=mom,
-            name="TTM Squeeze",
-            marker_color=bar_colors,
+            y=macd_hist,
+            name="MACD Hist",
+            marker_color=hist_colors,
             showlegend=False,
         ),
         row=2,
         col=1,
     )
-    dot_colors = ["#F0B90B" if on else "#434651" for on in df["squeeze_on"]]
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=[0.0] * len(df),
-            mode="markers",
-            name="Squeeze ON",
-            marker={"color": dot_colors, "size": 5},
-        ),
-        row=2,
-        col=1,
-    )
+    if "macd" in df.columns and "macd_signal" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["macd"],
+                mode="lines",
+                name="MACD",
+                line={"color": "#E8CA86", "width": 1.6},
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["macd_signal"],
+                mode="lines",
+                name="Signal",
+                line={"color": "#60A5FA", "width": 1.3},
+            ),
+            row=2,
+            col=1,
+        )
+    fig.add_hline(y=0, line_dash="dot", line_color="rgba(148,163,184,0.3)", row=2, col=1)
 
     # Panel 3: RSI 14
     fig.add_trace(
@@ -1944,12 +2044,14 @@ def _build_tv_pro_chart(
             y=df["rsi14"],
             mode="lines",
             name="RSI 14",
-            line={"color": "#7E57C2", "width": 1.8},
+            line={"color": "#A78BFA", "width": 1.8},
         ),
         row=3,
         col=1,
     )
-    for level, color in ((70, "rgba(242,54,69,0.45)"), (50, "rgba(120,123,134,0.35)"), (30, "rgba(8,153,129,0.45)")):
+    fig.add_hrect(y0=70, y1=95, fillcolor="rgba(244,63,94,0.08)", line_width=0, row=3, col=1)
+    fig.add_hrect(y0=5, y1=30, fillcolor="rgba(16,185,129,0.08)", line_width=0, row=3, col=1)
+    for level, color in ((70, "rgba(244,63,94,0.5)"), (50, "rgba(148,163,184,0.3)"), (30, "rgba(16,185,129,0.5)")):
         fig.add_hline(y=level, line_dash="dot", line_color=color, row=3, col=1)
 
     price_unit = "$" if currency == "USD" else "₩"
@@ -1957,7 +2059,7 @@ def _build_tv_pro_chart(
         height=640,
         paper_bgcolor="#131722",
         plot_bgcolor="#131722",
-        font={"color": "#D1D4DC", "family": "-apple-system, BlinkMacSystemFont, Trebuchet MS, sans-serif", "size": 11},
+        font={"color": "#D1D4DC", "family": "Pretendard, Inter, -apple-system, sans-serif", "size": 11},
         legend={"orientation": "h", "y": 1.07, "x": 0, "font": {"size": 10}},
         margin={"l": 8, "r": 12, "t": 44, "b": 14},
         xaxis_rangeslider_visible=False,
@@ -1966,7 +2068,7 @@ def _build_tv_pro_chart(
     )
     fig.update_xaxes(gridcolor="#1E222D", linecolor="#2A2E39")
     fig.update_yaxes(title_text=f"Price ({price_unit})", gridcolor="#1E222D", side="right", row=1, col=1)
-    fig.update_yaxes(title_text="SQZ", gridcolor="#1E222D", side="right", row=2, col=1)
+    fig.update_yaxes(title_text="MACD", gridcolor="#1E222D", side="right", row=2, col=1)
     fig.update_yaxes(title_text="RSI", range=[10, 90], gridcolor="#1E222D", side="right", row=3, col=1)
     return fig
 
@@ -2037,15 +2139,15 @@ def _render_superchart_terminal(
     if st.session_state.get("_tv_search_error"):
         st.warning(st.session_state["_tv_search_error"])
 
-    row2_mode, row2_tf = st.columns([1.4, 2.1], gap="small", vertical_alignment="center")
+    row2_mode, row2_tf = st.columns([1.55, 1.95], gap="small", vertical_alignment="center")
     with row2_mode:
         chart_mode = st.segmented_control(
             "차트 모드",
-            options=["TradingView 차트", "퀀트 시그널"],
-            default="TradingView 차트",
+            options=["매수·매도 포인트 차트", "TradingView 원본"],
+            default="매수·매도 포인트 차트",
             label_visibility="collapsed",
             key="tv_chart_mode_seg",
-        ) or "TradingView 차트"
+        ) or "매수·매도 포인트 차트"
     with row2_tf:
         tf_map = {"15분": "15", "1시간": "60", "4시간": "240", "일봉": "D", "주봉": "W"}
         tf_choice = st.segmented_control(
@@ -2060,7 +2162,7 @@ def _render_superchart_terminal(
     is_krx_symbol = active["tv"].startswith("KRX:")
 
     with chart_col:
-        if chart_mode == "TradingView 차트" and not is_krx_symbol:
+        if chart_mode == "TradingView 원본" and not is_krx_symbol:
             _embed_html(
                 st,
                 components,
@@ -2072,14 +2174,14 @@ def _render_superchart_terminal(
                 height=672,
             )
             st.caption(
-                f"실시간 TradingView 인터랙티브 차트 ({tf_choice}) · 좌측 드로잉 툴과 상단 보조지표 추가를 자유롭게 활용할 수 있습니다."
+                f"실시간 TradingView 원본 인터랙티브 차트 ({tf_choice}) · 매수·매도 1·2·3 포인트 표시는 좌측 '매수·매도 포인트 차트' 모드에서 확인하세요."
             )
         else:
-            if is_krx_symbol and chart_mode == "TradingView 차트":
+            if is_krx_symbol and chart_mode == "TradingView 원본":
                 kr_info_col, kr_link_col = st.columns([3.0, 1.1], vertical_alignment="center")
                 with kr_info_col:
                     st.caption(
-                        f"🇰🇷 한국거래소(KRX) 종목은 TradingView 외부 위젯 제한으로 자체 5대 퀀트 인터랙티브 차트({tf_choice})로 실시간 동기화됩니다."
+                        f"🇰🇷 한국거래소(KRX) 종목은 TradingView 외부 위젯 제한으로 매수·매도 포인트 차트({tf_choice})로 표시됩니다."
                     )
                 with kr_link_col:
                     st.link_button(
@@ -2088,9 +2190,10 @@ def _render_superchart_terminal(
                         width="stretch",
                     )
             try:
-                with st.spinner(f"{active['name']}({active['code']}) {tf_choice} 5대 퀀트 시그널 계산 중..."):
+                with st.spinner(f"{active['name']}({active['code']}) {tf_choice} RSI·MACD 매수·매도 포인트 분석 중..."):
                     raw_df = _load_quant_ohlcv(active["data"], tf_choice)
                     result = analyze_tv_strategies(raw_df)
+                    trade_points, assessment = extract_numbered_trade_points(result.enriched)
 
                 fmt = (
                     (lambda v: f"${v:,.2f}")
@@ -2098,11 +2201,17 @@ def _render_superchart_terminal(
                     else (lambda v: f"₩{v:,.0f}")
                 )
                 m_cols = st.columns(4, gap="small")
-                m_cols[0].metric(f"컨플루언스 ({tf_choice})", f"{result.confluence_score} / 100", result.grade, delta_color="off", delta_arrow="off")
+                m_cols[0].metric(
+                    f"매수 적정성 ({tf_choice})",
+                    f"{assessment['buy_score']} / 100",
+                    assessment["verdict"],
+                    delta_color="off",
+                    delta_arrow="off",
+                )
                 m_cols[1].metric(
                     f"{active['code']} 현재가",
                     fmt(result.close),
-                    f"활성 FVG {len(result.fvg_zones)}개",
+                    f"RSI {assessment['rsi14']:.1f} · MACD {assessment['macd_state']}",
                     delta_color="off",
                     delta_arrow="off",
                 )
@@ -2117,10 +2226,63 @@ def _render_superchart_terminal(
                     f"{(result.dynamic_target / result.close - 1) * 100:+.2f}%",
                 )
                 st.plotly_chart(
-                    _build_tv_pro_chart(result, active["tv"], currency=active["currency"]),
+                    _build_tv_pro_chart(
+                        result,
+                        active["tv"],
+                        currency=active["currency"],
+                        trade_points=trade_points,
+                    ),
                     width="stretch",
                     config={"displayModeBar": False, "responsive": True},
                 )
+                st.caption(
+                    f"현재 종합 판단: {assessment['verdict']} · 핵심 근거: {assessment['drivers']} · 컨플루언스 {result.confluence_score}/100 ({result.grade})"
+                )
+
+                # Numbered Buy (1,2,3) & Sell (1,2,3) Point Breakdown Panel
+                buy_pts = [p for p in trade_points if p.side == "BUY"]
+                sell_pts = [p for p in trade_points if p.side == "SELL"]
+                if buy_pts or sell_pts:
+                    st.markdown(
+                        '<div class="section-kicker" style="margin-top:8px;">RSI · MACD · SUPERTREND NUMBERED ENTRY &amp; EXIT POINTS</div>',
+                        unsafe_allow_html=True,
+                    )
+                    pt_left, pt_right = st.columns(2, gap="small")
+
+                    def _fmt_pt_ts(ts: Any) -> str:
+                        if isinstance(ts, (pd.Timestamp, datetime)):
+                            return ts.strftime("%m.%d %H:%M") if tf_choice in {"15분", "1시간", "4시간"} else ts.strftime("%Y.%m.%d")
+                        return str(ts)[:10]
+
+                    def _render_point_column(col: Any, title_text: str, pts: list[TradeSignalPoint], is_buy: bool) -> None:
+                        badge_bg = "rgba(16,185,129,0.18)" if is_buy else "rgba(244,63,94,0.18)"
+                        badge_fg = "#10B981" if is_buy else "#F43F5E"
+                        with col:
+                            if not pts:
+                                st.caption(f"{title_text}: 최근 구간 뚜렷한 포인트 없음")
+                                return
+                            rows_html = []
+                            for p in pts:
+                                rows_html.append(
+                                    f'<div class="tp-row">'
+                                    f'  <div class="tp-row-head">'
+                                    f'    <span class="tp-badge" style="background:{badge_bg};color:{badge_fg};">{html.escape(p.label)}</span>'
+                                    f'    <span class="tp-grade">{html.escape(p.grade)} · {p.score}점</span>'
+                                    f'    <span class="tp-price">{html.escape(fmt(p.price))}</span>'
+                                    f'    <span class="tp-date">{html.escape(_fmt_pt_ts(p.timestamp))}</span>'
+                                    f'  </div>'
+                                    f'  <div class="tp-why">RSI {p.rsi14:.1f} · MACD {html.escape(p.macd_state)} · {html.escape(" · ".join(p.reasons))}</div>'
+                                    f'</div>'
+                                )
+                            st.markdown(
+                                f'<div class="tp-box"><div class="tp-box-title">{html.escape(title_text)}</div>'
+                                + "".join(rows_html)
+                                + "</div>",
+                                unsafe_allow_html=True,
+                            )
+
+                    _render_point_column(pt_left, "🟢 매수 포인트 (1 · 2 · 3)", buy_pts, is_buy=True)
+                    _render_point_column(pt_right, "🔴 매도 포인트 (1 · 2 · 3)", sell_pts, is_buy=False)
                 cards_html = []
                 for sig in result.signals:
                     badge_cls = (
@@ -3016,6 +3178,41 @@ def _render_streamlit_app() -> None:
         .tv-signal-name { color: #FFFFFF; font-size: .82rem; font-weight: 700; margin-bottom: 4px; }
         .tv-signal-headline { color: #CBD5E1; font-size: .75rem; margin-bottom: 4px; }
         .tv-signal-detail { color: var(--text-muted); font-size: .7rem; line-height: 1.45; }
+        .tp-box {
+            padding: 12px 14px;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            background: var(--bg-card);
+            margin-bottom: 8px;
+        }
+        .tp-box-title {
+            color: #F8FAFC;
+            font-size: .82rem;
+            font-weight: 750;
+            margin-bottom: 8px;
+        }
+        .tp-row {
+            padding: 7px 0;
+            border-top: 1px solid rgba(148, 163, 184, 0.1);
+        }
+        .tp-row:first-of-type { border-top: none; padding-top: 2px; }
+        .tp-row-head {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 3px;
+        }
+        .tp-badge {
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: .7rem;
+            font-weight: 800;
+        }
+        .tp-grade { color: #E2E8F0; font-size: .76rem; font-weight: 700; }
+        .tp-price { color: #FFFFFF; font-size: .78rem; font-weight: 800; margin-left: auto; }
+        .tp-date { color: var(--text-muted); font-size: .7rem; }
+        .tp-why { color: var(--text-sub); font-size: .72rem; line-height: 1.4; }
         .scan-card {
             margin-bottom: 10px;
             padding: 15px;
