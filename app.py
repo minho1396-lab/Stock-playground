@@ -2501,9 +2501,10 @@ def _render_streamlit_app() -> None:
         }
         [data-testid="stHeader"] {
             background: transparent !important;
-            height: 2.1rem !important;
+            height: 2.3rem !important;
         }
-        [data-testid="stToolbar"],
+        [data-testid="stToolbarActions"],
+        [data-testid="stMainMenu"],
         [data-testid="stDecoration"],
         #MainMenu,
         footer {
