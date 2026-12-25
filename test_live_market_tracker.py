@@ -2,6 +2,8 @@ import pytest
 
 from live_market_tracker import (
     fetch_live_bot_prices,
+    fetch_sector_heatmap_data,
+    get_market_session_badges,
     search_symbol_live,
 )
 
@@ -93,3 +95,27 @@ def test_fetch_live_bot_prices_parses_upbit_and_krx_quotes():
     kr_quotes = fetch_live_bot_prices("KRX", ["005930"], session=FakeNaverSession())
     assert kr_quotes["005930"].price == pytest.approx(183900.0)
     assert kr_quotes["005930"].change_pct == pytest.approx(1.71)
+
+
+def test_market_session_badges_and_kr_heatmap():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    badges = get_market_session_badges(datetime(2026, 12, 24, 10, 30, tzinfo=ZoneInfo("Asia/Seoul")))
+    assert badges[0] == ("KRX 장중", True)
+    assert badges[2] == ("코인 24H", True)
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"closePrice": "183,900", "fluctuationsRatio": "1.71", "marketStatus": "OPEN"}
+
+    class FakeSession:
+        def get(self, url, **kwargs):
+            return FakeResp()
+
+    hm = fetch_sector_heatmap_data("KR", session=FakeSession())
+    assert not hm.empty
+    assert {"sector", "ticker", "name", "price", "change_pct", "weight"}.issubset(hm.columns)

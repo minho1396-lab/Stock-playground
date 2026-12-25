@@ -45,6 +45,8 @@ from live_market_tracker import (
     fetch_live_bot_prices,
     fetch_live_ohlcv,
     fetch_live_ticker_ribbon,
+    fetch_sector_heatmap_data,
+    get_market_session_badges,
     search_symbol_live,
 )
 from market_briefing import MarketBriefing, fetch_market_briefing
@@ -791,6 +793,119 @@ def _render_scanner_tab(
         st.caption("텔레그램 전송을 사용하려면 .env에 TELEGRAM_TOKEN과 TELEGRAM_CHAT_ID를 설정하세요.")
 
 
+def _build_native_sector_treemap(df: pd.DataFrame, market: str = "US") -> go.Figure:
+    """Build a crisp zero-iframe Plotly sector treemap heatmap colored by live daily % change."""
+    is_kr = market.upper() == "KR"
+    root_label = "🇰🇷 한국 주도주 30" if is_kr else "🇺🇸 미국 주도주 40"
+    ids: list[str] = [root_label]
+    labels: list[str] = [root_label]
+    parents: list[str] = [""]
+    values: list[float] = [0.0]
+    colors: list[float] = [0.0]
+    custom_texts: list[str] = [""]
+
+    for sector, grp in df.groupby("sector", sort=False):
+        sec_id = f"sec::{sector}"
+        sec_avg = float(grp["change_pct"].mean())
+        ids.append(sec_id)
+        labels.append(f"<b>{sector}</b> ({sec_avg:+.2f}%)")
+        parents.append(root_label)
+        values.append(0.0)
+        colors.append(sec_avg)
+        custom_texts.append(f"{sector} 평균 {sec_avg:+.2f}% ({len(grp)}종목)")
+
+        for _, r in grp.iterrows():
+            chg = float(r["change_pct"])
+            p_str = f"₩{float(r['price']):,.0f}" if is_kr else f"${float(r['price']):,.2f}"
+            ids.append(f"stk::{r['ticker']}")
+            labels.append(f"<b>{r['name']}</b><br>{r['ticker']}<br>{chg:+.2f}%")
+            parents.append(sec_id)
+            values.append(float(r["weight"]))
+            colors.append(chg)
+            custom_texts.append(f"{r['name']} ({r['ticker']}) · {p_str} ({chg:+.2f}%)")
+
+    fig = go.Figure(
+        go.Treemap(
+            ids=ids,
+            labels=labels,
+            parents=parents,
+            values=values,
+            branchvalues="remainder",
+            marker={
+                "colors": colors,
+                "colorscale": [
+                    [0.0, "#881337"],
+                    [0.28, "#BE123C"],
+                    [0.5, "#1E2536"],
+                    [0.72, "#047857"],
+                    [1.0, "#10B981"],
+                ],
+                "cmid": 0.0,
+                "cmin": -4.0,
+                "cmax": 4.0,
+                "line": {"color": "#090C12", "width": 1.8},
+            },
+            textinfo="label",
+            textfont={"color": "#F8FAFC", "family": "Pretendard, Inter, sans-serif", "size": 12},
+            hovertext=custom_texts,
+            hovertemplate="%{hovertext}<extra></extra>",
+            pathbar={"visible": False},
+        )
+    )
+    fig.update_layout(
+        height=460,
+        margin={"l": 4, "r": 4, "t": 8, "b": 4},
+        paper_bgcolor="#111622",
+        plot_bgcolor="#111622",
+        font={"color": "#F8FAFC", "family": "Pretendard, Inter, sans-serif"},
+    )
+    return fig
+
+
+def _render_swing_podium(st: Any, df: pd.DataFrame, *, is_us: bool) -> None:
+    """Render Champagne Gold Top-3 Swing Podium highlight cards."""
+    if df.empty:
+        return
+    top3 = df.head(3)
+    medals = ("🥇 1위", "🥈 2위", "🥉 3위")
+    cards = []
+    for idx, (_, row) in enumerate(top3.iterrows()):
+        medal = medals[idx]
+        name = html.escape(str(row["종목명"]))
+        ticker = html.escape(str(row["티커"]))
+        score = int(row["TV 점수"] if is_us else row["3일 점수"])
+        setup = html.escape(str(row.get("셋업 유형", "단기 스윙")))
+        chg = float(row["등락률(%)"])
+        chg_cls = "flow-positive" if chg > 0 else ("flow-negative" if chg < 0 else "flow-neutral")
+        if is_us:
+            price_txt = f"${float(row['현재가($)']):,.2f}"
+            stop_txt = f"${float(row['추천손절($)']):,.2f}"
+            tgt_txt = f"${float(row['목표가($)']):,.2f}"
+        else:
+            price_txt = f"₩{int(row['현재가']):,}"
+            stop_txt = f"₩{int(row['추천손절']):,}"
+            tgt_txt = f"₩{int(row['3일목표가']):,}"
+        exp_move = float(row.get("3일 기대폭(%)", 0.0))
+        top_cls = " podium-gold" if idx == 0 else ""
+        cards.append(
+            f'<div class="podium-card{top_cls}">'
+            f'  <div class="podium-top">'
+            f'    <span class="podium-medal">{medal}</span>'
+            f'    <span class="podium-setup">{setup}</span>'
+            f'    <span class="podium-score">{score}점</span>'
+            f'  </div>'
+            f'  <div class="podium-name">{name} <span>{ticker}</span></div>'
+            f'  <div class="podium-price-row">'
+            f'    <strong>{price_txt}</strong>'
+            f'    <span class="{chg_cls}">{chg:+.2f}%</span>'
+            f'    <span class="podium-move">3일 기대 ±{exp_move:.1f}%</span>'
+            f'  </div>'
+            f'  <div class="podium-levels">손절 {stop_txt} &nbsp;·&nbsp; 3일 목표 {tgt_txt}</div>'
+            f'</div>'
+        )
+    st.markdown('<div class="podium-grid">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+
 def _render_inline_swing_chart(
     st: Any,
     *,
@@ -1041,6 +1156,7 @@ def _render_kr_3day_scanner_tab(
     m1.metric("3일 스윙 후보", f"{len(kr_res)}개")
     m2.metric("최고 3일 점수", f"{int(kr_res['3일 점수'].max())}점", str(kr_res.iloc[0]["종목명"]), delta_color="off", delta_arrow="off")
     m3.metric("평균 3일 기대폭", f"±{float(kr_res['3일 기대폭(%)'].mean()):.1f}%")
+    _render_swing_podium(st, kr_res, is_us=False)
 
     view_mode = st.segmented_control(
         "보기 방식",
@@ -1257,6 +1373,7 @@ def _render_us_scanner_tab(st: Any) -> None:
         "평균 3일 기대폭",
         f"±{float(us_results['3일 기대폭(%)'].mean()):.1f}%" if "3일 기대폭(%)" in us_results else f"{float(us_results['RVOL'].mean()):.2f}x",
     )
+    _render_swing_podium(st, us_results, is_us=True)
 
     view_mode = st.segmented_control(
         "보기 방식",
@@ -1426,6 +1543,7 @@ def _summarize_bot_account(
         "currency": currency,
         "is_live": is_live,
         "holdings_tickers": tuple(sorted(holdings.keys())),
+        "invested_ratio": max(0.0, min(100.0, (1.0 - float(account.get("cash", 0.0)) / equity) * 100.0)) if equity > 0 else 0.0,
     }
 
 
@@ -1720,9 +1838,12 @@ def _render_paper_dashboard(
         st.markdown('<div class="sub-label">현재 보유 포지션 (실시간 시세 트래킹)</div>', unsafe_allow_html=True)
         if holdings:
             holding_rows = []
+            track_cards_html: list[str] = []
+            p_disp = (lambda v: f"${v:,.2f}") if is_usd else ((lambda v: f"₩{v:,.2f}" if v < 1000 else f"₩{v:,.0f}") if crypto_format else (lambda v: f"₩{v:,.0f}"))
             for ticker, position in holdings.items():
                 quantity = float(position["shares"])
-                buy_cost = float(position["buy_price"]) * quantity + float(position["buy_fee"])
+                buy_p = float(position["buy_price"])
+                buy_cost = buy_p * quantity + float(position["buy_fee"])
                 quote = live_quotes.get(ticker)
                 live_price = quote.price if (quote is not None and quote.price > 0) else float(position["current_price"])
                 marked_value = live_price * quantity
@@ -1741,6 +1862,35 @@ def _render_paper_dashboard(
                     track_status = f"🎯 목표 근접 ({to_target:+.1f}%)"
                 else:
                     track_status = f"목표 {to_target:+.1f}% · 손절 {to_stop:+.1f}%"
+
+                span = max(target_p - stop_p, 1e-9)
+                cur_pos_pct = max(2.0, min(98.0, (live_price - stop_p) / span * 100.0))
+                buy_pos_pct = max(5.0, min(95.0, (buy_p - stop_p) / span * 100.0))
+                ret_cls = "ret-up" if unrealized_pct > 0.05 else ("ret-down" if unrealized_pct < -0.05 else "ret-flat")
+                pin_color = "#10B981" if unrealized_pct >= 0 else "#F43F5E"
+                tv_link = html.escape(_tradingview_chart_url(chart_exchange, ticker), quote=True)
+                track_cards_html.append(
+                    f'<div class="pos-track-card">'
+                    f'  <div class="pos-track-head">'
+                    f'    <div><strong>{html.escape(str(position["name"]))}</strong> <span class="pos-track-code">{html.escape(str(ticker))}</span></div>'
+                    f'    <span class="ret-pill {ret_cls}">{unrealized_pct:+.2f}%</span>'
+                    f'  </div>'
+                    f'  <div class="pos-track-price-line">'
+                    f'    <span class="pos-live-price">{html.escape(p_disp(live_price))}</span>'
+                    f'    <a class="pos-tv-link" href="{tv_link}" target="_blank" rel="noopener noreferrer">차트 ↗</a>'
+                    f'  </div>'
+                    f'  <div class="pos-range-bar">'
+                    f'    <div class="pos-range-fill" style="width:{cur_pos_pct:.1f}%;background:linear-gradient(90deg,#F43F5E,#D4AF63,#10B981);"></div>'
+                    f'    <div class="pos-buy-tick" style="left:{buy_pos_pct:.1f}%;" title="매수가"></div>'
+                    f'    <div class="pos-cur-pin" style="left:{cur_pos_pct:.1f}%;background:{pin_color};"></div>'
+                    f'  </div>'
+                    f'  <div class="pos-range-labels">'
+                    f'    <span>손절 {html.escape(p_disp(stop_p))}</span>'
+                    f'    <span style="color:#E2E8F0;">{html.escape(track_status)}</span>'
+                    f'    <span>목표 {html.escape(p_disp(target_p))}</span>'
+                    f'  </div>'
+                    f'</div>'
+                )
                 row_data: dict[str, Any] = {
                     "종목명(코드)": f"{position['name']} ({ticker})",
                     "매수일": position["buy_date"],
@@ -1758,6 +1908,7 @@ def _render_paper_dashboard(
                 if position.get("ai_score") is not None:
                     row_data["AI 심사"] = f"{int(position['ai_score'])}점 · {position.get('ai_reason', '')}".strip(" ·")
                 holding_rows.append(row_data)
+            st.markdown('<div class="pos-track-grid">' + "".join(track_cards_html) + "</div>", unsafe_allow_html=True)
             holdings_df = pd.DataFrame(holding_rows)
             st.dataframe(
                 holdings_df.style.map(_signed_number_style, subset=["평가손익(%)", "당일(%)"]),
@@ -1924,11 +2075,17 @@ def _build_tv_pro_chart(
     symbol_label: str,
     currency: str = "USD",
     trade_points: list[TradeSignalPoint] | None = None,
+    overlays: set[str] | None = None,
 ) -> go.Figure:
     """Build a 3-panel dark interactive Pro Chart with numbered Buy/Sell 1,2,3 points, MACD, and RSI."""
     df = result.enriched.tail(90).copy()
     if trade_points is None:
         trade_points, _ = extract_numbered_trade_points(result.enriched)
+    active_overlays = (
+        {"매수·매도 1·2·3", "SuperTrend", "VWAP", "EMA 21/55", "FVG", "손절·목표선"}
+        if overlays is None
+        else overlays
+    )
 
     fig = make_subplots(
         rows=3,
@@ -1955,69 +2112,72 @@ def _build_tv_pro_chart(
         row=1,
         col=1,
     )
-    st_bull = df["supertrend"].where(df["supertrend_dir"] == 1)
-    st_bear = df["supertrend"].where(df["supertrend_dir"] == -1)
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=st_bull,
-            mode="lines",
-            name="SuperTrend ↑",
-            line={"color": "#089981", "width": 1.9},
-            connectgaps=False,
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=st_bear,
-            mode="lines",
-            name="SuperTrend ↓",
-            line={"color": "#F23645", "width": 1.9},
-            connectgaps=False,
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["vwap20"],
-            mode="lines",
-            name="20D VWAP",
-            line={"color": "#D4AF63", "width": 1.6, "dash": "dot"},
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["ema21"],
-            mode="lines",
-            name="EMA 21",
-            line={"color": "#3B82F6", "width": 1.25},
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df.index,
-            y=df["ema55"],
-            mode="lines",
-            name="EMA 55",
-            line={"color": "#A855F7", "width": 1.25},
-        ),
-        row=1,
-        col=1,
-    )
+    if "SuperTrend" in active_overlays:
+        st_bull = df["supertrend"].where(df["supertrend_dir"] == 1)
+        st_bear = df["supertrend"].where(df["supertrend_dir"] == -1)
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=st_bull,
+                mode="lines",
+                name="SuperTrend ↑",
+                line={"color": "#089981", "width": 1.9},
+                connectgaps=False,
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=st_bear,
+                mode="lines",
+                name="SuperTrend ↓",
+                line={"color": "#F23645", "width": 1.9},
+                connectgaps=False,
+            ),
+            row=1,
+            col=1,
+        )
+    if "VWAP" in active_overlays:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["vwap20"],
+                mode="lines",
+                name="20D VWAP",
+                line={"color": "#D4AF63", "width": 1.6, "dash": "dot"},
+            ),
+            row=1,
+            col=1,
+        )
+    if "EMA 21/55" in active_overlays:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["ema21"],
+                mode="lines",
+                name="EMA 21",
+                line={"color": "#3B82F6", "width": 1.25},
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["ema55"],
+                mode="lines",
+                name="EMA 55",
+                line={"color": "#A855F7", "width": 1.25},
+            ),
+            row=1,
+            col=1,
+        )
 
     price_fmt = (lambda v: f"${v:,.2f}") if currency == "USD" else (lambda v: f"₩{v:,.0f}")
-    buy_pts = [p for p in trade_points if p.side == "BUY"]
-    sell_pts = [p for p in trade_points if p.side == "SELL"]
+    buy_pts = [p for p in trade_points if p.side == "BUY"] if "매수·매도 1·2·3" in active_overlays else []
+    sell_pts = [p for p in trade_points if p.side == "SELL"] if "매수·매도 1·2·3" in active_overlays else []
 
     if buy_pts:
         fig.add_trace(
@@ -2106,45 +2266,47 @@ def _build_tv_pro_chart(
             )
 
     # Reference dynamic stop & target guides
-    fig.add_hline(
-        y=result.dynamic_target,
-        line_dash="dot",
-        line_color="rgba(16, 185, 129, 0.42)",
-        annotation_text=f"목표 {price_fmt(result.dynamic_target)}",
-        annotation_position="top left",
-        annotation_font={"color": "#34D399", "size": 9},
-        row=1,
-        col=1,
-    )
-    fig.add_hline(
-        y=result.dynamic_stop,
-        line_dash="dot",
-        line_color="rgba(244, 63, 94, 0.42)",
-        annotation_text=f"손절 {price_fmt(result.dynamic_stop)}",
-        annotation_position="bottom left",
-        annotation_font={"color": "#FB7185", "size": 9},
-        row=1,
-        col=1,
-    )
-
-    first_x = df.index[0]
-    last_x = df.index[-1]
-    for zone in result.fvg_zones:
-        x0 = zone["start_date"]
-        if x0 < first_x:
-            x0 = first_x
-        is_bull = zone["type"] == "BULLISH_FVG"
-        fig.add_shape(
-            type="rect",
-            x0=x0,
-            x1=last_x,
-            y0=zone["bottom"],
-            y1=zone["top"],
-            fillcolor="rgba(8, 153, 129, 0.12)" if is_bull else "rgba(242, 54, 69, 0.12)",
-            line={"color": "rgba(8, 153, 129, 0.42)" if is_bull else "rgba(242, 54, 69, 0.42)", "width": 1},
+    if "손절·목표선" in active_overlays:
+        fig.add_hline(
+            y=result.dynamic_target,
+            line_dash="dot",
+            line_color="rgba(16, 185, 129, 0.42)",
+            annotation_text=f"목표 {price_fmt(result.dynamic_target)}",
+            annotation_position="top left",
+            annotation_font={"color": "#34D399", "size": 9},
             row=1,
             col=1,
         )
+        fig.add_hline(
+            y=result.dynamic_stop,
+            line_dash="dot",
+            line_color="rgba(244, 63, 94, 0.42)",
+            annotation_text=f"손절 {price_fmt(result.dynamic_stop)}",
+            annotation_position="bottom left",
+            annotation_font={"color": "#FB7185", "size": 9},
+            row=1,
+            col=1,
+        )
+
+    first_x = df.index[0]
+    last_x = df.index[-1]
+    if "FVG" in active_overlays:
+        for zone in result.fvg_zones:
+            x0 = zone["start_date"]
+            if x0 < first_x:
+                x0 = first_x
+            is_bull = zone["type"] == "BULLISH_FVG"
+            fig.add_shape(
+                type="rect",
+                x0=x0,
+                x1=last_x,
+                y0=zone["bottom"],
+                y1=zone["top"],
+                fillcolor="rgba(8, 153, 129, 0.12)" if is_bull else "rgba(242, 54, 69, 0.12)",
+                line={"color": "rgba(8, 153, 129, 0.42)" if is_bull else "rgba(242, 54, 69, 0.42)", "width": 1},
+                row=1,
+                col=1,
+            )
 
     # Panel 2: MACD (12, 26, 9)
     macd_hist = df["macd_hist"].fillna(0.0)
@@ -2269,6 +2431,10 @@ def _render_superchart_terminal(
         st.session_state["tv_smart_search"] = ""
         st.session_state["_tv_search_error"] = ""
 
+    @st.cache_data(ttl=30, show_spinner=False)
+    def _cached_wl_quotes(exchange_key: str, tickers_key: tuple[str, ...]) -> dict[str, LiveQuote]:
+        return fetch_live_bot_prices(exchange_key, list(tickers_key))
+
     # Clean, balanced 2-row control strip (prevents clipping at 1024-1280px viewports)
     row1_sym, row1_search = st.columns([2.2, 1.3], gap="small", vertical_alignment="center")
     with row1_search:
@@ -2280,12 +2446,24 @@ def _render_superchart_terminal(
             on_change=_on_search_submit,
         )
     active = st.session_state["active_tv_item"]
+    act_exch = "KRX" if active["tv"].startswith("KRX:") else ("UPBIT" if active["data"].startswith("KRW-") else "US")
+    act_q_key = active["code"] if act_exch == "KRX" else active["data"]
+    act_live_q = _cached_wl_quotes(act_exch, (act_q_key,)).get(act_q_key)
+    hero_price_html = ""
+    if act_live_q is not None and act_live_q.price > 0:
+        p_txt = f"${act_live_q.price:,.2f}" if active["currency"] == "USD" else f"₩{act_live_q.price:,.0f}"
+        chg_html = ""
+        if act_live_q.change_pct is not None:
+            c_cls = "ret-up" if act_live_q.change_pct > 0 else ("ret-down" if act_live_q.change_pct < 0 else "ret-flat")
+            chg_html = f'<span class="ret-pill {c_cls}">{act_live_q.change_pct:+.2f}%</span>'
+        hero_price_html = f'<span class="studio-live-price">{html.escape(p_txt)}</span>{chg_html}'
     with row1_sym:
         st.markdown(
             f"""
             <div class="studio-symbol">
               <span class="studio-code">{html.escape(active['code'])}</span>
               <span class="studio-name">{html.escape(active['name'])}</span>
+              {hero_price_html}
               <span class="studio-exchange">{html.escape(active['tv'])}</span>
             </div>
             """,
@@ -2355,6 +2533,37 @@ def _render_superchart_terminal(
                     if active["currency"] == "USD"
                     else (lambda v: f"₩{v:,.0f}")
                 )
+                buy_sc = int(assessment["buy_score"])
+                bar_pos = max(3, min(97, buy_sc))
+                st.markdown(
+                    f"""
+                    <div class="suit-wrap">
+                      <div class="suit-head">
+                        <span class="suit-title">매수 적정성 게이지 ({html.escape(tf_choice)})</span>
+                        <span class="suit-verdict">{html.escape(str(assessment['verdict']))} · <strong>{buy_sc}점</strong>/100</span>
+                        <span class="suit-drivers">{html.escape(str(assessment['drivers']))}</span>
+                      </div>
+                      <div class="suit-track">
+                        <div class="suit-pin" style="left:{bar_pos}%;"></div>
+                      </div>
+                      <div class="suit-scale">
+                        <span>0 매도/경계</span><span>45 관망</span><span>65 분할매수</span><span>80+ 적극매수</span>
+                      </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                overlay_choices = ["매수·매도 1·2·3", "SuperTrend", "VWAP", "EMA 21/55", "FVG", "손절·목표선"]
+                picked_overlays = st.pills(
+                    "차트 오버레이",
+                    options=overlay_choices,
+                    default=overlay_choices,
+                    selection_mode="multi",
+                    label_visibility="collapsed",
+                    key="tv_chart_overlays",
+                )
+                active_overlay_set = set(picked_overlays) if picked_overlays is not None else set(overlay_choices)
+
                 m_cols = st.columns(4, gap="small")
                 m_cols[0].metric(
                     f"매수 적정성 ({tf_choice})",
@@ -2386,6 +2595,7 @@ def _render_superchart_terminal(
                         active["tv"],
                         currency=active["currency"],
                         trade_points=trade_points,
+                        overlays=active_overlay_set,
                     ),
                     width="stretch",
                     config={"displayModeBar": False, "responsive": True},
@@ -2532,10 +2742,27 @@ def _render_superchart_terminal(
         ) or "🇺🇸 미국주식"
         st.session_state["active_tv_market"] = wl_market
 
-        for item in TRADINGVIEW_WATCHLIST[wl_market]:
+        wl_items = TRADINGVIEW_WATCHLIST[wl_market]
+        wl_exch = "KRX" if wl_market.startswith("🇰🇷") else ("UPBIT" if wl_market.startswith("🪙") else "US")
+        wl_keys = tuple(item["code"] if wl_exch == "KRX" else item["data"] for item in wl_items)
+        wl_quotes = _cached_wl_quotes(wl_exch, wl_keys)
+
+        for item in wl_items:
             is_selected = active["tv"] == item["tv"]
+            q_key = item["code"] if wl_exch == "KRX" else item["data"]
+            q = wl_quotes.get(q_key)
+            quote_suffix = ""
+            if q is not None and q.price > 0:
+                if item["currency"] == "USD":
+                    p_short = f"${q.price:,.2f}"
+                elif q.price >= 1_000_000:
+                    p_short = f"₩{q.price / 1_000_000:,.2f}M"
+                else:
+                    p_short = f"₩{q.price:,.0f}"
+                chg_part = f" ({q.change_pct:+.1f}%)" if q.change_pct is not None else ""
+                quote_suffix = f"  ·  {p_short}{chg_part}"
             st.button(
-                f"{item['code']}  ·  {item['name']}",
+                f"{item['code']} · {item['name']}{quote_suffix}",
                 key=f"wl_btn_{item['tv']}",
                 type="primary" if is_selected else "secondary",
                 width="stretch",
@@ -3368,6 +3595,115 @@ def _render_streamlit_app() -> None:
         .tp-price { color: #FFFFFF; font-size: .78rem; font-weight: 800; margin-left: auto; }
         .tp-date { color: var(--text-muted); font-size: .7rem; }
         .tp-why { color: var(--text-sub); font-size: .72rem; line-height: 1.4; }
+        .studio-live-price { color: #FFFFFF; font-size: .96rem; font-weight: 800; margin-left: 6px; }
+        .sess-pill {
+            display: inline-flex; align-items: center; gap: 5px;
+            padding: 4px 10px; border-radius: 999px;
+            background: var(--bg-elevated); border: 1px solid var(--border);
+            color: var(--text-sub); font-size: .7rem; font-weight: 650;
+        }
+        .sess-dot-on { width: 6px; height: 6px; border-radius: 999px; background: #10B981; box-shadow: 0 0 6px #10B981; }
+        .sess-dot-off { width: 6px; height: 6px; border-radius: 999px; background: #64748B; }
+        .bot-card-subrow {
+            display: flex; align-items: center; justify-content: space-between;
+            margin-top: 8px; font-size: .72rem; color: var(--text-muted);
+        }
+        .bot-card-bar {
+            height: 4px; border-radius: 999px; margin-top: 6px;
+            background: rgba(148, 163, 184, 0.14); overflow: hidden;
+        }
+        .bot-card-bar > span { display: block; height: 100%; border-radius: 999px; }
+        .suit-wrap {
+            padding: 11px 14px; margin-bottom: 8px;
+            border-radius: 12px; background: var(--bg-card);
+            border: 1px solid var(--border);
+        }
+        .suit-head {
+            display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+            margin-bottom: 8px;
+        }
+        .suit-title { color: var(--text-sub); font-size: .74rem; font-weight: 700; }
+        .suit-verdict { color: #FFFFFF; font-size: .82rem; font-weight: 700; }
+        .suit-drivers { margin-left: auto; color: var(--text-muted); font-size: .72rem; }
+        .suit-track {
+            position: relative; height: 8px; border-radius: 999px;
+            background: linear-gradient(90deg, #F43F5E 0%, #F59E0B 45%, #D4AF63 68%, #10B981 100%);
+        }
+        .suit-pin {
+            position: absolute; top: -4px; width: 16px; height: 16px;
+            margin-left: -8px; border-radius: 999px;
+            background: #FFFFFF; border: 3px solid #090C12;
+            box-shadow: 0 0 10px rgba(255, 255, 255, 0.65);
+        }
+        .suit-scale {
+            display: flex; justify-content: space-between;
+            margin-top: 5px; font-size: .66rem; color: var(--text-muted);
+        }
+        .pos-track-grid {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+            gap: 10px; margin: 6px 0 14px;
+        }
+        .pos-track-card {
+            padding: 12px 14px; border-radius: 12px;
+            background: var(--bg-card); border: 1px solid var(--border);
+            transition: border-color .18s ease, transform .15s ease;
+        }
+        .pos-track-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+        .pos-track-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+        .pos-track-code { color: var(--text-muted); font-size: .72rem; font-weight: 600; }
+        .pos-track-price-line { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 9px; }
+        .pos-live-price { color: #FFFFFF; font-size: 1.02rem; font-weight: 800; }
+        .pos-tv-link { color: var(--accent-bright) !important; font-size: .72rem; font-weight: 700; text-decoration: none; }
+        .pos-range-bar {
+            position: relative; height: 6px; border-radius: 999px;
+            background: rgba(148, 163, 184, 0.16); margin: 4px 0 6px;
+        }
+        .pos-range-fill { height: 100%; border-radius: 999px; opacity: 0.7; }
+        .pos-buy-tick {
+            position: absolute; top: -3px; width: 2px; height: 12px;
+            background: rgba(248, 250, 252, 0.65);
+        }
+        .pos-cur-pin {
+            position: absolute; top: -4px; width: 14px; height: 14px;
+            margin-left: -7px; border-radius: 999px;
+            border: 2px solid #090C12; box-shadow: 0 0 8px rgba(255, 255, 255, 0.45);
+        }
+        .pos-range-labels {
+            display: flex; justify-content: space-between; gap: 6px;
+            font-size: .68rem; color: var(--text-muted);
+        }
+        .podium-grid {
+            display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 10px; margin: 10px 0 14px;
+        }
+        .podium-card {
+            padding: 13px 15px; border-radius: 12px;
+            background: var(--bg-card); border: 1px solid var(--border);
+        }
+        .podium-gold {
+            background: linear-gradient(135deg, rgba(212, 175, 99, 0.13) 0%, rgba(17, 22, 34, 0.98) 65%);
+            border-color: rgba(212, 175, 99, 0.48);
+        }
+        .podium-top { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+        .podium-medal { font-size: .78rem; font-weight: 800; color: var(--accent-bright); }
+        .podium-setup { font-size: .68rem; color: var(--text-sub); padding: 2px 7px; border-radius: 999px; background: var(--bg-elevated); }
+        .podium-score { margin-left: auto; font-size: .82rem; font-weight: 800; color: #FFFFFF; }
+        .podium-name { color: #FFFFFF; font-size: .95rem; font-weight: 800; margin-bottom: 5px; }
+        .podium-name span { color: var(--text-muted); font-size: .76rem; font-weight: 600; margin-left: 4px; }
+        .podium-price-row { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; }
+        .podium-price-row strong { color: #F8FAFC; font-size: .92rem; }
+        .podium-move { margin-left: auto; font-size: .7rem; color: var(--accent-bright); font-weight: 700; }
+        .podium-levels { font-size: .72rem; color: var(--text-sub); }
+        .breadth-tug {
+            display: flex; height: 10px; border-radius: 999px; overflow: hidden;
+            background: rgba(148, 163, 184, 0.15); margin: 6px 0 8px;
+        }
+        .breadth-tug-up { background: linear-gradient(90deg, #059669, #10B981); }
+        .breadth-tug-flat { background: #64748B; }
+        .breadth-tug-down { background: linear-gradient(90deg, #E11D48, #F43F5E); }
+        @media (max-width: 960px) {
+            .podium-grid { grid-template-columns: 1fr; }
+        }
         .scan-card {
             margin-bottom: 10px;
             padding: 15px;
@@ -3458,6 +3794,10 @@ def _render_streamlit_app() -> None:
     def _cached_ticker_ribbon() -> list[Any]:
         return fetch_live_ticker_ribbon()
 
+    @st.cache_data(ttl=120, show_spinner=False)
+    def _cached_sector_heatmap(market_code: str) -> pd.DataFrame:
+        return fetch_sector_heatmap_data(market_code)
+
     @st.cache_data(ttl=3600, show_spinner=False)
     def _cached_rate_spread() -> tuple[RateSpread | None, str | None]:
         try:
@@ -3543,6 +3883,10 @@ def _render_streamlit_app() -> None:
         cnn_meter_width = f"{cnn_score:.1f}%"
         cnn_cls = "tv-down" if rating_bucket == "fear" else ("tv-up" if rating_bucket == "greed" else "tv-flat")
 
+    session_badges_html = "".join(
+        f'<span class="sess-pill"><span class="{"sess-dot-on" if is_open else "sess-dot-off"}"></span>{html.escape(lbl)}</span>'
+        for lbl, is_open in get_market_session_badges()
+    )
     st.markdown(
         f"""
         <div class="nav-header">
@@ -3554,13 +3898,13 @@ def _render_streamlit_app() -> None:
             </div>
           </div>
           <div class="nav-right">
+            {session_badges_html}
             <span class="fng-pill">
               <span style="color:#94A3B8;">공포·탐욕</span>
               <strong style="color:#FFFFFF;">{cnn_score_text}</strong>
               <span class="fng-track"><span style="width:{cnn_meter_width};"></span></span>
               <span class="{cnn_cls}">{html.escape(cnn_rating_text)}</span>
             </span>
-            <span class="live-badge">실시간 차트 연동</span>
           </div>
         </div>
         """,
@@ -3582,9 +3926,16 @@ def _render_streamlit_app() -> None:
 
     def _sleek_bot_card(label: str, dot_color: str, s: dict[str, Any]) -> str:
         eq = f"${s['equity']:,.2f}" if s["currency"] == "USD" else f"₩{s['equity']:,.0f}"
+        pnl_v = float(s["pnl"])
+        pnl_str = (
+            (f"-${abs(pnl_v):,.2f}" if pnl_v < 0 else f"+${pnl_v:,.2f}")
+            if s["currency"] == "USD"
+            else f"{pnl_v:+,.0f}원"
+        )
         ret = float(s["return_pct"])
         pill_cls = "ret-up" if ret > 0 else ("ret-down" if ret < 0 else "ret-flat")
         live_tag = ' · <span style="color:#10B981;">LIVE</span>' if s.get("is_live") else ""
+        inv_pct = float(s.get("invested_ratio", 0.0))
         return (
             f'<div class="bot-card">'
             f'  <div class="bot-card-top">'
@@ -3595,6 +3946,11 @@ def _render_streamlit_app() -> None:
             f'    <span class="bot-card-amount">{eq}</span>'
             f'    <span class="ret-pill {pill_cls}">{ret:+.2f}%</span>'
             f"  </div>"
+            f'  <div class="bot-card-subrow">'
+            f'    <span>평가손익 {html.escape(pnl_str)}</span>'
+            f'    <span>투자비중 {inv_pct:.0f}%</span>'
+            f'  </div>'
+            f'  <div class="bot-card-bar"><span style="width:{inv_pct:.1f}%;background:{dot_color};"></span></div>'
             f"</div>"
         )
 
@@ -3833,8 +4189,37 @@ def _render_streamlit_app() -> None:
                     trend_label = "20일선 상회" if quote.above_sma20 else "20일선 하회"
                     st.markdown(f'<div class="trend-status {trend_class}">{trend_label}</div>', unsafe_allow_html=True)
 
-        st.markdown('<div class="section-kicker">S&amp;P 500 LIVE HEATMAP</div>', unsafe_allow_html=True)
-        _embed_html(st, components, _build_tv_heatmap_html(height=460), height=468)
+        hm_head_l, hm_head_r = st.columns([1.8, 1.8], vertical_alignment="center")
+        with hm_head_l:
+            st.markdown('<div class="section-kicker" style="margin:0;">INTERACTIVE SECTOR HEATMAP</div>', unsafe_allow_html=True)
+        with hm_head_r:
+            hm_mode = st.segmented_control(
+                "히트맵 선택",
+                options=["US_NATIVE", "KR_NATIVE", "TV_SPX"],
+                format_func=lambda k: (
+                    "🇺🇸 미국 주도주 40"
+                    if k == "US_NATIVE"
+                    else ("🇰🇷 한국 주도주 30" if k == "KR_NATIVE" else "🌐 TradingView S&P 500")
+                ),
+                default="US_NATIVE",
+                label_visibility="collapsed",
+                key="market_heatmap_mode_seg",
+            ) or "US_NATIVE"
+
+        if hm_mode == "TV_SPX":
+            _embed_html(st, components, _build_tv_heatmap_html(height=460), height=468)
+        else:
+            mkt_code = "KR" if hm_mode == "KR_NATIVE" else "US"
+            with st.spinner("실시간 섹터 히트맵 로딩 중..."):
+                hm_df = _cached_sector_heatmap(mkt_code)
+            if hm_df.empty:
+                st.info("섹터 히트맵 데이터를 잠시 불러오지 못했습니다. 상단 'TradingView S&P 500'을 선택해 보세요.")
+            else:
+                st.plotly_chart(
+                    _build_native_sector_treemap(hm_df, market=mkt_code),
+                    width="stretch",
+                    config={"displayModeBar": False, "responsive": True},
+                )
 
         has_krx_flows = any(
             briefing.flows_eok.get(inv) is not None for inv in ("외국인", "기관", "개인")
@@ -3868,14 +4253,24 @@ def _render_streamlit_app() -> None:
             if advancing is None or declining is None:
                 st.caption("국내 시장 등락 종목 수를 집계 중입니다.")
                 return
+            total_all = max(advancing + declining + unchanged, 1)
+            up_pct = advancing / total_all * 100.0
+            flat_pct = unchanged / total_all * 100.0
+            down_pct = max(0.0, 100.0 - up_pct - flat_pct)
             total_active = advancing + declining
             ratio = (advancing / total_active) if total_active > 0 else None
             pct_text = f" · 상승 비중 **{ratio * 100:.1f}%**" if ratio is not None else ""
             st.write(
                 f"상승 **{advancing:,}개** · 하락 **{declining:,}개** · 보합 {unchanged:,}개{pct_text}"
             )
-            if ratio is not None:
-                st.progress(ratio)
+            st.markdown(
+                f'<div class="breadth-tug">'
+                f'  <div class="breadth-tug-up" style="width:{up_pct:.1f}%;"></div>'
+                f'  <div class="breadth-tug-flat" style="width:{flat_pct:.1f}%;"></div>'
+                f'  <div class="breadth-tug-down" style="width:{down_pct:.1f}%;"></div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
             if breadth_caption:
                 st.caption(breadth_caption)
 

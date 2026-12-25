@@ -606,3 +606,125 @@ def fetch_live_ticker_ribbon(
             pass
 
     return items
+
+
+def get_market_session_badges(as_of: datetime | None = None) -> list[tuple[str, bool]]:
+    """Return compact live market session status labels for KR, US, and 24/7 Crypto."""
+    from datetime import time as dtime
+
+    ny_tz = ZoneInfo("America/New_York")
+    now_kst = (as_of.astimezone(KST) if (as_of and as_of.tzinfo) else (as_of.replace(tzinfo=KST) if as_of else datetime.now(KST)))
+    now_ny = now_kst.astimezone(ny_tz)
+
+    kr_open = now_kst.weekday() < 5 and dtime(9, 0) <= now_kst.time() <= dtime(15, 30)
+    us_open = now_ny.weekday() < 5 and dtime(9, 30) <= now_ny.time() <= dtime(16, 0)
+    return [
+        ("KRX 장중" if kr_open else "KRX 마감", kr_open),
+        ("US 장중" if us_open else "US 마감", us_open),
+        ("코인 24H", True),
+    ]
+
+
+def fetch_sector_heatmap_data(
+    market: str = "US",
+    *,
+    session: Any = requests,
+    timeout: float = 4.5,
+) -> pd.DataFrame:
+    """Fetch live sector treemap data for 40 US leaders or 30 Korean leaders (zero-iframe)."""
+    rows: list[dict[str, Any]] = []
+    mkt = market.upper()
+
+    if mkt == "KR":
+        tier_weights = {
+            "005930": 10.0,
+            "000660": 8.0,
+            "373220": 6.0,
+            "207940": 5.5,
+            "005380": 5.5,
+            "000270": 4.8,
+            "068270": 4.5,
+            "105560": 4.5,
+            "035420": 4.5,
+            "012450": 4.2,
+        }
+        codes = [item[0] for item in KR_LEADER_UNIVERSE]
+        quotes = fetch_live_bot_prices("KRX", codes, session=session, timeout=timeout)
+        for code, _yf, name, sector in KR_LEADER_UNIVERSE:
+            q = quotes.get(code)
+            if q is None or q.price <= 0:
+                continue
+            rows.append(
+                {
+                    "sector": sector,
+                    "ticker": code,
+                    "name": name,
+                    "price": q.price,
+                    "change_pct": round(float(q.change_pct or 0.0), 2),
+                    "weight": tier_weights.get(code, 2.8),
+                }
+            )
+        return pd.DataFrame(rows)
+
+    # US 40 leaders in a single fast batch download
+    import yfinance as yf
+
+    tier_weights_us = {
+        "NVDA": 10.0,
+        "AAPL": 9.8,
+        "MSFT": 9.5,
+        "AMZN": 8.2,
+        "GOOGL": 8.0,
+        "META": 7.4,
+        "AVGO": 6.8,
+        "TSLA": 6.5,
+        "LLY": 5.8,
+        "JPM": 5.4,
+        "V": 5.0,
+        "WMT": 5.0,
+        "NFLX": 4.6,
+        "PLTR": 4.4,
+    }
+    tickers = [item[0] for item in US_SCAN_UNIVERSE]
+    try:
+        raw = yf.download(
+            " ".join(tickers),
+            period="5d",
+            interval="1d",
+            progress=False,
+            group_by="ticker",
+            auto_adjust=False,
+            threads=True,
+        )
+    except Exception as exc:
+        LOGGER.warning("US 섹터 히트맵 배치 조회 실패: %s", exc)
+        return pd.DataFrame()
+
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+
+    for ticker, name, sector in US_SCAN_UNIVERSE:
+        try:
+            sub = raw[ticker] if isinstance(raw.columns, pd.MultiIndex) and ticker in raw.columns.get_level_values(0) else raw
+            closes = pd.to_numeric(sub["Close"], errors="coerce").dropna()
+            if len(closes) < 2:
+                continue
+            last_p = float(closes.iloc[-1])
+            prev_p = float(closes.iloc[-2])
+            if last_p <= 0 or prev_p <= 0:
+                continue
+            chg = (last_p / prev_p - 1.0) * 100.0
+            rows.append(
+                {
+                    "sector": sector,
+                    "ticker": ticker,
+                    "name": name,
+                    "price": round(last_p, 2),
+                    "change_pct": round(chg, 2),
+                    "weight": tier_weights_us.get(ticker, 3.0),
+                }
+            )
+        except Exception:
+            continue
+    return pd.DataFrame(rows)
+
