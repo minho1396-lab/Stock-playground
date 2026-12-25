@@ -51,6 +51,12 @@ from live_market_tracker import (
 )
 from market_briefing import MarketBriefing, fetch_market_briefing
 from models import OrderResult, WebhookEvent
+from quant_ml_engine import (
+    QuantMLConfig,
+    VERIFIED_QUANT_SOURCES,
+    load_saved_ml_report,
+    train_market_model_live,
+)
 from paper_trader import (
     INITIAL_CAPITAL,
     load_account,
@@ -2782,6 +2788,37 @@ def _render_superchart_terminal(
         )
 
 
+def _build_ml_importance_chart(importances: list[dict[str, Any]]) -> go.Figure:
+    top = list(reversed(importances[:10]))
+    labels = [f"[{item['group']}] {item['label_kr']}" for item in top]
+    vals = [float(item["importance"]) for item in top]
+    colors = [
+        "#D4AF63" if float(item.get("corr", 0.0)) >= 0 else "#10B981"
+        for item in top
+    ]
+    custom = [[item["direction"], float(item.get("corr", 0.0))] for item in top]
+    fig = go.Figure(
+        go.Bar(
+            x=vals,
+            y=labels,
+            orientation="h",
+            marker={"color": colors, "line": {"color": "rgba(255,255,255,0.12)", "width": 1}},
+            customdata=custom,
+            hovertemplate="<b>%{y}</b><br>OOS AUC 기여도: %{x:.3f}%p<br>성향: %{customdata[0]} (r=%{customdata[1]:+.3f})<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        height=310,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font={"color": "#E2E8F0", "family": "Pretendard, Inter, sans-serif", "size": 11},
+        margin={"l": 10, "r": 16, "t": 12, "b": 18},
+        xaxis={"title": "OOS Permutation AUC 기여도 (%p)", "gridcolor": "rgba(148,163,184,0.1)"},
+        yaxis={"gridcolor": "rgba(148,163,184,0.06)"},
+    )
+    return fig
+
+
 def _render_ai_center_tab(st: Any) -> None:
     ai_enabled = env_bool("AI_ENABLED")
     has_gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
@@ -2790,28 +2827,34 @@ def _render_ai_center_tab(st: Any) -> None:
     upbit_adapter = UpbitBrokerAdapter(guard=OrderGuard(guard_cfg))
     kis_adapter = KISBrokerAdapter(guard=OrderGuard(guard_cfg))
 
+    saved_reports = {m: load_saved_ml_report(m) for m in ("US", "KRX", "UPBIT")}
+    trained_markets_cnt = sum(1 for r in saved_reports.values() if r is not None)
+
     st.markdown(
         """
         <div class="bot-banner" style="border-left: 3px solid #D4AF63;">
           <div class="bot-banner-top">
-            <span class="section-kicker" style="margin:0;">AI PRE-BUY FILTER · UPBIT &amp; KIS BROKER ADAPTERS · PINE V6</span>
-            <span class="pill-chip">3-BOT AI FILTER WIRED · RISK GUARD ACTIVE</span>
+            <span class="section-kicker" style="margin:0;">AFML PURGED-CV ML · QLIB ALPHA30 · MINERVINI SEPA · BROKER ADAPTERS</span>
+            <span class="pill-chip">VERIFIED QUANT STANDARDS · RISK GUARD ACTIVE</span>
           </div>
-          <h3>AI 자동매매 엔진 &amp; 브로커 API(업비트·한국투자증권) 통합 센터</h3>
-          <p>한국·미국·코인 3개 봇의 매수 직전 Gemini AI 심사 필터와 업비트/KIS 모의·실전 주문 어댑터를 안전장치와 함께 제어합니다.</p>
+          <h3>검증된 퀀트 AI 학습 스튜디오 &amp; 브로커 API(업비트·한국투자증권) 통합 센터</h3>
+          <p>검증된 오픈소스·기관 표준(Marcos López de Prado AFML, Microsoft Qlib Alpha158, FreqAI, Minervini SEPA, Connors RSI-2) 기반으로 시장별 ML 모델을 누수 없이 학습·검증하고 매매 심사에 실시간 결합합니다.</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
     diag = st.columns(4, gap="small")
-    diag[0].metric(
-        "AI 매매 심사 엔진",
-        "Gemini 가동 중" if (ai_enabled and has_gemini_key) else ("Gemini 키 연결" if has_gemini_key else "자체 퀀트 AI 가동"),
-        gemini_model if has_gemini_key else "quant-ai-v2 · Gemini 키 추가 시 연동",
-        delta_color="off",
-        delta_arrow="off",
-    )
+    if ai_enabled and has_gemini_key:
+        ai_stat, ai_sub = "Gemini + ML 가동", f"{gemini_model} · 학습 {trained_markets_cnt}/3 시장"
+    elif trained_markets_cnt > 0:
+        ai_stat, ai_sub = "학습 ML AI 가동", f"quant-ml-v3 · {trained_markets_cnt}/3 시장 학습 완료"
+    elif has_gemini_key:
+        ai_stat, ai_sub = "Gemini 키 연결", gemini_model
+    else:
+        ai_stat, ai_sub = "자체 퀀트 AI 가동", "하단에서 시장별 ML 학습 실행 가능"
+
+    diag[0].metric("AI 매매 심사 엔진", ai_stat, ai_sub, delta_color="off", delta_arrow="off")
     diag[1].metric(
         "업비트 Open API",
         "키 연결됨" if upbit_adapter.is_configured else "키 미설정",
@@ -2834,32 +2877,198 @@ def _render_ai_center_tab(st: Any) -> None:
         delta_arrow="off",
     )
 
-    sim_col, broker_col = st.columns([1.0, 1.15], gap="medium")
+    # ── Verified GitHub / Institutional Quant ML Training Studio ──
+    st.markdown('<div class="section-kicker">VERIFIED QUANT STANDARDS &amp; PURGED WALK-FORWARD ML STUDIO</div>', unsafe_allow_html=True)
+    ref_cards_html = []
+    for src in VERIFIED_QUANT_SOURCES:
+        ref_cards_html.append(
+            f'<div class="quant-ref-card">'
+            f'  <div class="quant-ref-head">'
+            f'    <strong>{html.escape(src["name"])}</strong>'
+            f'    <a href="{html.escape(src["url"], quote=True)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>'
+            f'  </div>'
+            f'  <div class="quant-ref-repo">{html.escape(src["repo"])}</div>'
+            f'  <div class="quant-ref-desc">{html.escape(src["applied"])}</div>'
+            f'</div>'
+        )
+    st.markdown('<div class="quant-ref-grid">' + "".join(ref_cards_html) + "</div>", unsafe_allow_html=True)
+
+    ml_head_l, ml_head_r = st.columns([1.4, 1.4], vertical_alignment="center")
+    with ml_head_l:
+        ml_market = st.segmented_control(
+            "학습 대상 시장",
+            options=["US", "KRX", "UPBIT"],
+            format_func=lambda k: (
+                "🇺🇸 미국 대표주 ML (16종목)"
+                if k == "US"
+                else ("🇰🇷 한국 대표주 ML (16종목)" if k == "KRX" else "🪙 업비트 코인 ML (12종목)")
+            ),
+            default="US",
+            label_visibility="collapsed",
+            key="ml_studio_market_seg",
+        ) or "US"
+    active_report = saved_reports.get(ml_market)
+    with ml_head_r:
+        if active_report is not None:
+            st.caption(
+                f"✅ 학습 모델 가동 중 · 최종 학습 **{active_report.get('trained_at')}** · "
+                f"기간 `{active_report.get('date_range')}` · 종목 {active_report.get('symbols_count')}개"
+            )
+        else:
+            st.caption("아직 이 시장의 학습 모델이 없습니다. 아래 버튼으로 Purged Walk-Forward 학습을 실행하세요.")
+
+    with st.expander("⚙️ Triple-Barrier & Purged Walk-Forward 학습 설정", expanded=(active_report is None)):
+        tc1, tc2, tc3, tc4 = st.columns(4)
+        with tc1:
+            tb_hold = st.slider("수직 장벽 (최대 보유일)", 3, 12, 7, key="ml_tb_hold")
+        with tc2:
+            tb_pt = st.slider("익절 장벽 (ATR 배수)", 1.2, 3.5, 2.0, 0.1, key="ml_tb_pt")
+        with tc3:
+            tb_sl = st.slider("손절 장벽 (ATR 배수)", 0.8, 2.5, 1.6, 0.1, key="ml_tb_sl")
+        with tc4:
+            tb_folds = st.slider("Purged Walk-Forward Fold", 3, 6, 4, key="ml_tb_folds")
+
+    btn_train_one, btn_train_all = st.columns([1.3, 1.0])
+    with btn_train_one:
+        if st.button(f"🚀 {ml_market} 시장 검증 기준 AI 학습 / 재학습", type="primary", width="stretch", key="train_ml_one_btn"):
+            try:
+                cfg = QuantMLConfig(
+                    pt_atr_mult=float(tb_pt),
+                    sl_atr_mult=float(tb_sl),
+                    max_holding_bars=int(tb_hold),
+                    n_folds=int(tb_folds),
+                )
+                with st.spinner(f"{ml_market} 대표주 5년 다중 사이클 OHLCV 수집 → Qlib Alpha30+CSRank → Triple-Barrier → Purged Walk-Forward CV 학습 중..."):
+                    rep = train_market_model_live(ml_market, config=cfg)
+                st.success(
+                    f"✅ {ml_market} ML 학습 완료! 샘플 {rep['total_samples']:,}건 "
+                    f"(누수차단 {rep['total_purged_samples']:,}건) · OOS AUC {rep['metrics']['oos_roc_auc']:.4f}"
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"{ml_market} AI 학습 중 오류가 발생했습니다: {exc}")
+    with btn_train_all:
+        if st.button("⚡ 3개 시장(미국·한국·코인) 일괄 재학습", width="stretch", key="train_ml_all_btn"):
+            cfg = QuantMLConfig(
+                pt_atr_mult=float(tb_pt),
+                sl_atr_mult=float(tb_sl),
+                max_holding_bars=int(tb_hold),
+                n_folds=int(tb_folds),
+            )
+            ok_mkts: list[str] = []
+            with st.spinner("미국 · 한국 · 업비트 3개 시장 Purged-CV ML 모델 일괄 학습 중 (약 15~25초)..."):
+                for m_code in ("US", "KRX", "UPBIT"):
+                    try:
+                        train_market_model_live(m_code, config=cfg)
+                        ok_mkts.append(m_code)
+                    except Exception as exc:
+                        st.warning(f"{m_code} 학습 실패: {exc}")
+            if ok_mkts:
+                st.success(f"✅ {', '.join(ok_mkts)} 시장 AI 모델 일괄 학습을 완료했습니다.")
+                st.rerun()
+
+    if active_report is not None:
+        rm = active_report.get("metrics") or {}
+        rk1, rk2, rk3, rk4 = st.columns(4, gap="small")
+        rk1.metric(
+            "OOS ROC-AUC",
+            f"{rm.get('oos_roc_auc', 0.0):.4f}",
+            f"Brier {rm.get('oos_brier_score', 0.0):.4f}",
+            delta_color="off",
+            delta_arrow="off",
+        )
+        lift_val = float(rm.get("oos_win_rate_lift", 0.0))
+        rk2.metric(
+            "OOS AI 필터 승률",
+            f"{rm.get('oos_ai_win_rate', 0.0):.1f}%",
+            f"기본 {rm.get('oos_base_win_rate', 0.0):.1f}% ({lift_val:+.1f}%p)",
+            delta_color="normal" if lift_val != 0 else "off",
+            delta_arrow="auto" if lift_val != 0 else "off",
+        )
+        rk3.metric(
+            "OOS Profit Factor",
+            f"{rm.get('oos_ai_pf', 0.0):.2f}",
+            f"기본 PF {rm.get('oos_base_pf', 0.0):.2f} · 기대 {rm.get('oos_ai_expectancy_pct', 0.0):+.2f}%",
+            delta_color="off",
+            delta_arrow="off",
+        )
+        rk4.metric(
+            "학습 샘플 · 누수차단",
+            f"{int(active_report.get('total_samples', 0)):,}건",
+            f"Purged {int(active_report.get('total_purged_samples', 0)):,}건 차단 · OOS {int(active_report.get('oos_samples', 0)):,}건",
+            delta_color="off",
+            delta_arrow="off",
+        )
+
+        viz_l, viz_r = st.columns([1.05, 1.15], gap="medium")
+        with viz_l:
+            st.markdown('<div class="sub-label">AI가 학습한 Qlib Alpha 상위 10 핵심 팩터 (금색=모멘텀 / 녹색=눌림)</div>', unsafe_allow_html=True)
+            imps = active_report.get("feature_importances") or []
+            if imps:
+                st.plotly_chart(
+                    _build_ml_importance_chart(imps),
+                    width="stretch",
+                    config={"displayModeBar": False, "responsive": True},
+                )
+        with viz_r:
+            st.markdown('<div class="sub-label">Purged Walk-Forward Fold별 Out-of-Sample 성적표</div>', unsafe_allow_html=True)
+            folds = active_report.get("folds") or []
+            if folds:
+                fold_df = pd.DataFrame(
+                    [
+                        {
+                            "Fold": f"#{f['fold']}",
+                            "검증 기간 (미학습 OOS)": f["val_period"],
+                            "Purged 차단": f["purged_n"],
+                            "OOS AUC": f["roc_auc"],
+                            "기본 승률(%)": f["base_win_rate"],
+                            "AI 승률(%)": f["ai_win_rate"],
+                            "AI PF": f["ai_pf"],
+                        }
+                        for f in folds
+                    ]
+                )
+                st.dataframe(fold_df, width="stretch", hide_index=True)
+            b_dist = active_report.get("barrier_distribution") or {}
+            oos_auc_disp = float(rm.get("oos_roc_auc", 0.0))
+            gov_badge = (
+                "🟢 OOS 검증 통과 (AI 심사 35% 반영)"
+                if oos_auc_disp >= 0.52
+                else ("🟡 OOS 경계 구간 (AI 심사 20% 보조반영)" if oos_auc_disp >= 0.50 else "🛡️ OOS 가드 작동 (AUC<0.50: 참고 표시만 하고 검증 퀀트 기준 우선)")
+            )
+            st.caption(
+                f"{gov_badge} | Triple-Barrier: TP {b_dist.get('TP', 0):,} · SL {b_dist.get('SL', 0):,} · TIME {b_dist.get('TIME', 0):,} | "
+                f"승인 기준확률 **{float(active_report.get('calibrated_threshold', 0.52)) * 100:.1f}%**"
+            )
+
+    st.markdown('<div class="section-kicker">LIVE STRUCTURED AI AUDIT &amp; BROKER ADAPTERS</div>', unsafe_allow_html=True)
+    sim_col, broker_col = st.columns([1.05, 1.1], gap="medium")
     with sim_col:
-        st.subheader("🧠 AI 구조화 매매 심사 테스트")
+        st.subheader("🧠 AI 구조화 매매 심사 테스트 (ML + 검증 기준)")
         st.caption(
-            "실시간 RSI·MACD·SuperTrend·3일 스윙·ATR 손절폭·손익비(6축)를 즉시 구조화 심사합니다. "
-            "(`GEMINI_API_KEY` 등록 시 Gemini LLM 2차 심사 자동 결합)"
+            "학습된 AFML·Qlib ML 승률 + Minervini SEPA + Connors RSI(2) + Half-Kelly 비중 + 실시간 6축 퀀트를 즉시 통합 심사합니다."
         )
         market_presets = {
-            "🇺🇸 미국주식 (US)": ("NVDA", 141.8, 126.0, 174.0),
-            "🇰🇷 한국주식 (KRX)": ("삼성전자", 183900.0, 173000.0, 205000.0),
-            "🪙 코인 (UPBIT)": ("KRW-BTC", 66260000.0, 62500000.0, 74000000.0),
+            "🇺🇸 미국주식 (US)": ("NVDA", 141.8, 126.0, 174.0, 1000.0),
+            "🇰🇷 한국주식 (KRX)": ("삼성전자", 183900.0, 173000.0, 205000.0, 1000000.0),
+            "🪙 코인 (UPBIT)": ("KRW-BTC", 66260000.0, 62500000.0, 74000000.0, 1000000.0),
         }
 
         def _on_ai_market_change() -> None:
             mk = st.session_state.get("ai_sim_market", "🇺🇸 미국주식 (US)")
-            sym, p, sp, tp = market_presets.get(mk, ("NVDA", 141.8, 126.0, 174.0))
+            sym, p, sp, tp, bdg = market_presets.get(mk, ("NVDA", 141.8, 126.0, 174.0, 1000.0))
             st.session_state["ai_sim_symbol"] = sym
             st.session_state["ai_sim_price"] = p
             st.session_state["ai_sim_stop"] = sp
             st.session_state["ai_sim_target"] = tp
+            st.session_state["ai_sim_budget"] = bdg
 
         if "ai_sim_symbol" not in st.session_state:
             st.session_state["ai_sim_symbol"] = "NVDA"
             st.session_state["ai_sim_price"] = 141.8
             st.session_state["ai_sim_stop"] = 126.0
             st.session_state["ai_sim_target"] = 174.0
+            st.session_state["ai_sim_budget"] = 1000.0
 
         market_choice = st.selectbox(
             "대상 시장",
@@ -2867,15 +3076,18 @@ def _render_ai_center_tab(st: Any) -> None:
             key="ai_sim_market",
             on_change=_on_ai_market_change,
         )
-        c1, c2 = st.columns([0.9, 1.3])
+        c1, c2, c3 = st.columns([0.75, 1.15, 0.95])
         with c1:
-            sim_action = st.selectbox("매매 방향", ["BUY", "SELL"], key="ai_sim_action")
+            sim_action = st.selectbox("방향", ["BUY", "SELL"], key="ai_sim_action")
         with c2:
             sim_symbol = st.text_input(
                 "종목명 / 코드 / 티커",
                 key="ai_sim_symbol",
-                placeholder="NVDA, 삼성전자, 카카오, KRW-BTC...",
+                placeholder="NVDA, 삼성전자, KRW-BTC...",
             )
+        with c3:
+            budget_lbl = "예산 (USD)" if market_choice.startswith("🇺🇸") else "예산 (원)"
+            sim_budget = st.number_input(budget_lbl, min_value=0.0, step=100.0 if market_choice.startswith("🇺🇸") else 100000.0, key="ai_sim_budget")
 
         if st.button("📡 실시간 현재가 · 추천 손절/목표 자동 채우기", width="stretch", key="ai_autofill_btn"):
             raw_sym = str(st.session_state.get("ai_sim_symbol") or "").strip()
@@ -2915,7 +3127,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     mkt_code = "US"
             display_name = resolved["name"] if resolved else raw_sym
             code_val = resolved["code"] if resolved else raw_sym
-            with st.spinner(f"{display_name} 실시간 6축 구조화 AI 심사 중..."):
+            with st.spinner(f"{display_name} 학습 ML + 검증 기준 구조화 AI 심사 중..."):
                 live_df = None
                 if resolved is not None:
                     try:
@@ -2933,6 +3145,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     force=True,
                     ohlcv=live_df,
                     allow_local_fallback=True,
+                    budget=float(sim_budget) if sim_budget > 0 else None,
                 )
             st.session_state["ai_last_decision"] = decision
 
@@ -2944,22 +3157,79 @@ def _render_ai_center_tab(st: Any) -> None:
                 st.error(f"⛔ 거절/보류 · AI 종합 {last_dec.score}점 — {last_dec.reason}")
             det = last_dec.details or {}
             if det:
-                am1, am2, am3 = st.columns(3, gap="small")
+                am1, am2, am3, am4 = st.columns(4, gap="small")
                 am1.metric("AI 종합 점수", f"{det.get('score', last_dec.score)} / 100", det.get("decision", ""), delta_color="off", delta_arrow="off")
+                ml_wp = det.get("ml_win_prob_pct")
+                ml_di = det.get("freqai_di")
+                am2.metric(
+                    "학습 ML 승률",
+                    f"{ml_wp:.1f}%" if ml_wp is not None else "미학습",
+                    f"기준 {det.get('ml_threshold_pct', '-')}% · DI {ml_di}" if ml_wp is not None else "상단에서 학습 실행",
+                    delta_color="off",
+                    delta_arrow="off",
+                )
                 rr_v = det.get("rr_ratio")
-                am2.metric("손익비 (R:R)", f"{rr_v:.2f} : 1" if rr_v else "—", det.get("risk_grade", ""), delta_color="off", delta_arrow="off")
-                am3.metric("심사 엔진", "Gemini LLM" if "gemini" in str(last_dec.model).lower() else "자체 퀀트 AI", str(last_dec.model), delta_color="off", delta_arrow="off")
+                am3.metric("손익비 (R:R)", f"{rr_v:.2f} : 1" if rr_v else "—", det.get("risk_grade", ""), delta_color="off", delta_arrow="off")
+                ks = det.get("kelly_sizing") or {}
+                rec_w = ks.get("recommended_weight_pct")
+                rec_qty = ks.get("recommended_qty")
+                rec_amt = ks.get("recommended_amount")
+                is_usd_sim = det.get("market") == "US"
+                if rec_qty is not None and rec_amt is not None:
+                    qty_txt = f"{rec_qty}주 · ${rec_amt:,.0f}" if is_usd_sim else (f"{rec_qty:.4f}개 · ₩{rec_amt:,.0f}" if det.get("market") == "UPBIT" else f"{rec_qty}주 · ₩{rec_amt:,.0f}")
+                else:
+                    qty_txt = f"Half-Kelly {ks.get('half_kelly_pct', '-')}% · Vol x{ks.get('vol_scalar', '-')}"
+                am4.metric(
+                    "Half-Kelly 추천 비중",
+                    f"{rec_w:.1f}%" if rec_w is not None else "—",
+                    qty_txt,
+                    delta_color="off",
+                    delta_arrow="off",
+                )
                 chk = det.get("checklist") or []
                 if chk:
                     st.dataframe(
-                        pd.DataFrame(chk).rename(columns={"item": "심사 항목", "status": "판정", "points": "배점", "detail": "실시간 분석 근거"}),
+                        pd.DataFrame(chk).rename(columns={"item": "심사 항목", "status": "판정", "points": "배점/지표", "detail": "실시간 분석 근거"}),
                         width="stretch",
                         hide_index=True,
                     )
+                sepa_d = det.get("minervini_sepa") or {}
+                drivers_d = det.get("ml_top_drivers") or []
+                if sepa_d or drivers_d:
+                    with st.expander("📐 Minervini SEPA 8항목 & 학습 ML 핵심 팩터 근거", expanded=False):
+                        if sepa_d.get("checks"):
+                            st.caption(f"Minervini SEPA Trend Template: **{sepa_d.get('passed')}/{sepa_d.get('total')} ({sepa_d.get('grade')})**")
+                            st.dataframe(
+                                pd.DataFrame(
+                                    [
+                                        {"규칙": c["rule"], "통과": "✅" if c["passed"] else "⛔", "세부 수치": c["detail"]}
+                                        for c in sepa_d["checks"]
+                                    ]
+                                ),
+                                width="stretch",
+                                hide_index=True,
+                            )
+                        if drivers_d:
+                            st.caption("학습 ML(Qlib Alpha30) 현재 종목 주요 영향 팩터")
+                            st.dataframe(
+                                pd.DataFrame(
+                                    [
+                                        {
+                                            "그룹": d["group"],
+                                            "팩터": d["label_kr"],
+                                            "표준화 Z값": f"{d['z_score']:+.2f}σ",
+                                            "영향": d["effect"],
+                                        }
+                                        for d in drivers_d
+                                    ]
+                                ),
+                                width="stretch",
+                                hide_index=True,
+                            )
                 with st.expander("📋 구조화 JSON 응답 보기", expanded=False):
-                    st.json({k: v for k, v in det.items() if k != "checklist"})
+                    st.json({k: v for k, v in det.items() if k not in {"checklist", "minervini_sepa", "ml_top_drivers"}})
             if not has_gemini_key:
-                st.caption("💡 현재 자체 6축 퀀트 AI로 즉시 심사되었습니다. `.env`에 `GEMINI_API_KEY`를 넣고 `sync_env_to_aws.ps1`을 실행하면 Gemini LLM 2차 심사까지 자동 결합됩니다.")
+                st.caption("💡 현재 검증된 AFML·Qlib 학습 ML + 퀀트 기준으로 즉시 심사되었습니다. `.env`에 `GEMINI_API_KEY` 추가 시 Gemini LLM 2차 심사까지 자동 결합됩니다.")
 
     with broker_col:
         st.subheader("🔌 업비트 · 한국투자증권(KIS) 주문 어댑터 테스트")
@@ -3779,8 +4049,37 @@ def _render_streamlit_app() -> None:
         .breadth-tug-up { background: linear-gradient(90deg, #059669, #10B981); }
         .breadth-tug-flat { background: #64748B; }
         .breadth-tug-down { background: linear-gradient(90deg, #E11D48, #F43F5E); }
+        .quant-ref-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 10px;
+            margin: 6px 0 14px;
+        }
+        .quant-ref-card {
+            padding: 11px 13px;
+            border-radius: 12px;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+        }
+        .quant-ref-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            margin-bottom: 3px;
+        }
+        .quant-ref-head strong { color: #FFFFFF; font-size: .8rem; font-weight: 750; }
+        .quant-ref-head a { color: var(--accent-bright) !important; font-size: .7rem; font-weight: 700; text-decoration: none; }
+        .quant-ref-repo { color: var(--accent); font-size: .68rem; font-weight: 600; margin-bottom: 5px; }
+        .quant-ref-desc { color: var(--text-sub); font-size: .72rem; line-height: 1.42; }
+        @media (max-width: 1100px) {
+            .quant-ref-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
         @media (max-width: 960px) {
             .podium-grid { grid-template-columns: 1fr; }
+        }
+        @media (max-width: 640px) {
+            .quant-ref-grid { grid-template-columns: 1fr; }
         }
         .scan-card {
             margin-bottom: 10px;

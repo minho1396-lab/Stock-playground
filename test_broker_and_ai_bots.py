@@ -84,7 +84,7 @@ def test_structured_ai_candidate_evaluation_approves_and_rejects(monkeypatch):
     assert "점수 미달" in low_score.reason
 
 
-def test_quant_ai_structured_works_without_gemini_key(monkeypatch):
+def test_quant_ai_structured_works_without_gemini_key(monkeypatch, tmp_path):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("AI_ENABLED", "false")
     import numpy as np
@@ -111,12 +111,13 @@ def test_quant_ai_structured_works_without_gemini_key(monkeypatch):
         force=True,
         ohlcv=ohlcv,
         allow_local_fallback=True,
+        model_dir=tmp_path,
     )
     assert decision.model == "quant-ai-v2"
     assert decision.score is not None and decision.score >= 60
     assert decision.approved is True
     assert decision.details is not None
-    assert len(decision.details["checklist"]) == 6
+    assert len(decision.details["checklist"]) == 7
     assert decision.details["rr_ratio"] == pytest.approx(2.5)
 
     # Inverted stop/target must be safely rejected

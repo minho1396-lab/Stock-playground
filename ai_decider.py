@@ -98,8 +98,10 @@ def evaluate_quant_ai_structured(
     tv_score: int | None = None,
     ohlcv: Any | None = None,
     min_score: int = 60,
+    budget: float | None = None,
+    model_dir: Any | None = None,
 ) -> AIDecision:
-    """Built-in 6-axis structured Quant-AI evaluator (works immediately with live OHLCV + R:R)."""
+    """Verified Quant + Trained AFML/Qlib ML structured evaluator (works with or without Gemini)."""
     act = action.strip().upper()
     is_buy = act == "BUY"
     checklist: list[dict[str, Any]] = []
@@ -166,14 +168,28 @@ def evaluate_quant_ai_structured(
     rec_stop: float | None = None
     rec_target: float | None = None
     live_close: float | None = None
+    ml_pred: dict[str, Any] | None = None
 
     if ohlcv is not None and len(ohlcv) >= 35:
+        from quant_ml_engine import DEFAULT_MODEL_DIR, predict_symbol_ml
         from swing_3day_engine import evaluate_3day_swing
         from tv_strategies import analyze_tv_strategies, extract_numbered_trade_points
 
         tv_res = analyze_tv_strategies(ohlcv)
         _pts, assess = extract_numbered_trade_points(tv_res.enriched)
         sw_res = evaluate_3day_swing(ohlcv, market="KR" if market == "KRX" else ("US" if market == "US" else "AUTO"))
+        try:
+            ml_pred = predict_symbol_ml(
+                market=market,
+                frame=ohlcv,
+                rr_ratio=rr_ratio,
+                budget=budget,
+                entry_price=price if price > 0 else float(tv_res.close),
+                model_dir=model_dir or DEFAULT_MODEL_DIR,
+            )
+        except Exception as exc:
+            LOGGER.warning("퀀트 ML 추론 건너뜀(%s): %s", symbol, exc)
+            ml_pred = None
 
         live_close = float(tv_res.close)
         rec_stop = float(tv_res.dynamic_stop)
@@ -276,6 +292,52 @@ def evaluate_quant_ai_structured(
             "points": f"{pts_vol}/10",
             "detail": f"실효 RVOL {rvol_val:.2f}x · 3일 기대폭 ±{sw_res.expected_3d_move_pct:.1f}%",
         })
+
+        # 7. Verified Institutional Criteria (Minervini SEPA + Connors RSI-2) & Trained AFML/Qlib ML
+        if ml_pred is not None:
+            sepa = ml_pred.get("minervini_sepa") or {}
+            conn = ml_pred.get("connors_rsi2") or {}
+            sepa_passed = int(sepa.get("passed", 0))
+            sepa_total = int(sepa.get("total", 8))
+            sepa_status = "✅ 통과" if sepa_passed >= 6 else ("⚠️ 주의" if sepa_passed >= 4 else "⛔ 거절")
+            checklist.append({
+                "item": "검증 기준 (Minervini SEPA · Connors RSI2)",
+                "status": sepa_status,
+                "points": f"{sepa_passed}/{sepa_total}",
+                "detail": f"SEPA {sepa_passed}/{sepa_total} ({sepa.get('grade', '-')}) · RSI(2) {conn.get('rsi2', '-')} ({conn.get('signal', '-')})",
+            })
+
+            if ml_pred.get("model_loaded"):
+                raw_p = float(ml_pred["win_prob"])
+                eff_p = raw_p if is_buy else (1.0 - raw_p)
+                thresh = float(ml_pred.get("threshold") or 0.52)
+                di_val = float(ml_pred.get("freqai_di") or 0.0)
+                is_ood = bool(ml_pred.get("is_ood_anomaly"))
+                oos_auc_val = ml_pred.get("oos_roc_auc")
+                # AFML Out-of-Sample Model Governance Gate:
+                # Only grant full ML weight when Purged-CV OOS AUC confirms real edge.
+                if oos_auc_val is not None and float(oos_auc_val) >= 0.52:
+                    ml_weight, gov_label = 0.35, "OOS 검증 통과(35% 반영)"
+                elif oos_auc_val is not None and float(oos_auc_val) >= 0.50:
+                    ml_weight, gov_label = 0.20, "OOS 경계(20% 보조반영)"
+                else:
+                    ml_weight, gov_label = 0.0, "OOS 미달(참고 전용 · 퀀트 기준 우선)"
+                ml_score_100 = max(10, min(98, int(round(50.0 + (eff_p - thresh) * 260.0 + 18.0))))
+                if is_ood:
+                    ml_score_100 = max(15, ml_score_100 - 12)
+                if ml_weight > 0.0:
+                    total_score = int(round((1.0 - ml_weight) * total_score + ml_weight * ml_score_100))
+                ml_st = "⚠️ 참고" if ml_weight == 0.0 else ("⚠️ 주의" if is_ood else ("✅ 통과" if eff_p >= thresh else "⛔ 거절"))
+                di_label = f"이상치(DI {di_val:.2f})" if is_ood else f"정상(DI {di_val:.2f})"
+                checklist.append({
+                    "item": "학습 ML 메타승률 (AFML · Qlib)",
+                    "status": ml_st,
+                    "points": f"{eff_p * 100:.1f}%",
+                    "detail": (
+                        f"예측 {eff_p * 100:.1f}% (기준 {thresh * 100:.1f}%) · "
+                        f"OOS AUC {oos_auc_val or '-'} · {gov_label} · FreqAI {di_label}"
+                    ),
+                })
     else:
         # Pure price/level structured check when OHLCV unavailable
         base_extra = int(round((tv_score or 60) * 0.55))
@@ -293,17 +355,27 @@ def evaluate_quant_ai_structured(
     approved = (not invalid_levels) and (rr_ratio is None or rr_ratio >= 1.15) and total_score >= min_score
     risk_grade = "LOW (안정)" if (total_score >= 75 and not invalid_levels) else ("MEDIUM (보통)" if total_score >= 55 else "HIGH (주의)")
 
+    ml_loaded = bool(ml_pred and ml_pred.get("model_loaded"))
+    engine_code = "quant-ml-v3" if ml_loaded else "quant-ai-v2"
+    engine_label = (
+        "quant-ml-v3 (AFML Purged-CV + Qlib Alpha30 + 6축 퀀트)"
+        if ml_loaded
+        else "quant-ai-v2 (실시간 6축 퀀트 · SEPA/Connors)"
+    )
+
     if invalid_levels:
         summary = "손절가·목표가 가격 구조 오류로 진입 거절"
     elif approved:
-        summary = f"{act} 승인 · 손익비 {rr_ratio or '-'} / RSI {rsi14_val or '-'} / {st_dir_label}"
+        ml_part = f" / ML승률 {ml_pred['win_prob_pct']:.1f}%" if ml_loaded else ""
+        summary = f"{act} 승인 · 손익비 {rr_ratio or '-'}{ml_part} / RSI {rsi14_val or '-'} / {st_dir_label}"
     elif rr_ratio is not None and rr_ratio < 1.15:
         summary = f"손익비 부족({rr_ratio:.2f}:1 < 1.2:1)으로 안전 보류"
     else:
-        summary = f"종합 점수 미달({total_score}<{min_score}) · {st_dir_label} / MACD {macd_state}"
+        ml_part = f" · ML승률 {ml_pred['win_prob_pct']:.1f}%" if ml_loaded else ""
+        summary = f"종합 점수 미달({total_score}<{min_score}){ml_part} · {st_dir_label} / MACD {macd_state}"
 
-    details = {
-        "engine": "quant-ai-v2 (실시간 6축 구조화 심사)",
+    details: dict[str, Any] = {
+        "engine": engine_label,
         "decision": "APPROVE" if approved else "REJECT",
         "score": total_score,
         "min_score": min_score,
@@ -325,6 +397,17 @@ def evaluate_quant_ai_structured(
         "buy_suitability": buy_suitability,
         "recommended_stop": rec_stop,
         "recommended_target": rec_target,
+        "ml_model_loaded": ml_loaded,
+        "ml_win_prob_pct": ml_pred.get("win_prob_pct") if ml_pred else None,
+        "ml_threshold_pct": ml_pred.get("threshold_pct") if ml_pred else None,
+        "ml_oos_auc": ml_pred.get("oos_roc_auc") if ml_pred else None,
+        "ml_trained_at": ml_pred.get("trained_at") if ml_pred else None,
+        "freqai_di": ml_pred.get("freqai_di") if ml_pred else None,
+        "is_ood_anomaly": ml_pred.get("is_ood_anomaly", False) if ml_pred else False,
+        "ml_top_drivers": ml_pred.get("top_drivers", []) if ml_pred else [],
+        "minervini_sepa": ml_pred.get("minervini_sepa") if ml_pred else None,
+        "connors_rsi2": ml_pred.get("connors_rsi2") if ml_pred else None,
+        "kelly_sizing": ml_pred.get("kelly_sizing") if ml_pred else None,
         "summary": summary,
         "checklist": checklist,
     }
@@ -332,7 +415,7 @@ def evaluate_quant_ai_structured(
         approved=approved,
         score=total_score,
         reason=summary,
-        model="quant-ai-v2",
+        model=engine_code,
         skipped=False,
         details=details,
     )
@@ -353,8 +436,10 @@ async def evaluate_trade_candidate(
     force: bool = False,
     ohlcv: Any | None = None,
     allow_local_fallback: bool = False,
+    budget: float | None = None,
+    model_dir: Any | None = None,
 ) -> AIDecision:
-    """Ask Gemini (or built-in Quant-AI fallback when requested) to score & approve/reject a trade."""
+    """Ask Gemini (or built-in Quant-AI/ML fallback when requested) to score & approve/reject a trade."""
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
     if not force and not is_ai_enabled():
         return AIDecision(
@@ -378,6 +463,8 @@ async def evaluate_trade_candidate(
             tv_score=tv_score,
             ohlcv=ohlcv,
             min_score=min_score,
+            budget=budget,
+            model_dir=model_dir,
         )
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -400,8 +487,12 @@ async def evaluate_trade_candidate(
     quant_ctx = extra_context or "none"
     if quant_decision and quant_decision.details:
         d = quant_decision.details
+        sepa_d = d.get("minervini_sepa") or {}
+        kelly_d = d.get("kelly_sizing") or {}
         quant_ctx = (
-            f"quant_ai={d['score']}/100, rsi14={d.get('rsi14')}, macd={d.get('macd_state')}, "
+            f"quant_ai={d['score']}/100, ml_win_prob={d.get('ml_win_prob_pct')}%, "
+            f"sepa={sepa_d.get('passed')}/{sepa_d.get('total')}, half_kelly_weight={kelly_d.get('recommended_weight_pct')}%, "
+            f"rsi14={d.get('rsi14')}, macd={d.get('macd_state')}, "
             f"supertrend={d.get('supertrend')}, swing_3d={d.get('swing_3d_score')}; {quant_ctx}"
         )
 
