@@ -22,6 +22,7 @@ class AIDecision:
     reason: str
     model: str
     skipped: bool = False
+    details: dict[str, Any] | None = None
 
 
 def is_ai_enabled() -> bool:
@@ -85,6 +86,258 @@ async def should_execute(action: str, symbol: str, price: float | None) -> tuple
         return content == "APPROVE", f"Gemini returned {content}"
 
 
+def evaluate_quant_ai_structured(
+    *,
+    market: str,
+    action: str,
+    symbol: str,
+    name: str,
+    price: float,
+    stop_price: float | None = None,
+    target_price: float | None = None,
+    tv_score: int | None = None,
+    ohlcv: Any | None = None,
+    min_score: int = 60,
+) -> AIDecision:
+    """Built-in 6-axis structured Quant-AI evaluator (works immediately with live OHLCV + R:R)."""
+    act = action.strip().upper()
+    is_buy = act == "BUY"
+    checklist: list[dict[str, Any]] = []
+    total_score = 0
+    invalid_levels = False
+
+    # 1. Price & Risk/Reward Structure Audit (25 pts)
+    rr_ratio: float | None = None
+    stop_pct: float | None = None
+    target_pct: float | None = None
+    if price <= 0:
+        invalid_levels = True
+        checklist.append({"item": "손익비 · 가격 구조", "status": "⛔ 거절", "points": "0/25", "detail": "현재가가 0 이하로 유효하지 않습니다."})
+    elif stop_price and target_price and stop_price > 0 and target_price > 0:
+        if is_buy:
+            risk = price - stop_price
+            reward = target_price - price
+        else:
+            risk = stop_price - price
+            reward = price - target_price
+        if risk <= 0 or reward <= 0:
+            invalid_levels = True
+            checklist.append({
+                "item": "손익비 · 가격 구조",
+                "status": "⛔ 거절",
+                "points": "0/25",
+                "detail": "매수 기준 손절가 < 현재가 < 목표가(매도는 반대) 구조가 맞지 않습니다.",
+            })
+        else:
+            rr_ratio = round(reward / risk, 2)
+            stop_pct = round((stop_price / price - 1.0) * 100.0, 2)
+            target_pct = round((target_price / price - 1.0) * 100.0, 2)
+            if rr_ratio >= 2.0:
+                pts_rr, st_rr = 25, "✅ 통과"
+            elif rr_ratio >= 1.5:
+                pts_rr, st_rr = 21, "✅ 통과"
+            elif rr_ratio >= 1.2:
+                pts_rr, st_rr = 14, "⚠️ 주의"
+            else:
+                pts_rr, st_rr = 5, "⛔ 거절"
+            total_score += pts_rr
+            checklist.append({
+                "item": "손익비 · 가격 구조",
+                "status": st_rr,
+                "points": f"{pts_rr}/25",
+                "detail": f"손익비 {rr_ratio:.2f}:1 · 손절 {stop_pct:+.2f}% / 목표 {target_pct:+.2f}%",
+            })
+    else:
+        total_score += 12
+        checklist.append({
+            "item": "손익비 · 가격 구조",
+            "status": "⚠️ 주의",
+            "points": "12/25",
+            "detail": "손절가/목표가 미입력 — 동적 손절·목표 설정을 권장합니다.",
+        })
+
+    # Live technical / swing axes (75 pts total)
+    rsi14_val: float | None = None
+    macd_state = "미조회"
+    st_dir_label = "미조회"
+    swing_score: int | None = None
+    confluence_score: int | None = tv_score
+    buy_suitability: int | None = None
+    rec_stop: float | None = None
+    rec_target: float | None = None
+    live_close: float | None = None
+
+    if ohlcv is not None and len(ohlcv) >= 35:
+        from swing_3day_engine import evaluate_3day_swing
+        from tv_strategies import analyze_tv_strategies, extract_numbered_trade_points
+
+        tv_res = analyze_tv_strategies(ohlcv)
+        _pts, assess = extract_numbered_trade_points(tv_res.enriched)
+        sw_res = evaluate_3day_swing(ohlcv, market="KR" if market == "KRX" else ("US" if market == "US" else "AUTO"))
+
+        live_close = float(tv_res.close)
+        rec_stop = float(tv_res.dynamic_stop)
+        rec_target = float(tv_res.dynamic_target)
+        rsi14_val = float(assess["rsi14"])
+        macd_state = str(assess["macd_state"])
+        st_bull = tv_res.supertrend_direction == 1
+        st_dir_label = "상승 추세" if st_bull else "하락 추세"
+        swing_score = int(sw_res.score)
+        confluence_score = int(tv_res.confluence_score)
+        buy_suitability = int(assess["buy_score"])
+        last_bar = tv_res.enriched.iloc[-1]
+        atr14 = float(last_bar["atr14"]) if last_bar["atr14"] == last_bar["atr14"] and last_bar["atr14"] > 0 else live_close * 0.02
+        above_vwap = live_close > float(last_bar["vwap20"])
+        ema_bull = bool(float(last_bar["ema21"]) >= float(last_bar["ema55"]))
+        rvol_val = float(sw_res.rvol)
+
+        # 2. RSI & MACD Momentum (20 pts)
+        if is_buy:
+            pts_mom = 0
+            if 32.0 <= rsi14_val <= 65.0:
+                pts_mom += 10
+            elif rsi14_val < 32.0:
+                pts_mom += 8
+            elif rsi14_val <= 72.0:
+                pts_mom += 5
+            if macd_state in {"골든크로스", "상승 가속", "반등 전환"}:
+                pts_mom += 10
+            elif macd_state == "중립":
+                pts_mom += 5
+        else:
+            pts_mom = 0
+            if rsi14_val >= 65.0:
+                pts_mom += 10
+            elif rsi14_val >= 52.0:
+                pts_mom += 6
+            if macd_state in {"데드크로스", "하락 가속", "둔화"}:
+                pts_mom += 10
+            elif macd_state == "중립":
+                pts_mom += 5
+        total_score += pts_mom
+        checklist.append({
+            "item": "RSI · MACD 모멘텀",
+            "status": "✅ 통과" if pts_mom >= 14 else ("⚠️ 주의" if pts_mom >= 8 else "⛔ 거절"),
+            "points": f"{pts_mom}/20",
+            "detail": f"RSI(14) {rsi14_val:.1f} · MACD {macd_state}",
+        })
+
+        # 3. Trend Alignment: SuperTrend + VWAP + EMA (20 pts)
+        if is_buy:
+            pts_trend = (9 if st_bull else 2) + (6 if above_vwap else 1) + (5 if ema_bull else 1)
+        else:
+            pts_trend = (9 if not st_bull else 2) + (6 if not above_vwap else 1) + (5 if not ema_bull else 1)
+        total_score += pts_trend
+        checklist.append({
+            "item": "추세 정렬 (SuperTrend·VWAP·EMA)",
+            "status": "✅ 통과" if pts_trend >= 14 else ("⚠️ 주의" if pts_trend >= 8 else "⛔ 거절"),
+            "points": f"{pts_trend}/20",
+            "detail": f"SuperTrend {st_dir_label} · VWAP {'상회' if above_vwap else '하회'} · EMA {'정배열' if ema_bull else '역배열'}",
+        })
+
+        # 4. 3-Day Swing & Confluence Suitability (15 pts)
+        ref_score = (
+            int(round(0.5 * swing_score + 0.5 * confluence_score))
+            if is_buy
+            else int(assess["sell_score"])
+        )
+        pts_sw = min(15, max(2, int(round(ref_score * 0.15))))
+        total_score += pts_sw
+        checklist.append({
+            "item": "3일 스윙 · 컨플루언스",
+            "status": "✅ 통과" if pts_sw >= 10 else ("⚠️ 주의" if pts_sw >= 6 else "⛔ 거절"),
+            "points": f"{pts_sw}/15",
+            "detail": f"3일 스윙 {swing_score}점 ({sw_res.setup_type}) · 컨플루언스 {confluence_score}점",
+        })
+
+        # 5. Volatility / ATR Stop Sanity (10 pts)
+        if stop_price and stop_price > 0 and price > 0:
+            stop_atr = abs(price - stop_price) / max(atr14, 1e-9)
+            if 0.8 <= stop_atr <= 3.0:
+                pts_atr, st_atr = 10, "✅ 통과"
+                atr_msg = f"손절폭 {stop_atr:.2f} ATR (변동성 대비 적정)"
+            elif 0.5 <= stop_atr <= 4.0:
+                pts_atr, st_atr = 6, "⚠️ 주의"
+                atr_msg = f"손절폭 {stop_atr:.2f} ATR ({'다소 타이트' if stop_atr < 0.8 else '다소 넓음'})"
+            else:
+                pts_atr, st_atr = 2, "⛔ 거절"
+                atr_msg = f"손절폭 {stop_atr:.2f} ATR ({'노이즈 손절 위험' if stop_atr < 0.5 else '과도한 손실폭'})"
+        else:
+            pts_atr, st_atr, atr_msg = 6, "⚠️ 주의", f"ATR(14) {atr14:,.2f} 기준 손절 설정 권장"
+        total_score += pts_atr
+        checklist.append({"item": "변동성 대비 손절 적정성", "status": st_atr, "points": f"{pts_atr}/10", "detail": atr_msg})
+
+        # 6. Volume / RVOL Confirmation (10 pts)
+        pts_vol = 10 if rvol_val >= 1.2 else (7 if rvol_val >= 0.75 else 4)
+        total_score += pts_vol
+        checklist.append({
+            "item": "거래량 · 수급 활력 (RVOL)",
+            "status": "✅ 통과" if pts_vol >= 7 else "⚠️ 주의",
+            "points": f"{pts_vol}/10",
+            "detail": f"실효 RVOL {rvol_val:.2f}x · 3일 기대폭 ±{sw_res.expected_3d_move_pct:.1f}%",
+        })
+    else:
+        # Pure price/level structured check when OHLCV unavailable
+        base_extra = int(round((tv_score or 60) * 0.55))
+        total_score = min(100, total_score + base_extra)
+        checklist.append({
+            "item": "실시간 차트 데이터",
+            "status": "⚠️ 주의",
+            "points": f"{base_extra}/75",
+            "detail": "실시간 봉 조회 불가 — 입력 가격·손익비 기준 구조화 평가",
+        })
+
+    if invalid_levels:
+        total_score = min(total_score, 25)
+    total_score = max(0, min(100, int(total_score)))
+    approved = (not invalid_levels) and (rr_ratio is None or rr_ratio >= 1.15) and total_score >= min_score
+    risk_grade = "LOW (안정)" if (total_score >= 75 and not invalid_levels) else ("MEDIUM (보통)" if total_score >= 55 else "HIGH (주의)")
+
+    if invalid_levels:
+        summary = "손절가·목표가 가격 구조 오류로 진입 거절"
+    elif approved:
+        summary = f"{act} 승인 · 손익비 {rr_ratio or '-'} / RSI {rsi14_val or '-'} / {st_dir_label}"
+    elif rr_ratio is not None and rr_ratio < 1.15:
+        summary = f"손익비 부족({rr_ratio:.2f}:1 < 1.2:1)으로 안전 보류"
+    else:
+        summary = f"종합 점수 미달({total_score}<{min_score}) · {st_dir_label} / MACD {macd_state}"
+
+    details = {
+        "engine": "quant-ai-v2 (실시간 6축 구조화 심사)",
+        "decision": "APPROVE" if approved else "REJECT",
+        "score": total_score,
+        "min_score": min_score,
+        "risk_grade": risk_grade,
+        "market": market,
+        "action": act,
+        "symbol": symbol,
+        "name": name,
+        "input_price": price,
+        "live_price": live_close,
+        "rr_ratio": rr_ratio,
+        "stop_pct": stop_pct,
+        "target_pct": target_pct,
+        "rsi14": rsi14_val,
+        "macd_state": macd_state,
+        "supertrend": st_dir_label,
+        "swing_3d_score": swing_score,
+        "confluence_score": confluence_score,
+        "buy_suitability": buy_suitability,
+        "recommended_stop": rec_stop,
+        "recommended_target": rec_target,
+        "summary": summary,
+        "checklist": checklist,
+    }
+    return AIDecision(
+        approved=approved,
+        score=total_score,
+        reason=summary,
+        model="quant-ai-v2",
+        skipped=False,
+        details=details,
+    )
+
+
 async def evaluate_trade_candidate(
     *,
     market: str,
@@ -98,8 +351,10 @@ async def evaluate_trade_candidate(
     extra_context: str = "",
     min_score: int = 60,
     force: bool = False,
+    ohlcv: Any | None = None,
+    allow_local_fallback: bool = False,
 ) -> AIDecision:
-    """Ask Gemini to score (0-100) and approve/reject a candidate trade with a concise Korean reason."""
+    """Ask Gemini (or built-in Quant-AI fallback when requested) to score & approve/reject a trade."""
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
     if not force and not is_ai_enabled():
         return AIDecision(
@@ -110,8 +365,25 @@ async def evaluate_trade_candidate(
             skipped=True,
         )
 
+    quant_decision: AIDecision | None = None
+    if ohlcv is not None or allow_local_fallback or (force and not os.getenv("GEMINI_API_KEY", "").strip()):
+        quant_decision = evaluate_quant_ai_structured(
+            market=market,
+            action=action,
+            symbol=symbol,
+            name=name,
+            price=price,
+            stop_price=stop_price,
+            target_price=target_price,
+            tv_score=tv_score,
+            ohlcv=ohlcv,
+            min_score=min_score,
+        )
+
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
+        if quant_decision is not None:
+            return quant_decision
         return AIDecision(
             approved=False,
             score=0,
@@ -125,6 +397,14 @@ async def evaluate_trade_candidate(
         rr = (target_price - price) / max(price - stop_price, 1e-9)
         rr_text = f"{rr:.2f}:1"
 
+    quant_ctx = extra_context or "none"
+    if quant_decision and quant_decision.details:
+        d = quant_decision.details
+        quant_ctx = (
+            f"quant_ai={d['score']}/100, rsi14={d.get('rsi14')}, macd={d.get('macd_state')}, "
+            f"supertrend={d.get('supertrend')}, swing_3d={d.get('swing_3d_score')}; {quant_ctx}"
+        )
+
     prompt = (
         "You are a strict quantitative risk-control filter for a short-term swing trading bot. "
         "Evaluate the trade setup and respond ONLY with a valid JSON object matching: "
@@ -132,20 +412,31 @@ async def evaluate_trade_candidate(
         "Reject if risk/reward is poor (<1.2:1), price/levels look invalid, or setup quality is weak. "
         f"market={market}; action={action}; symbol={symbol}; name={name}; "
         f"price={price}; stop={stop_price}; target={target_price}; risk_reward={rr_text}; "
-        f"quant_score={tv_score}; context={extra_context or 'none'}."
+        f"quant_score={tv_score}; context={quant_ctx}."
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     try:
-        async with httpx.AsyncClient(timeout=18.0) as client:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            gen_cfg: dict[str, Any] = {
+                "temperature": 0.1,
+                "maxOutputTokens": 512,
+                "responseMimeType": "application/json",
+            }
+            if "2.5" in model:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             response = await client.post(
                 url,
                 headers={"x-goog-api-key": api_key},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 160},
-                },
+                json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
             )
+            if getattr(response, "status_code", 200) == 400 and "thinkingConfig" in gen_cfg:
+                gen_cfg.pop("thinkingConfig", None)
+                response = await client.post(
+                    url,
+                    headers={"x-goog-api-key": api_key},
+                    json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
+                )
             response.raise_for_status()
             candidates = response.json().get("candidates", [])
             if not candidates:
@@ -164,15 +455,36 @@ async def evaluate_trade_candidate(
             approved = decision_str == "APPROVE" and score_val >= min_score
             if decision_str == "APPROVE" and score_val < min_score:
                 reason_str = f"점수 미달({score_val}<{min_score}): {reason_str}"
+            merged_details = dict(quant_decision.details) if (quant_decision and quant_decision.details) else {}
+            merged_details.update(
+                {
+                    "engine": f"{model} (Gemini LLM + 실시간 퀀트)",
+                    "decision": "APPROVE" if approved else "REJECT",
+                    "score": score_val,
+                    "summary": reason_str,
+                }
+            )
             return AIDecision(
                 approved=approved,
                 score=score_val,
                 reason=reason_str,
                 model=model,
                 skipped=False,
+                details=merged_details,
             )
     except Exception as exc:
         LOGGER.warning("Gemini 매매 후보 심사 실패(%s): %s", symbol, exc)
+        if allow_local_fallback and quant_decision is not None:
+            fallback_details = dict(quant_decision.details or {})
+            fallback_details["gemini_note"] = f"Gemini 호출 오류({type(exc).__name__})로 자체 퀀트 AI로 대체 심사"
+            return AIDecision(
+                approved=quant_decision.approved,
+                score=quant_decision.score,
+                reason=f"{quant_decision.reason} (자체 퀀트 AI 대체)",
+                model="quant-ai-v2",
+                skipped=False,
+                details=fallback_details,
+            )
         return AIDecision(
             approved=False,
             score=0,

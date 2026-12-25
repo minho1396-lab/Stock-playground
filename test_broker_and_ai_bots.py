@@ -84,6 +84,56 @@ def test_structured_ai_candidate_evaluation_approves_and_rejects(monkeypatch):
     assert "점수 미달" in low_score.reason
 
 
+def test_quant_ai_structured_works_without_gemini_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("AI_ENABLED", "false")
+    import numpy as np
+
+    dates = pd.bdate_range(end="2026-12-23", periods=80)
+    closes = np.linspace(100.0, 145.0, 80)
+    opens = closes - 0.5
+    highs = closes + 1.0
+    lows = opens - 1.0
+    vols = np.full(80, 1_500_000.0)
+    ohlcv = pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows, "close": closes, "volume": vols},
+        index=dates,
+    )
+
+    decision = ai_decider.evaluate_trade_candidate_sync(
+        market="US",
+        action="BUY",
+        symbol="NVDA",
+        name="엔비디아",
+        price=145.0,
+        stop_price=139.0,
+        target_price=160.0,
+        force=True,
+        ohlcv=ohlcv,
+        allow_local_fallback=True,
+    )
+    assert decision.model == "quant-ai-v2"
+    assert decision.score is not None and decision.score >= 60
+    assert decision.approved is True
+    assert decision.details is not None
+    assert len(decision.details["checklist"]) == 6
+    assert decision.details["rr_ratio"] == pytest.approx(2.5)
+
+    # Inverted stop/target must be safely rejected
+    bad = ai_decider.evaluate_quant_ai_structured(
+        market="US",
+        action="BUY",
+        symbol="NVDA",
+        name="엔비디아",
+        price=145.0,
+        stop_price=155.0,
+        target_price=130.0,
+        ohlcv=ohlcv,
+    )
+    assert bad.approved is False
+    assert bad.score <= 25
+
+
 def test_ai_pre_buy_filter_blocks_and_logs_across_all_three_bots(tmp_path):
     approve_fn = lambda **kwargs: ai_decider.AIDecision(True, 85, "AI 승인", "gemini-2.5-flash")
     reject_fn = lambda **kwargs: ai_decider.AIDecision(False, 32, "변동성 과다 거절", "gemini-2.5-flash")

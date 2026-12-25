@@ -2806,9 +2806,9 @@ def _render_ai_center_tab(st: Any) -> None:
 
     diag = st.columns(4, gap="small")
     diag[0].metric(
-        "Gemini AI 봇 필터",
-        "가동 중" if (ai_enabled and has_gemini_key) else ("키 연결됨(OFF)" if has_gemini_key else "키 미설정"),
-        gemini_model,
+        "AI 매매 심사 엔진",
+        "Gemini 가동 중" if (ai_enabled and has_gemini_key) else ("Gemini 키 연결" if has_gemini_key else "자체 퀀트 AI 가동"),
+        gemini_model if has_gemini_key else "quant-ai-v2 · Gemini 키 추가 시 연동",
         delta_color="off",
         delta_arrow="off",
     )
@@ -2836,52 +2836,130 @@ def _render_ai_center_tab(st: Any) -> None:
 
     sim_col, broker_col = st.columns([1.0, 1.15], gap="medium")
     with sim_col:
-        st.subheader("🧠 Gemini AI 구조화 매매 심사 테스트")
-        st.caption("3개 봇 매수 직전에 실행되는 `evaluate_trade_candidate()`(0~100점 + 사유)를 직접 테스트합니다.")
+        st.subheader("🧠 AI 구조화 매매 심사 테스트")
+        st.caption(
+            "실시간 RSI·MACD·SuperTrend·3일 스윙·ATR 손절폭·손익비(6축)를 즉시 구조화 심사합니다. "
+            "(`GEMINI_API_KEY` 등록 시 Gemini LLM 2차 심사 자동 결합)"
+        )
+        market_presets = {
+            "🇺🇸 미국주식 (US)": ("NVDA", 141.8, 126.0, 174.0),
+            "🇰🇷 한국주식 (KRX)": ("삼성전자", 183900.0, 173000.0, 205000.0),
+            "🪙 코인 (UPBIT)": ("KRW-BTC", 66260000.0, 62500000.0, 74000000.0),
+        }
+
+        def _on_ai_market_change() -> None:
+            mk = st.session_state.get("ai_sim_market", "🇺🇸 미국주식 (US)")
+            sym, p, sp, tp = market_presets.get(mk, ("NVDA", 141.8, 126.0, 174.0))
+            st.session_state["ai_sim_symbol"] = sym
+            st.session_state["ai_sim_price"] = p
+            st.session_state["ai_sim_stop"] = sp
+            st.session_state["ai_sim_target"] = tp
+
+        if "ai_sim_symbol" not in st.session_state:
+            st.session_state["ai_sim_symbol"] = "NVDA"
+            st.session_state["ai_sim_price"] = 141.8
+            st.session_state["ai_sim_stop"] = 126.0
+            st.session_state["ai_sim_target"] = 174.0
+
         market_choice = st.selectbox(
             "대상 시장",
-            ["🇺🇸 미국주식 (US)", "🇰🇷 한국주식 (KRX)", "🪙 코인 (UPBIT)"],
+            list(market_presets.keys()),
             key="ai_sim_market",
+            on_change=_on_ai_market_change,
         )
-        default_symbol = (
-            "NVDA"
-            if market_choice.startswith("🇺🇸")
-            else "005930"
-            if market_choice.startswith("🇰🇷")
-            else "KRW-BTC"
-        )
-        c1, c2 = st.columns(2)
+        c1, c2 = st.columns([0.9, 1.3])
         with c1:
             sim_action = st.selectbox("매매 방향", ["BUY", "SELL"], key="ai_sim_action")
         with c2:
-            sim_symbol = st.text_input("종목코드 / 티커", value=default_symbol, key="ai_sim_symbol")
+            sim_symbol = st.text_input(
+                "종목명 / 코드 / 티커",
+                key="ai_sim_symbol",
+                placeholder="NVDA, 삼성전자, 카카오, KRW-BTC...",
+            )
+
+        if st.button("📡 실시간 현재가 · 추천 손절/목표 자동 채우기", width="stretch", key="ai_autofill_btn"):
+            raw_sym = str(st.session_state.get("ai_sim_symbol") or "").strip()
+            resolved = _resolve_symbol_query(raw_sym)
+            if resolved is None:
+                st.warning(f"'{raw_sym}' 종목을 찾지 못했습니다. 정확한 종목명 또는 티커를 입력해 주세요.")
+            else:
+                try:
+                    with st.spinner(f"{resolved['name']}({resolved['code']}) 실시간 시세 및 동적 손절/목표 계산 중..."):
+                        df_auto = fetch_live_ohlcv(resolved["data"], "일봉")
+                        tv_auto = analyze_tv_strategies(df_auto)
+                    st.session_state["ai_sim_price"] = round(float(tv_auto.close), 2)
+                    st.session_state["ai_sim_stop"] = round(float(tv_auto.dynamic_stop), 2)
+                    st.session_state["ai_sim_target"] = round(float(tv_auto.dynamic_target), 2)
+                    st.rerun()
+                except Exception as exc:
+                    st.warning(f"실시간 시세 자동 채우기에 실패했습니다: {exc}")
+
         p1, p2, p3 = st.columns(3)
         with p1:
-            sim_price = st.number_input("현재가", min_value=0.0, value=140.0, step=1.0, key="ai_sim_price")
+            sim_price = st.number_input("현재가", min_value=0.0, step=1.0, key="ai_sim_price")
         with p2:
-            sim_stop = st.number_input("손절가", min_value=0.0, value=133.0, step=1.0, key="ai_sim_stop")
+            sim_stop = st.number_input("손절가", min_value=0.0, step=1.0, key="ai_sim_stop")
         with p3:
-            sim_target = st.number_input("목표가", min_value=0.0, value=154.0, step=1.0, key="ai_sim_target")
-        if st.button("🧠 AI 구조화 심사 실행 (Gemini)", type="primary", width="stretch", key="run_ai_sim"):
-            if not has_gemini_key:
-                st.warning("`.env`에 `GEMINI_API_KEY`와 `AI_ENABLED=true`를 설정하면 3개 봇과 시뮬레이터에서 Gemini 심사가 바로 동작합니다.")
-            else:
-                with st.spinner("Gemini AI 매수 타당성 및 손익비 심사 중..."):
-                    mkt_code = "US" if market_choice.startswith("🇺🇸") else ("KRX" if market_choice.startswith("🇰🇷") else "UPBIT")
-                    decision = evaluate_trade_candidate_sync(
-                        market=mkt_code,
-                        action=sim_action,
-                        symbol=sim_symbol.strip(),
-                        name=sim_symbol.strip(),
-                        price=float(sim_price),
-                        stop_price=float(sim_stop) if sim_stop > 0 else None,
-                        target_price=float(sim_target) if sim_target > 0 else None,
-                        force=True,
-                    )
-                if decision.approved:
-                    st.success(f"✅ 승인됨 · AI 점수 {decision.score}점 — {decision.reason}")
+            sim_target = st.number_input("목표가", min_value=0.0, step=1.0, key="ai_sim_target")
+
+        if st.button("🧠 AI 구조화 심사 실행", type="primary", width="stretch", key="run_ai_sim"):
+            raw_sym = sim_symbol.strip()
+            resolved = _resolve_symbol_query(raw_sym)
+            mkt_code = "US" if market_choice.startswith("🇺🇸") else ("KRX" if market_choice.startswith("🇰🇷") else "UPBIT")
+            if resolved is not None:
+                if resolved["tv"].startswith("KRX:"):
+                    mkt_code = "KRX"
+                elif resolved["data"].startswith("KRW-"):
+                    mkt_code = "UPBIT"
                 else:
-                    st.error(f"⛔ 거절됨 · AI 점수 {decision.score}점 — {decision.reason}")
+                    mkt_code = "US"
+            display_name = resolved["name"] if resolved else raw_sym
+            code_val = resolved["code"] if resolved else raw_sym
+            with st.spinner(f"{display_name} 실시간 6축 구조화 AI 심사 중..."):
+                live_df = None
+                if resolved is not None:
+                    try:
+                        live_df = fetch_live_ohlcv(resolved["data"], "일봉")
+                    except Exception:
+                        live_df = None
+                decision = evaluate_trade_candidate_sync(
+                    market=mkt_code,
+                    action=sim_action,
+                    symbol=code_val,
+                    name=display_name,
+                    price=float(sim_price),
+                    stop_price=float(sim_stop) if sim_stop > 0 else None,
+                    target_price=float(sim_target) if sim_target > 0 else None,
+                    force=True,
+                    ohlcv=live_df,
+                    allow_local_fallback=True,
+                )
+            st.session_state["ai_last_decision"] = decision
+
+        last_dec = st.session_state.get("ai_last_decision")
+        if last_dec is not None:
+            if last_dec.approved:
+                st.success(f"✅ 승인됨 · AI 종합 {last_dec.score}점 — {last_dec.reason}")
+            else:
+                st.error(f"⛔ 거절/보류 · AI 종합 {last_dec.score}점 — {last_dec.reason}")
+            det = last_dec.details or {}
+            if det:
+                am1, am2, am3 = st.columns(3, gap="small")
+                am1.metric("AI 종합 점수", f"{det.get('score', last_dec.score)} / 100", det.get("decision", ""), delta_color="off", delta_arrow="off")
+                rr_v = det.get("rr_ratio")
+                am2.metric("손익비 (R:R)", f"{rr_v:.2f} : 1" if rr_v else "—", det.get("risk_grade", ""), delta_color="off", delta_arrow="off")
+                am3.metric("심사 엔진", "Gemini LLM" if "gemini" in str(last_dec.model).lower() else "자체 퀀트 AI", str(last_dec.model), delta_color="off", delta_arrow="off")
+                chk = det.get("checklist") or []
+                if chk:
+                    st.dataframe(
+                        pd.DataFrame(chk).rename(columns={"item": "심사 항목", "status": "판정", "points": "배점", "detail": "실시간 분석 근거"}),
+                        width="stretch",
+                        hide_index=True,
+                    )
+                with st.expander("📋 구조화 JSON 응답 보기", expanded=False):
+                    st.json({k: v for k, v in det.items() if k != "checklist"})
+            if not has_gemini_key:
+                st.caption("💡 현재 자체 6축 퀀트 AI로 즉시 심사되었습니다. `.env`에 `GEMINI_API_KEY`를 넣고 `sync_env_to_aws.ps1`을 실행하면 Gemini LLM 2차 심사까지 자동 결합됩니다.")
 
     with broker_col:
         st.subheader("🔌 업비트 · 한국투자증권(KIS) 주문 어댑터 테스트")
