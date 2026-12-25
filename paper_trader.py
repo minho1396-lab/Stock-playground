@@ -270,24 +270,27 @@ def update_account(
                 notional = close_price * shares
                 buy_fee = notional * BUY_FEE_RATE
                 name = str(candidate.get("종목명", ticker))
-                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(
-                    market="KRX",
-                    action="BUY",
-                    symbol=ticker,
-                    name=name,
-                    price=close_price,
-                    stop_price=stop_price,
-                    target_price=target_price,
-                    tv_score=(
+                ai_kwargs: dict[str, Any] = {
+                    "market": "KRX",
+                    "action": "BUY",
+                    "symbol": ticker,
+                    "name": name,
+                    "price": close_price,
+                    "stop_price": stop_price,
+                    "target_price": target_price,
+                    "tv_score": (
                         int(candidate["3일 점수"])
                         if "3일 점수" in candidate and pd.notna(candidate["3일 점수"])
                         else None
                     ),
-                    extra_context=(
+                    "extra_context": (
                         f"외인={candidate.get('외인(억)', 0)}억, "
                         f"기관={candidate.get('기관(억)', 0)}억, RSI={candidate.get('RSI14', '')}"
                     ),
-                )
+                }
+                if ai_evaluator is None:
+                    ai_kwargs["allow_local_fallback"] = True
+                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
                 if not ai_check.skipped:
                     account.setdefault("ai_decisions", []).append(
                         {
@@ -317,6 +320,12 @@ def update_account(
                     "target_price": target_price,
                     "current_price": close_price,
                 }
+                if candidate.get("SEPA"):
+                    holding_record["sepa_score"] = str(candidate["SEPA"])
+                if candidate.get("ML 승률(%)") is not None and pd.notna(candidate.get("ML 승률(%)")):
+                    holding_record["ml_win_prob"] = float(candidate["ML 승률(%)"])
+                if candidate.get("Half-Kelly(%)") is not None and pd.notna(candidate.get("Half-Kelly(%)")):
+                    holding_record["kelly_weight_pct"] = float(candidate["Half-Kelly(%)"])
                 if not ai_check.skipped:
                     holding_record["ai_score"] = ai_check.score
                     holding_record["ai_reason"] = ai_check.reason

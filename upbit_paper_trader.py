@@ -20,6 +20,7 @@ import requests
 
 from ai_decider import evaluate_trade_candidate_sync
 from paper_trader import MAX_HOLDINGS
+from quant_ml_engine import predict_symbol_ml
 from trade_logging import record_trade_event
 from tv_strategies import analyze_tv_strategies
 
@@ -427,6 +428,19 @@ def find_candidate(
 
     if not (0 < stop_price < close < target_price):
         return None
+    sepa_score = ""
+    ml_win_prob: float | None = None
+    kelly_weight_pct: float | None = None
+    try:
+        rr = (target_price - close) / max(close - stop_price, 1e-6)
+        ml_info = predict_symbol_ml("UPBIT", frame, rr_ratio=rr, entry_price=close)
+        sepa = ml_info.get("minervini_sepa") or {}
+        if sepa:
+            sepa_score = f"{sepa.get('passed', 0)}/{sepa.get('total', 8)}"
+        ml_win_prob = ml_info.get("win_prob_pct")
+        kelly_weight_pct = (ml_info.get("kelly_sizing") or {}).get("recommended_weight_pct")
+    except Exception:
+        pass
     return {
         "ticker": ticker,
         "name": name,
@@ -438,6 +452,9 @@ def find_candidate(
         "turnover_24h": float(turnover_24h),
         "tv_score": tv_result.confluence_score,
         "tv_tags": ", ".join(tv_result.active_tags[:3]),
+        "sepa_score": sepa_score,
+        "ml_win_prob": ml_win_prob,
+        "kelly_weight_pct": kelly_weight_pct,
     }
 
 
@@ -538,6 +555,7 @@ def update_account(
     data_path: str | Path = DEFAULT_DATA_PATH,
     ai_evaluator: Any | None = None,
     force_rescan: bool = False,
+    daily_frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -637,17 +655,21 @@ def update_account(
                 name = str(candidate.get("name", ticker))
                 tv_score = candidate.get("tv_score")
                 tv_tags = str(candidate.get("tv_tags", "") or "").strip()
-                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(
-                    market="UPBIT",
-                    action="BUY",
-                    symbol=ticker,
-                    name=name,
-                    price=close_price,
-                    stop_price=stop_price,
-                    target_price=target_price,
-                    tv_score=int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
-                    extra_context=tv_tags,
-                )
+                ai_kwargs: dict[str, Any] = {
+                    "market": "UPBIT",
+                    "action": "BUY",
+                    "symbol": ticker,
+                    "name": name,
+                    "price": close_price,
+                    "stop_price": stop_price,
+                    "target_price": target_price,
+                    "tv_score": int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
+                    "extra_context": tv_tags,
+                }
+                if ai_evaluator is None:
+                    ai_kwargs["ohlcv"] = (daily_frames or {}).get(ticker)
+                    ai_kwargs["allow_local_fallback"] = True
+                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
                 if not ai_check.skipped:
                     account.setdefault("ai_decisions", []).append(
                         {
@@ -684,6 +706,12 @@ def update_account(
                     holding_record["tv_score"] = int(tv_score)
                 if tv_tags:
                     holding_record["tv_tags"] = tv_tags
+                if candidate.get("sepa_score"):
+                    holding_record["sepa_score"] = str(candidate["sepa_score"])
+                if candidate.get("ml_win_prob") is not None and pd.notna(candidate.get("ml_win_prob")):
+                    holding_record["ml_win_prob"] = float(candidate["ml_win_prob"])
+                if candidate.get("kelly_weight_pct") is not None and pd.notna(candidate.get("kelly_weight_pct")):
+                    holding_record["kelly_weight_pct"] = float(candidate["kelly_weight_pct"])
                 if not ai_check.skipped:
                     holding_record["ai_score"] = ai_check.score
                     holding_record["ai_reason"] = ai_check.reason
@@ -801,4 +829,5 @@ def run_daily_update(
         bars,
         data_path,
         force_rescan=force_rescan,
+        daily_frames=frames,
     )

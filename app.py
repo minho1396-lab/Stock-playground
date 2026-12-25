@@ -892,6 +892,14 @@ def _render_swing_podium(st: Any, df: pd.DataFrame, *, is_us: bool) -> None:
             stop_txt = f"₩{int(row['추천손절']):,}"
             tgt_txt = f"₩{int(row['3일목표가']):,}"
         exp_move = float(row.get("3일 기대폭(%)", 0.0))
+        sepa_val = str(row.get("SEPA") or "")
+        ml_wp = row.get("ML 승률(%)")
+        extra_bits = []
+        if sepa_val and sepa_val != "—":
+            extra_bits.append(f"SEPA {html.escape(sepa_val)}")
+        if ml_wp is not None and pd.notna(ml_wp):
+            extra_bits.append(f"ML {float(ml_wp):.1f}%")
+        extra_html = f' · {" · ".join(extra_bits)}' if extra_bits else ""
         top_cls = " podium-gold" if idx == 0 else ""
         cards.append(
             f'<div class="podium-card{top_cls}">'
@@ -906,10 +914,64 @@ def _render_swing_podium(st: Any, df: pd.DataFrame, *, is_us: bool) -> None:
             f'    <span class="{chg_cls}">{chg:+.2f}%</span>'
             f'    <span class="podium-move">3일 기대 ±{exp_move:.1f}%</span>'
             f'  </div>'
-            f'  <div class="podium-levels">손절 {stop_txt} &nbsp;·&nbsp; 3일 목표 {tgt_txt}</div>'
+            f'  <div class="podium-levels">손절 {stop_txt} &nbsp;·&nbsp; 3일 목표 {tgt_txt}{extra_html}</div>'
             f'</div>'
         )
     st.markdown('<div class="podium-grid">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+
+def _render_quant_execution_plan(
+    st: Any,
+    top_row: pd.Series,
+    *,
+    budget: float,
+    is_us: bool,
+) -> None:
+    """Render an institutional Half-Kelly + ATR execution sheet for the #1 ranked candidate."""
+    if budget <= 0:
+        return
+    name = str(top_row.get("종목명", ""))
+    ticker = str(top_row.get("티커", ""))
+    price = float(top_row["현재가($)"] if is_us else top_row["현재가"])
+    stop = float(top_row["추천손절($)"] if is_us else top_row["추천손절"])
+    t1 = float(top_row["목표가($)"] if is_us else top_row["3일목표가"])
+    t2 = float(top_row.get("2차목표($)" if is_us else "2차목표가") or (price + (t1 - price) * 1.65))
+    sepa = str(top_row.get("SEPA") or "—")
+    ml_wp = top_row.get("ML 승률(%)")
+    kelly_w = top_row.get("Half-Kelly(%)")
+    rec_qty = int(top_row.get("추천 주수") or 0)
+    rec_amt = float(top_row.get("추천 금액($)" if is_us else "추천 금액") or 0.0)
+    rem_cash = max(0.0, budget - rec_amt)
+
+    t1_pct = (t1 / price - 1.0) * 100.0 if price > 0 else 0.0
+    t2_pct = (t2 / price - 1.0) * 100.0 if price > 0 else 0.0
+    sl_pct = (stop / price - 1.0) * 100.0 if price > 0 else 0.0
+    rr = (t1 - price) / max(price - stop, 1e-6) if t1 > price > stop else 0.0
+
+    fmt_p = (lambda v: f"${v:,.2f}") if is_us else (lambda v: f"₩{v:,.0f}")
+    fmt_m = (lambda v: f"${v:,.0f}") if is_us else (lambda v: f"₩{v:,.0f}")
+    ml_txt = f"ML 승률 {float(ml_wp):.1f}%" if (ml_wp is not None and pd.notna(ml_wp)) else "퀀트 기준 산출"
+    kelly_txt = f"{float(kelly_w):.1f}%" if (kelly_w is not None and pd.notna(kelly_w)) else "—"
+    qty_plan = (
+        f"{rec_qty}주 ({fmt_m(rec_amt)} · 잔여 {fmt_m(rem_cash)})"
+        if rec_qty > 0
+        else f"비중 {kelly_txt} (예산 대비 최소 1주 미만 — 분할/관망)"
+    )
+
+    with st.container(border=True):
+        st.markdown(
+            f'<div class="bot-header-meta" style="margin-bottom:6px;">'
+            f'  <span class="sub-label" style="margin:0;">🏆 검증 기준 1순위 실행표 (Half-Kelly · 변동성 타겟 · ATR 분할청산)</span>'
+            f'  <span class="soft-pill">예산 {html.escape(fmt_m(budget))}</span>'
+            f'  <span class="soft-pill">SEPA {html.escape(sepa)} · {html.escape(ml_txt)}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+        e1, e2, e3, e4 = st.columns(4, gap="small")
+        e1.metric("1순위 후보", f"{name} ({ticker})", f"현재가 {fmt_p(price)}", delta_color="off", delta_arrow="off")
+        e2.metric("Half-Kelly 매수 계획", f"비중 {kelly_txt}", qty_plan, delta_color="off", delta_arrow="off")
+        e3.metric("1차 · 2차 익절 기준", f"{fmt_p(t1)} ({t1_pct:+.1f}%)", f"2차 확장 {fmt_p(t2)} ({t2_pct:+.1f}%)", delta_color="off", delta_arrow="off")
+        e4.metric("ATR 칼손절 기준", f"{fmt_p(stop)} ({sl_pct:+.1f}%)", f"1차 손익비 {rr:.2f} : 1", delta_color="off", delta_arrow="off")
 
 
 def _render_inline_swing_chart(
@@ -1110,7 +1172,7 @@ def _render_kr_3day_scanner_tab(
 
     # Fast 30 Korean Leaders 3-Day Swing Scanner
     all_kr_sectors = sorted({item[3] for item in KR_LEADER_UNIVERSE})
-    c1, c2, c3, c4 = st.columns([1.0, 1.0, 1.5, 1.1], vertical_alignment="bottom", gap="small")
+    c1, c2, c3, c4, c5 = st.columns([0.9, 0.9, 1.3, 1.0, 0.95], vertical_alignment="bottom", gap="small")
     with c1:
         kr_min_score = st.slider("최소 3일 스윙 점수", 45, 85, 60, 2, key="kr_fast_min_score")
     with c2:
@@ -1118,7 +1180,9 @@ def _render_kr_3day_scanner_tab(
     with c3:
         kr_sectors = st.multiselect("섹터 필터 (전체 30종목)", all_kr_sectors, default=[], key="kr_fast_sectors")
     with c4:
-        kr_pos_flow = st.checkbox("3일 외인+기관 순매수만", value=False, key="kr_fast_pos_flow")
+        kr_budget = st.number_input("실행표 예산 (원)", min_value=100_000, max_value=1_000_000_000, value=1_000_000, step=100_000, key="kr_fast_budget")
+    with c5:
+        kr_pos_flow = st.checkbox("외인+기관 순매수만", value=False, key="kr_fast_pos_flow")
 
     if st.button("🔍 한국주식 3일 스윙 스캔 시작", type="primary", width="stretch", key="run_kr_fast_3d"):
         st.session_state["kr_fast_complete"] = False
@@ -1129,8 +1193,9 @@ def _render_kr_3day_scanner_tab(
                 min_rvol=float(kr_min_rvol),
                 require_positive_flow=bool(kr_pos_flow),
                 sectors=tuple(kr_sectors),
+                budget_krw=float(kr_budget),
             )
-            with st.spinner("한국 주도주 30종목 3거래일 스윙 점수 + 실시간 외인·기관 수급 분석 중..."):
+            with st.spinner("한국 주도주 30종목 3거래일 스윙 + SEPA·ML·Half-Kelly·실시간 수급 분석 중..."):
                 kr_res = run_kr_fast_3day_scanner(cfg)
                 if kr_res.empty:
                     relaxed_cfg = KRFast3DayConfig(
@@ -1138,17 +1203,19 @@ def _render_kr_3day_scanner_tab(
                         min_rvol=0.0,
                         require_positive_flow=False,
                         sectors=tuple(kr_sectors),
+                        budget_krw=float(kr_budget),
                     )
                     kr_res = run_kr_fast_3day_scanner(relaxed_cfg).head(5)
                     st.session_state["kr_fast_relaxed"] = not kr_res.empty
             st.session_state["kr_fast_results"] = kr_res
+            st.session_state["kr_fast_budget_used"] = float(kr_budget)
             st.session_state["kr_fast_complete"] = True
         except Exception as exc:
             LOGGER.exception("한국주식 3일 스윙 스캔 실패")
             st.error(f"한국주식 스캔에 실패했습니다: {exc}")
 
     if not st.session_state.get("kr_fast_complete"):
-        st.info("장중에도 즉시 조회됩니다. '🔍 한국주식 3일 스윙 스캔 시작'을 눌러 3거래일 단기 스윙 후보를 확인하세요.")
+        st.info("장중에도 즉시 조회됩니다. '🔍 한국주식 3일 스윙 스캔 시작'을 눌러 3거래일 단기 스윙 후보와 Half-Kelly 실행표를 확인하세요.")
         return
 
     kr_res: pd.DataFrame = st.session_state["kr_fast_results"]
@@ -1163,6 +1230,12 @@ def _render_kr_3day_scanner_tab(
     m2.metric("최고 3일 점수", f"{int(kr_res['3일 점수'].max())}점", str(kr_res.iloc[0]["종목명"]), delta_color="off", delta_arrow="off")
     m3.metric("평균 3일 기대폭", f"±{float(kr_res['3일 기대폭(%)'].mean()):.1f}%")
     _render_swing_podium(st, kr_res, is_us=False)
+    _render_quant_execution_plan(
+        st,
+        kr_res.iloc[0],
+        budget=float(st.session_state.get("kr_fast_budget_used", kr_budget)),
+        is_us=False,
+    )
 
     view_mode = st.segmented_control(
         "보기 방식",
@@ -1204,13 +1277,19 @@ def _render_kr_3day_scanner_tab(
                 "현재가": st.column_config.NumberColumn("현재가", format="%,d원", width="small"),
                 "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
                 "3일 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
+                "SEPA": st.column_config.TextColumn("SEPA", width="small"),
+                "ML 승률(%)": st.column_config.NumberColumn("ML 승률", format="%.1f%%", width="small"),
+                "Half-Kelly(%)": st.column_config.NumberColumn("Kelly 비중", format="%.1f%%", width="small"),
+                "추천 주수": st.column_config.NumberColumn("추천 주수", format="%d주", width="small"),
+                "추천 금액": st.column_config.NumberColumn("추천 금액", format="%,d원", width="small"),
                 "RSI(2)": st.column_config.NumberColumn("RSI(2)", format="%.1f", width="small"),
                 "RVOL": st.column_config.NumberColumn("RVOL", format="%.2fx", width="small"),
                 "3일 기대폭(%)": st.column_config.NumberColumn("3일 기대폭", format="±%.1f%%", width="small"),
                 "3일 외인(억)": st.column_config.NumberColumn("3일 외인", format="%+,.0f억", width="small"),
                 "3일 기관(억)": st.column_config.NumberColumn("3일 기관", format="%+,.0f억", width="small"),
                 "추천손절": st.column_config.NumberColumn("3일 손절", format="%,d원", width="small"),
-                "3일목표가": st.column_config.NumberColumn("3일 목표", format="%,d원", width="small"),
+                "3일목표가": st.column_config.NumberColumn("1차 목표", format="%,d원", width="small"),
+                "2차목표가": st.column_config.NumberColumn("2차 목표", format="%,d원", width="small"),
                 "추천 사유": st.column_config.TextColumn("3일 스윙 판단 사유", width="large"),
                 "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
             },
@@ -1312,7 +1391,7 @@ def _render_us_scanner_tab(st: Any) -> None:
             key="us_scan_min_rvol",
         )
 
-    opt_col1, opt_col2, opt_col3 = st.columns([2.1, 1.1, 1.2], vertical_alignment="bottom", gap="small")
+    opt_col1, opt_col2, opt_col3, opt_col4 = st.columns([1.7, 0.9, 0.95, 1.15], vertical_alignment="bottom", gap="small")
     with opt_col1:
         selected_sectors = st.multiselect(
             "섹터 필터 (미선택 시 전체 40종목)",
@@ -1321,13 +1400,15 @@ def _render_us_scanner_tab(st: Any) -> None:
             key="us_scan_sectors",
         )
     with opt_col2:
+        us_budget = st.number_input("실행표 예산 (USD)", min_value=100.0, max_value=1_000_000.0, value=1_000.0, step=100.0, key="us_scan_budget")
+    with opt_col3:
         req_supertrend = st.checkbox(
-            "SuperTrend 상승 추세만",
+            "SuperTrend 상승만",
             value=False,
             disabled=(us_mode == "pullback"),
             key="us_scan_req_st",
         )
-    with opt_col3:
+    with opt_col4:
         run_clicked = st.button("🔍 미국주식 3일 스윙 스캔", type="primary", width="stretch", key="run_us_scan_btn")
 
     if run_clicked:
@@ -1341,8 +1422,9 @@ def _render_us_scanner_tab(st: Any) -> None:
                 max_rsi=float(max_rsi),
                 min_rvol=float(min_rvol),
                 sectors=tuple(selected_sectors),
+                budget_usd=float(us_budget),
             )
-            with st.spinner("미국 대표 40대 주도주 3거래일 스윙 조건 병렬 분석 중 (장중 거래량 자동 보정)..."):
+            with st.spinner("미국 대표 40대 주도주 3일 스윙 + AFML·Qlib ML + SEPA·Half-Kelly 분석 중..."):
                 us_results = run_us_scanner(cfg)
                 if us_results.empty:
                     relaxed_cfg = USScannerConfig(
@@ -1352,17 +1434,19 @@ def _render_us_scanner_tab(st: Any) -> None:
                         max_rsi=85.0,
                         min_rvol=0.0,
                         sectors=tuple(selected_sectors),
+                        budget_usd=float(us_budget),
                     )
                     us_results = run_us_scanner(relaxed_cfg).head(5)
                     st.session_state["us_scan_relaxed"] = not us_results.empty
             st.session_state["us_scan_results"] = us_results
+            st.session_state["us_scan_budget_used"] = float(us_budget)
             st.session_state["us_scan_complete"] = True
         except Exception as exc:
             LOGGER.exception("미국주식 스캔 실패")
             st.error(f"미국주식 스캔을 완료하지 못했습니다: {exc}")
 
     if not st.session_state.get("us_scan_complete"):
-        st.info("상단 조건을 선택한 뒤 '🔍 미국주식 3일 스윙 스캔'을 눌러 3거래일 단기 스윙 후보를 검색하세요.")
+        st.info("상단 조건을 선택한 뒤 '🔍 미국주식 3일 스윙 스캔'을 눌러 3거래일 단기 스윙 후보와 Half-Kelly 실행표를 검색하세요.")
         return
 
     us_results: pd.DataFrame = st.session_state["us_scan_results"]
@@ -1380,6 +1464,12 @@ def _render_us_scanner_tab(st: Any) -> None:
         f"±{float(us_results['3일 기대폭(%)'].mean()):.1f}%" if "3일 기대폭(%)" in us_results else f"{float(us_results['RVOL'].mean()):.2f}x",
     )
     _render_swing_podium(st, us_results, is_us=True)
+    _render_quant_execution_plan(
+        st,
+        us_results.iloc[0],
+        budget=float(st.session_state.get("us_scan_budget_used", us_budget)),
+        is_us=True,
+    )
 
     view_mode = st.segmented_control(
         "보기 방식",
@@ -1434,12 +1524,18 @@ def _render_us_scanner_tab(st: Any) -> None:
                 "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
                 "TV 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
                 "셋업 유형": st.column_config.TextColumn("셋업", width="medium"),
+                "SEPA": st.column_config.TextColumn("SEPA", width="small"),
+                "ML 승률(%)": st.column_config.NumberColumn("ML 승률", format="%.1f%%", width="small"),
+                "Half-Kelly(%)": st.column_config.NumberColumn("Kelly 비중", format="%.1f%%", width="small"),
+                "추천 주수": st.column_config.NumberColumn("추천 주수", format="%d주", width="small"),
+                "추천 금액($)": st.column_config.NumberColumn("추천 금액", format="$%,.2f", width="small"),
                 "RSI(2)": st.column_config.NumberColumn("RSI(2)", format="%.1f", width="small"),
                 "RSI14": st.column_config.NumberColumn("RSI14", format="%.1f", width="small"),
                 "RVOL": st.column_config.NumberColumn("RVOL", format="%.2fx", width="small"),
                 "3일 기대폭(%)": st.column_config.NumberColumn("3일 기대폭", format="±%.1f%%", width="small"),
                 "추천손절($)": st.column_config.NumberColumn("3일 손절", format="$%,.2f", width="small"),
-                "목표가($)": st.column_config.NumberColumn("3일 목표", format="$%,.2f", width="small"),
+                "목표가($)": st.column_config.NumberColumn("1차 목표", format="$%,.2f", width="small"),
+                "2차목표($)": st.column_config.NumberColumn("2차 목표", format="$%,.2f", width="small"),
                 "추천 사유": st.column_config.TextColumn("3일 스윙 판단 사유", width="large"),
                 "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
             },
@@ -1911,6 +2007,10 @@ def _render_paper_dashboard(
                 }
                 if position.get("tv_score") is not None:
                     row_data["TV 점수"] = f"{int(position['tv_score'])}점 · {position.get('tv_tags', '')}".strip(" ·")
+                if position.get("sepa_score"):
+                    row_data["SEPA"] = str(position["sepa_score"])
+                if position.get("ml_win_prob") is not None:
+                    row_data["ML 승률"] = f"{float(position['ml_win_prob']):.1f}%"
                 if position.get("ai_score") is not None:
                     row_data["AI 심사"] = f"{int(position['ai_score'])}점 · {position.get('ai_reason', '')}".strip(" ·")
                 holding_rows.append(row_data)
@@ -2021,7 +2121,7 @@ def _render_paper_dashboard(
 
         ai_decisions = account.get("ai_decisions", [])
         if ai_decisions:
-            st.markdown('<div class="sub-label" style="margin-top:14px;">Gemini AI 매수 심사 로그</div>', unsafe_allow_html=True)
+            st.markdown('<div class="sub-label" style="margin-top:14px;">AI (AFML·Qlib ML / Gemini) 매수 심사 로그</div>', unsafe_allow_html=True)
             ai_df = pd.DataFrame(
                 [
                     {

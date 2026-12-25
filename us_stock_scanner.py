@@ -9,6 +9,7 @@ from typing import Any
 
 import pandas as pd
 
+from quant_ml_engine import predict_symbol_ml
 from swing_3day_engine import compute_effective_rvol, evaluate_3day_swing
 from tv_strategies import analyze_tv_strategies
 from us_paper_trader import USMarketDataAPI
@@ -69,6 +70,49 @@ class USScannerConfig:
     sectors: tuple[str, ...] = ()
     period: str = "6mo"
     max_workers: int = 8
+    budget_usd: float = 1_000.0
+
+
+def _enrich_us_quant_metrics(
+    frame: pd.DataFrame,
+    *,
+    close: float,
+    stop: float,
+    target: float,
+    budget_usd: float,
+) -> dict[str, Any]:
+    rr = (target - close) / max(close - stop, 1e-6) if target > close > stop else 1.5
+    sepa_label = "—"
+    ml_prob_pct: float | None = None
+    kelly_weight_pct: float | None = None
+    rec_qty = 0
+    rec_amt = 0.0
+    try:
+        ml_info = predict_symbol_ml(
+            "US",
+            frame,
+            rr_ratio=rr,
+            budget=budget_usd,
+            entry_price=close,
+        )
+        sepa = ml_info.get("minervini_sepa") or {}
+        if sepa:
+            sepa_label = f"{sepa.get('passed', 0)}/{sepa.get('total', 8)}"
+        ml_prob_pct = ml_info.get("win_prob_pct")
+        ks = ml_info.get("kelly_sizing") or {}
+        kelly_weight_pct = ks.get("recommended_weight_pct")
+        rec_qty = int(ks.get("recommended_qty") or 0)
+        rec_amt = round(float(ks.get("recommended_amount") or 0.0), 2)
+    except Exception:
+        pass
+    return {
+        "SEPA": sepa_label,
+        "ML 승률(%)": ml_prob_pct,
+        "Half-Kelly(%)": kelly_weight_pct,
+        "추천 주수": rec_qty,
+        "추천 금액($)": rec_amt,
+        "2차목표($)": round(close + (target - close) * 1.65, 2),
+    }
 
 
 def evaluate_us_stock(
@@ -90,6 +134,13 @@ def evaluate_us_stock(
             return None
         if res.rsi14 > config.max_rsi or res.rvol < config.min_rvol:
             return None
+        q_extra = _enrich_us_quant_metrics(
+            frame,
+            close=res.close,
+            stop=res.stop_3d,
+            target=res.target_3d,
+            budget_usd=config.budget_usd,
+        )
         return {
             "종목명": name,
             "티커": ticker,
@@ -98,6 +149,7 @@ def evaluate_us_stock(
             "등락률(%)": res.change_pct,
             "TV 점수": res.score,
             "셋업 유형": res.setup_type,
+            **q_extra,
             "RSI(2)": res.rsi2,
             "RSI14": res.rsi14,
             "RVOL": res.rvol,
@@ -135,6 +187,13 @@ def evaluate_us_stock(
     tags_text = " · ".join(result.active_tags[:3]) if result.active_tags else result.signals[0].headline
     risk = max(result.close - result.dynamic_stop, 1e-6)
     rr = (result.dynamic_target - result.close) / risk
+    q_extra = _enrich_us_quant_metrics(
+        frame,
+        close=result.close,
+        stop=result.dynamic_stop,
+        target=result.dynamic_target,
+        budget_usd=config.budget_usd,
+    )
     return {
         "종목명": name,
         "티커": ticker,
@@ -143,6 +202,7 @@ def evaluate_us_stock(
         "등락률(%)": round(change_pct, 2),
         "TV 점수": result.confluence_score,
         "셋업 유형": result.grade.split(" ", 1)[0],
+        **q_extra,
         "RSI(2)": round(rsi_val, 1),
         "RSI14": round(rsi_val, 1),
         "RVOL": round(rvol_val, 2),

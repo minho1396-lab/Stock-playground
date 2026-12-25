@@ -15,6 +15,7 @@ from typing import Any
 import pandas as pd
 
 from kr_realtime_flow import fetch_stock_realtime_flow
+from quant_ml_engine import predict_symbol_ml
 from swing_3day_engine import evaluate_3day_swing
 from us_paper_trader import USMarketDataAPI
 
@@ -62,6 +63,7 @@ class KRFast3DayConfig:
     sectors: tuple[str, ...] = ()
     period: str = "6mo"
     max_workers: int = 8
+    budget_krw: float = 1_000_000.0
 
 
 def evaluate_kr_3day_stock(
@@ -89,6 +91,31 @@ def evaluate_kr_3day_stock(
     if config.require_positive_flow and (foreign_3d_eok + institution_3d_eok) <= 0:
         return None
 
+    sepa_label = "—"
+    ml_prob_pct: float | None = None
+    kelly_weight_pct: float | None = None
+    rec_qty = 0
+    rec_amount = 0
+    try:
+        ml_info = predict_symbol_ml(
+            "KRX",
+            frame,
+            rr_ratio=res.rr_ratio,
+            budget=config.budget_krw,
+            entry_price=res.close,
+        )
+        sepa = ml_info.get("minervini_sepa") or {}
+        if sepa:
+            sepa_label = f"{sepa.get('passed', 0)}/{sepa.get('total', 8)}"
+        ml_prob_pct = ml_info.get("win_prob_pct")
+        ks = ml_info.get("kelly_sizing") or {}
+        kelly_weight_pct = ks.get("recommended_weight_pct")
+        rec_qty = int(ks.get("recommended_qty") or 0)
+        rec_amount = int(round(float(ks.get("recommended_amount") or 0.0)))
+    except Exception:
+        pass
+
+    target_2 = int(round(res.close + (res.target_3d - res.close) * 1.65))
     return {
         "종목명": name,
         "티커": code,
@@ -97,6 +124,11 @@ def evaluate_kr_3day_stock(
         "등락률(%)": res.change_pct,
         "3일 점수": res.score,
         "셋업 유형": res.setup_type,
+        "SEPA": sepa_label,
+        "ML 승률(%)": ml_prob_pct,
+        "Half-Kelly(%)": kelly_weight_pct,
+        "추천 주수": rec_qty,
+        "추천 금액": rec_amount,
         "RSI(2)": res.rsi2,
         "RVOL": res.rvol,
         "3일 기대폭(%)": res.expected_3d_move_pct,
@@ -104,6 +136,7 @@ def evaluate_kr_3day_stock(
         "3일 기관(억)": round(institution_3d_eok, 1),
         "추천손절": int(round(res.stop_3d)),
         "3일목표가": int(round(res.target_3d)),
+        "2차목표가": target_2,
         "추천 사유": res.reason,
         "차트": f"https://www.tradingview.com/chart/?symbol=KRX:{code}",
     }

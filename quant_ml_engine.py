@@ -25,6 +25,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1074,6 +1075,7 @@ def _fetch_upbit_daily_extended(ticker: str, target_bars: int = 580) -> pd.DataF
         earliest = pd.Timestamp(df_part.index.min()) - timedelta(days=1)
         to_cursor = earliest.strftime("%Y%m%d")
         remaining -= len(df_part)
+        time.sleep(0.15)
     if not chunks:
         return None
     combined = pd.concat(list(reversed(chunks)))
@@ -1160,6 +1162,7 @@ def fetch_training_universe_ohlcv(
                     frames[ticker] = df
             except Exception as exc:
                 LOGGER.warning("업비트 학습 데이터 조회 실패(%s): %s", ticker, exc)
+            time.sleep(0.18)
         return frames
 
     def _fetch_one(sym: str) -> tuple[str, pd.DataFrame | None]:

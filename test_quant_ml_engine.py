@@ -206,3 +206,71 @@ def test_train_save_predict_and_ai_decider_integration(tmp_path):
     assert decision.details["minervini_sepa"]["total"] == 8
     assert decision.details["kelly_sizing"]["budget"] == 10_000.0
     assert len(decision.details["checklist"]) == 8
+
+
+def test_screeners_and_bots_expose_verified_sepa_ml_and_kelly(monkeypatch, tmp_path):
+    from kr_fast_scanner import KRFast3DayConfig, evaluate_kr_3day_stock
+    from us_paper_trader import update_account as update_us_account
+    from us_stock_scanner import USScannerConfig, evaluate_us_stock
+
+    # Construct strong uptrend + snapback frame that passes relaxed 3-day score
+    df = _make_synthetic_ohlcv(seed=77, n=120, drift=0.0025, vol=0.015)
+    kr_row = evaluate_kr_3day_stock(
+        "005930",
+        "삼성전자",
+        "반도체",
+        df,
+        KRFast3DayConfig(min_score=20, min_rvol=0.0, budget_krw=1_000_000.0),
+        foreign_3d_eok=120.0,
+        institution_3d_eok=80.0,
+    )
+    assert kr_row is not None
+    assert "SEPA" in kr_row and "/" in str(kr_row["SEPA"])
+    assert "Half-Kelly(%)" in kr_row
+    assert "추천 주수" in kr_row and "2차목표가" in kr_row
+
+    us_row = evaluate_us_stock(
+        "NVDA",
+        "엔비디아",
+        "반도체/AI",
+        df,
+        USScannerConfig(mode="swing_3d", min_confluence_score=20, min_rvol=0.0, max_rsi=95.0, budget_usd=1_000.0),
+    )
+    assert us_row is not None
+    assert "SEPA" in us_row and "/" in str(us_row["SEPA"])
+    assert "Half-Kelly(%)" in us_row and "2차목표($)" in us_row
+
+    # Verify US bot runs local Quant/ML fallback cleanly when AI_ENABLED=true without GEMINI_API_KEY
+    monkeypatch.setenv("AI_ENABLED", "true")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    last_close = float(df["close"].iloc[-1])
+    us_cands = pd.DataFrame(
+        [
+            {
+                "ticker": "NVDA",
+                "name": "엔비디아",
+                "current_price": last_close,
+                "stop_price": last_close * 0.94,
+                "target_price": last_close * 1.14,
+                "dollar_volume": 1e9,
+                "tv_score": 82,
+                "tv_tags": "SuperTrend, VWAP",
+                "sepa_score": "7/8",
+                "ml_win_prob": 56.5,
+                "kelly_weight_pct": 14.0,
+            }
+        ]
+    )
+    acct = update_us_account(
+        "20261216",
+        us_cands,
+        {},
+        data_path=tmp_path / "us_bot.json",
+        daily_frames={"NVDA": df},
+    )
+    assert len(acct.get("ai_decisions", [])) == 1
+    assert acct["ai_decisions"][0]["model"] in {"quant-ai-v2", "quant-ml-v3"}
+    if "NVDA" in acct["holdings"]:
+        assert acct["holdings"]["NVDA"]["sepa_score"] == "7/8"
+        assert acct["holdings"]["NVDA"]["ml_win_prob"] == 56.5
+
