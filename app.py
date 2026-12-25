@@ -627,6 +627,17 @@ def _render_scanner_tab(
                     send_alert=False,
                     max_duration_seconds=25.0,
                 )
+                if results.empty:
+                    recent_bday = get_recent_business_day()
+                    if recent_bday != end_date:
+                        results = run_scanner(
+                            config,
+                            end_date=recent_bday,
+                            send_alert=False,
+                            max_duration_seconds=25.0,
+                        )
+                        end_date = recent_bday
+                        st.info(f"선택일 마감 데이터가 없어 최근 영업일({end_date[:4]}.{end_date[4:6]}.{end_date[6:]}) 기준으로 자동 조회했습니다.")
             st.session_state["scan_results"] = add_scan_presentation_columns(results)
             st.session_state["scan_date"] = end_date
             st.session_state["scan_complete"] = True
@@ -890,6 +901,17 @@ def _render_kr_3day_scanner_tab(
                             send_alert=False,
                             max_duration_seconds=25.0,
                         )
+                        if results.empty:
+                            recent_bday = get_recent_business_day()
+                            if recent_bday != end_date:
+                                results = run_scanner(
+                                    config,
+                                    end_date=recent_bday,
+                                    send_alert=False,
+                                    max_duration_seconds=25.0,
+                                )
+                                end_date = recent_bday
+                                st.info(f"선택일 마감 데이터가 없어 최근 영업일({end_date[:4]}.{end_date[4:6]}.{end_date[6:]}) 기준으로 자동 조회했습니다.")
                     if not results.empty and "3일 점수" in results.columns:
                         results = results.sort_values("3일 점수", ascending=False).reset_index(drop=True)
                     st.session_state["scan_results"] = add_scan_presentation_columns(results)
