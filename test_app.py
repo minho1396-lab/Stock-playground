@@ -90,6 +90,9 @@ def test_duplicate_event_is_rejected():
 
 def test_live_orders_are_blocked(monkeypatch):
     monkeypatch.setenv("LIVE_TRADING", "true")
+    monkeypatch.delenv("KIS_APP_KEY", raising=False)
+    monkeypatch.delenv("KIS_APP_SECRET", raising=False)
+    monkeypatch.delenv("KIS_ACCOUNT_NO", raising=False)
     response = client.post(
         "/webhook/tradingview",
         json={
@@ -102,7 +105,7 @@ def test_live_orders_are_blocked(monkeypatch):
     )
     assert response.status_code == 200
     assert response.json()["accepted"] is False
-    assert "Kiwoom API adapter is verified" in response.json()["reason"]
+    assert "Kiwoom API adapter" in response.json()["reason"]
 
 
 def test_tradingview_chart_url_supports_kr_us_and_upbit():

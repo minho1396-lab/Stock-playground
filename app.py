@@ -22,6 +22,11 @@ from broker_adapters import (
     RiskGuardConfig,
     UpbitBrokerAdapter,
 )
+from live_executor import (
+    execute_signal_order,
+    get_execution_status,
+    set_ui_kill_switch,
+)
 from kr_fast_scanner import (
     KR_LEADER_UNIVERSE,
     KRFast3DayConfig,
@@ -473,10 +478,42 @@ async def tradingview_webhook(event: WebhookEvent) -> OrderResult:
         return OrderResult(accepted=False, dry_run=False, reason="Daily order limit reached")
 
     if env_bool("LIVE_TRADING"):
+        sym_clean = event.symbol.strip().upper()
+        if sym_clean.startswith("KRW-"):
+            wh_market = "UPBIT"
+            broker_ready = UpbitBrokerAdapter().is_configured
+        elif sym_clean.isdigit() and len(sym_clean) == 6:
+            wh_market = "KRX"
+            broker_ready = KISBrokerAdapter().is_configured
+        else:
+            wh_market = "US"
+            broker_ready = KISBrokerAdapter().is_configured
+        if not broker_ready:
+            return OrderResult(
+                accepted=False,
+                dry_run=False,
+                reason="Live orders are disabled until Upbit/KIS API keys (or Kiwoom API adapter) are configured",
+            )
+        ref_price = float(event.price) if event.price and event.price > 0 else 1.0
+        rec = execute_signal_order(
+            market=wh_market,
+            symbol=sym_clean,
+            name=sym_clean,
+            side=event.action,
+            price=ref_price,
+            quantity=1.0,
+            krw_amount=float(os.getenv("MAX_ORDER_KRW", "100000")) if wh_market == "UPBIT" else None,
+            source="WEBHOOK",
+            signal_reason=f"TradingView Webhook {event.action}",
+            idempotency_key=f"WEBHOOK:{key}",
+        )
+        if rec.get("accepted"):
+            order_count += 1
         return OrderResult(
-            accepted=False,
-            dry_run=False,
-            reason="Live orders are disabled until the Kiwoom API adapter is verified",
+            accepted=bool(rec.get("accepted")),
+            dry_run=bool(rec.get("dry_run")),
+            reason=str(rec.get("message") or ""),
+            duplicate=bool(rec.get("duplicate", False)),
         )
 
     order_count += 1
@@ -1753,6 +1790,15 @@ def _render_paper_dashboard(
         if live_tracked
         else '<span class="soft-pill">대기/종가 기준</span>'
     )
+    exec_st = get_execution_status()
+    broker_ready_here = exec_st["upbit_configured"] if chart_exchange == "UPBIT" else exec_st["kis_configured"]
+    if exec_st["kill_switch"]:
+        broker_pill = '<span class="soft-pill" style="color:#F43F5E;border-color:rgba(244,63,94,0.4);">🚨 킬스위치 정지</span>'
+    elif exec_st["live_trading"] and broker_ready_here:
+        mode_lbl = "🟡 한투 모의(VTS) 실주문 ON" if (chart_exchange != "UPBIT" and exec_st["kis_is_paper"]) else "🟢 브로커 실주문 ON"
+        broker_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{mode_lbl}</span>'
+    else:
+        broker_pill = '<span class="soft-pill">🔒 브로커 DRY RUN · 시그널 매도 ON</span>'
 
     # Intuitive top bar: Bot info on left, immediate primary + live refresh buttons on right
     head_left, head_mid, head_right = st.columns([3.0, 0.95, 1.05], vertical_alignment="center")
@@ -1766,6 +1812,7 @@ def _render_paper_dashboard(
                 <span class="soft-pill">초기자본 {html.escape(capital_label)}</span>
                 <span class="soft-pill">확정 반영: {html.escape(str(account['last_updated_date'] or '대기 중'))}</span>
                 {tracking_pill}
+                {broker_pill}
               </div>
               <p class="bot-header-sub">{html.escape(subtitle)} · 시작일 {html.escape(account_start_date)}</p>
             </div>
@@ -2137,6 +2184,27 @@ def _render_paper_dashboard(
             )
             st.dataframe(ai_df, width="stretch", hide_index=True)
 
+        broker_orders = account.get("broker_orders", [])
+        if broker_orders:
+            st.markdown('<div class="sub-label" style="margin-top:14px;">🧾 브로커 주문 전송 내역 (실주문 / DRY RUN)</div>', unsafe_allow_html=True)
+            bo_df = pd.DataFrame(
+                [
+                    {
+                        "일시": o.get("timestamp", "")[:19].replace("T", " "),
+                        "브로커": o.get("broker", ""),
+                        "방향": o.get("side", ""),
+                        "종목": f"{o.get('name', '')} ({o.get('symbol', '')})",
+                        "가격": o.get("price", 0),
+                        "수량": o.get("quantity", 0),
+                        "모드": "🧪 DRY RUN" if o.get("dry_run") else ("🟡 VTS 모의" if o.get("paper_account") else "🟢 실주문"),
+                        "결과": "✅ 접수" if o.get("accepted") else "⛔ 차단/실패",
+                        "메시지": o.get("message", ""),
+                    }
+                    for o in reversed(broker_orders[-30:])
+                ]
+            )
+            st.dataframe(bo_df, width="stretch", hide_index=True)
+
     with tab_settings:
         if supports_tv_mode:
             st.markdown('<div class="sub-label">매매 전략 모드</div>', unsafe_allow_html=True)
@@ -2480,19 +2548,19 @@ def _build_tv_pro_chart(
     price_unit = "$" if currency == "USD" else "₩"
     fig.update_layout(
         height=640,
-        paper_bgcolor="#131722",
-        plot_bgcolor="#131722",
-        font={"color": "#D1D4DC", "family": "Pretendard, Inter, -apple-system, sans-serif", "size": 11},
+        paper_bgcolor="#050507",
+        plot_bgcolor="#050507",
+        font={"color": "#E6E4DF", "family": "'Plus Jakarta Sans', 'IBM Plex Sans KR', Pretendard, sans-serif", "size": 11},
         legend={"orientation": "h", "y": 1.07, "x": 0, "font": {"size": 10}},
         margin={"l": 8, "r": 12, "t": 44, "b": 14},
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
-        hoverlabel={"bgcolor": "#1E222D", "bordercolor": "#2A2E39", "font": {"color": "#D1D4DC"}},
+        hoverlabel={"bgcolor": "#0A0A0E", "bordercolor": "rgba(232,198,122,0.42)", "font": {"color": "#FFFFFF"}},
     )
-    fig.update_xaxes(gridcolor="#1E222D", linecolor="#2A2E39")
-    fig.update_yaxes(title_text=f"Price ({price_unit})", gridcolor="#1E222D", side="right", row=1, col=1)
-    fig.update_yaxes(title_text="MACD", gridcolor="#1E222D", side="right", row=2, col=1)
-    fig.update_yaxes(title_text="RSI", range=[10, 90], gridcolor="#1E222D", side="right", row=3, col=1)
+    fig.update_xaxes(gridcolor="rgba(255,255,255,0.045)", linecolor="rgba(255,255,255,0.09)")
+    fig.update_yaxes(title_text=f"Price ({price_unit})", gridcolor="rgba(255,255,255,0.045)", side="right", row=1, col=1)
+    fig.update_yaxes(title_text="MACD", gridcolor="rgba(255,255,255,0.045)", side="right", row=2, col=1)
+    fig.update_yaxes(title_text="RSI", range=[10, 90], gridcolor="rgba(255,255,255,0.045)", side="right", row=3, col=1)
     return fig
 
 
@@ -2754,6 +2822,76 @@ def _render_superchart_terminal(
 
                     _render_point_column(pt_left, "🟢 매수 포인트 (1 · 2 · 3)", buy_pts, is_buy=True)
                     _render_point_column(pt_right, "🔴 매도 포인트 (1 · 2 · 3)", sell_pts, is_buy=False)
+
+                # Instant Signal-to-Broker Execution Bar (1-click BUY/SELL following chart signal)
+                exec_now = get_execution_status()
+                rec_side = "BUY" if int(assessment["buy_score"]) >= int(assessment.get("sell_score", 0)) else "SELL"
+                sig_badge = (
+                    "🟢 브로커 실주문 연동"
+                    if (exec_now["live_trading"] and (exec_now["upbit_configured"] if act_exch == "UPBIT" else exec_now["kis_configured"]))
+                    else "🧪 DRY RUN 안전검증 (키 입력 시 실주문)"
+                )
+                with st.container(border=True):
+                    st.markdown(
+                        f'<div class="bot-header-meta" style="margin-bottom:6px;">'
+                        f'  <span class="sub-label" style="margin:0;">⚡ 차트 매수·매도 시그널 즉시 주문 실행</span>'
+                        f'  <span class="soft-pill">현재 추천: <strong>{rec_side}</strong> ({html.escape(str(assessment["verdict"]))})</span>'
+                        f'  <span class="soft-pill">{sig_badge}</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                    oc1, oc2, oc3 = st.columns([0.85, 1.05, 1.3], vertical_alignment="bottom", gap="small")
+                    with oc1:
+                        ord_side = st.selectbox(
+                            "주문 방향",
+                            ["BUY", "SELL"],
+                            index=0 if rec_side == "BUY" else 1,
+                            key=f"chart_ord_side_{active['code']}",
+                        )
+                    with oc2:
+                        if act_exch == "UPBIT":
+                            ord_size = st.number_input(
+                                "매수금액(원) / 매도수량",
+                                min_value=0.0001 if ord_side == "SELL" else 5000.0,
+                                value=50000.0 if ord_side == "BUY" else 0.001,
+                                step=10000.0 if ord_side == "BUY" else 0.001,
+                                key=f"chart_ord_amt_{active['code']}_{ord_side}",
+                            )
+                        else:
+                            ord_size = st.number_input(
+                                "주문 수량 (주)",
+                                min_value=1,
+                                max_value=1000,
+                                value=1,
+                                step=1,
+                                key=f"chart_ord_qty_{active['code']}_{ord_side}",
+                            )
+                    with oc3:
+                        if st.button(
+                            f"⚡ {active['code']} {ord_side} 시그널 주문 실행",
+                            type="primary",
+                            width="stretch",
+                            key=f"exec_chart_sig_{active['code']}",
+                        ):
+                            order_sym = active["data"] if act_exch == "UPBIT" else active["code"]
+                            rec = execute_signal_order(
+                                market=act_exch,
+                                symbol=order_sym,
+                                name=active["name"],
+                                side=ord_side,
+                                price=float(result.close),
+                                quantity=float(ord_size) if not (act_exch == "UPBIT" and ord_side == "BUY") else 0.0,
+                                krw_amount=float(ord_size) if (act_exch == "UPBIT" and ord_side == "BUY") else None,
+                                source="CHART_SIGNAL",
+                                signal_reason=f"차트 {assessment['verdict']} ({assessment['buy_score']}점)",
+                            )
+                            st.session_state["chart_last_order_rec"] = rec
+                    last_ord = st.session_state.get("chart_last_order_rec")
+                    if last_ord and last_ord.get("symbol") in {active["code"], active["code"].zfill(6), active["data"]}:
+                        if last_ord.get("accepted"):
+                            st.success(f"✅ {last_ord['message']} (주문ID: {last_ord.get('order_id') or '-'})")
+                        else:
+                            st.warning(f"⛔ {last_ord['message']}")
                 cards_html = []
                 for sig in result.signals:
                     badge_cls = (
@@ -3332,8 +3470,32 @@ def _render_ai_center_tab(st: Any) -> None:
                 st.caption("💡 현재 검증된 AFML·Qlib 학습 ML + 퀀트 기준으로 즉시 심사되었습니다. `.env`에 `GEMINI_API_KEY` 추가 시 Gemini LLM 2차 심사까지 자동 결합됩니다.")
 
     with broker_col:
-        st.subheader("🔌 업비트 · 한국투자증권(KIS) 주문 어댑터 테스트")
-        st.caption("`LIVE_TRADING=false` 상태에서는 실제 자금이 나가지 않고 공식 API 페이로드와 리스크 한도만 검증(DRY RUN)합니다.")
+        exec_status = get_execution_status()
+        st.subheader("🔌 업비트 · 한투(KIS) 실주문 자동연동 & 킬스위치")
+        ks_col1, ks_col2 = st.columns([1.4, 1.0], vertical_alignment="center")
+        with ks_col1:
+            st.caption(
+                f"3개 봇(한국·미국·코인)의 모든 매수·매도(손절·익절·시그널 매도)가 브로커 어댑터에 직결되었습니다. "
+                f"오늘 누적 주문: **{exec_status['daily_orders_used']} / {exec_status['daily_max_orders']}회**"
+            )
+        with ks_col2:
+            if exec_status["ui_kill_switch"]:
+                if st.button("🟢 킬스위치 해제 (주문 허용)", width="stretch", key="toggle_kill_off"):
+                    set_ui_kill_switch(False)
+                    st.rerun()
+            else:
+                if st.button("🚨 긴급 정지 (킬스위치 ON)", width="stretch", key="toggle_kill_on"):
+                    set_ui_kill_switch(True)
+                    st.rerun()
+
+        readiness_rows = [
+            {"항목": "① 3개 봇 매수·시그널 매도 브로커 직결", "상태": "✅ 완료", "내용": "한국(KIS) · 미국(KIS) · 코인(업비트) + 중복주문 방지 원장"},
+            {"항목": "② AI 매수 심사 필터 (AFML·Qlib ML)", "상태": "✅ 활성" if ai_enabled else "⚠️ 비활성", "내용": "AI_ENABLED=true 시 학습 ML + OOS 가드 자동 심사"},
+            {"항목": "③ 업비트 / 한투(KIS) API 키 연결", "상태": "✅ 연결" if (exec_status["upbit_configured"] or exec_status["kis_configured"]) else "⬜ 키 미입력", "내용": "로컬 .env에 키 입력 후 sync_env_to_aws.ps1 실행"},
+            {"항목": "④ 실계좌 자동주문 스위치 (LIVE_TRADING)", "상태": "🟢 LIVE ON" if exec_status["live_trading"] else "🔒 DRY RUN", "내용": f"1회 한도 ₩{exec_status['max_order_krw']:,.0f} / ${exec_status['max_order_usd']:,.0f}"},
+        ]
+        st.dataframe(pd.DataFrame(readiness_rows), width="stretch", hide_index=True)
+
         broker_pick = st.segmented_control(
             "브로커 선택",
             options=["upbit", "kis_kr", "kis_us"],
@@ -3416,6 +3578,27 @@ def _render_ai_center_tab(st: Any) -> None:
                 except Exception as exc:
                     st.error(f"브로커 연결 확인 실패: {exc}")
 
+        if exec_status["recent_orders"]:
+            with st.expander(f"🧾 통합 브로커 주문 원장 ({len(exec_status['recent_orders'])}건)", expanded=False):
+                ledger_df = pd.DataFrame(
+                    [
+                        {
+                            "일시": o.get("timestamp", "")[:19].replace("T", " "),
+                            "출처": o.get("source", ""),
+                            "브로커": o.get("broker", ""),
+                            "방향": o.get("side", ""),
+                            "종목": o.get("symbol", ""),
+                            "수량": o.get("quantity", 0),
+                            "금액": o.get("notional", 0),
+                            "모드": "DRY" if o.get("dry_run") else ("VTS" if o.get("paper_account") else "LIVE"),
+                            "결과": "✅" if o.get("accepted") else "⛔",
+                            "메시지": o.get("message", ""),
+                        }
+                        for o in exec_status["recent_orders"][:25]
+                    ]
+                )
+                st.dataframe(ledger_df, width="stretch", hide_index=True)
+
     st.markdown('<div class="section-kicker">PINE SCRIPT V6 &amp; WEBHOOK</div>', unsafe_allow_html=True)
     st.subheader("트레이딩뷰 Pine Script v6 최신 멀티전략 코드")
     if MODERN_PINE_PATH.exists():
@@ -3461,39 +3644,51 @@ def _render_streamlit_app() -> None:
         """
         <style>
         @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
         :root {
             color-scheme: dark;
-            --bg-app: #090C12;
-            --bg-card: #111622;
-            --bg-elevated: #171D2C;
-            --bg-hover: #1D2536;
-            --border: rgba(212, 175, 99, 0.14);
-            --border-strong: rgba(212, 175, 99, 0.34);
-            --accent: #D4AF63;
-            --accent-bright: #E8CA86;
-            --accent-hover: #C49B4B;
+            --black: #000000;
+            --obsidian: #050507;
+            --panel: #0A0A0E;
+            --bg-app: #000000;
+            --bg-card: rgba(5, 5, 7, 0.84);
+            --bg-elevated: rgba(12, 12, 16, 0.92);
+            --bg-hover: rgba(20, 18, 15, 0.96);
+            --gold: #E8C67A;
+            --gold-hi: #FCEAC0;
+            --gold-lo: #C99F4B;
+            --hair: rgba(232, 198, 122, 0.34);
+            --line: rgba(255, 255, 255, 0.09);
+            --border: rgba(255, 255, 255, 0.10);
+            --border-strong: rgba(232, 198, 122, 0.56);
+            --accent: #E8C67A;
+            --accent-bright: #FCEAC0;
+            --accent-hover: #C99F4B;
             --up: #10B981;
             --down: #F43F5E;
-            --warn: #EAB308;
-            --text: #F8FAFC;
-            --text-sub: #94A3B8;
-            --text-muted: #64748B;
+            --warn: #E8C67A;
+            --text: #FFFFFF;
+            --text-sub: rgba(255, 255, 255, 0.64);
+            --text-muted: rgba(255, 255, 255, 0.44);
+            --serif: "Cormorant Garamond", "Bodoni 72", Georgia, serif;
+            --sans: "Plus Jakarta Sans", "IBM Plex Sans KR", "Pretendard", -apple-system, BlinkMacSystemFont, sans-serif;
+            --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
             font-variant-numeric: tabular-nums;
         }
         html, body, .stApp {
             background:
-                radial-gradient(62% 28% at 18% -8%, rgba(212, 175, 99, 0.11), transparent 68%),
-                radial-gradient(48% 24% at 88% -6%, rgba(232, 202, 134, 0.07), transparent 65%),
-                var(--bg-app) !important;
+                radial-gradient(52% 28% at 24% -6%, rgba(232, 198, 122, 0.13), rgba(232, 198, 122, 0.03) 52%, transparent 74%),
+                radial-gradient(46% 24% at 82% -4%, rgba(252, 234, 192, 0.08), rgba(201, 159, 75, 0.02) 55%, transparent 72%),
+                radial-gradient(60% 30% at 50% 108%, rgba(232, 198, 122, 0.06), transparent 68%),
+                var(--black) !important;
             color: var(--text) !important;
-            font-family: 'Pretendard', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+            font-family: var(--sans) !important;
             font-variant-numeric: tabular-nums;
         }
         [data-testid="stHeader"] {
             background: transparent !important;
-            height: 2.3rem !important;
+            height: 2.1rem !important;
         }
         [data-testid="stToolbarActions"],
         [data-testid="stMainMenu"],
@@ -3503,27 +3698,29 @@ def _render_streamlit_app() -> None:
             display: none !important;
         }
         [data-testid="stMainBlockContainer"] {
-            max-width: 1580px !important;
-            padding: 0.25rem 1.35rem 2.5rem !important;
+            max-width: 1560px !important;
+            padding: 0.15rem 1.5rem 2.8rem !important;
         }
-        /* Native Live Ticker Ribbon (zero-iframe, zero-overlap) */
+
+        /* ELDO Obsidian Ticker Ribbon */
         .live-ticker-bar {
             display: flex;
             align-items: center;
             overflow: hidden;
             white-space: nowrap;
-            height: 40px;
-            padding: 0 12px;
-            margin: 0 0 10px;
-            border-radius: 10px;
-            background: #111622;
-            border: 1px solid var(--border);
+            height: 36px;
+            padding: 0 14px;
+            margin: 0 0 12px;
+            border-radius: 999px;
+            background: rgba(5, 5, 7, 0.78);
+            backdrop-filter: blur(14px);
+            border: 1px solid var(--line);
         }
         .live-ticker-track {
             display: inline-flex;
             align-items: center;
-            gap: 22px;
-            animation: mvTickerScroll 38s linear infinite;
+            gap: 24px;
+            animation: mvTickerScroll 42s linear infinite;
         }
         .live-ticker-bar:hover .live-ticker-track {
             animation-play-state: paused;
@@ -3535,54 +3732,54 @@ def _render_streamlit_app() -> None:
         .tk-item {
             display: inline-flex;
             align-items: center;
-            gap: 6px;
-            font-size: .78rem;
+            gap: 7px;
+            font-family: var(--mono);
+            font-size: .72rem;
+            letter-spacing: .03em;
         }
-        .tk-label { color: #CBD5E1; font-weight: 700; }
+        .tk-label { color: rgba(255, 255, 255, 0.56); font-weight: 500; }
         .tk-price { color: #FFFFFF; font-weight: 600; }
-        .tk-up { color: #10B981; font-weight: 700; }
-        .tk-down { color: #F43F5E; font-weight: 700; }
-        .tk-flat { color: #94A3B8; font-weight: 600; }
+        .tk-up { color: #10B981; font-weight: 600; }
+        .tk-down { color: #F43F5E; font-weight: 600; }
+        .tk-flat { color: var(--text-muted); font-weight: 500; }
+
         [data-testid="stSidebar"] > div:first-child {
-            background: #0F131C !important;
-            border-right: 1px solid var(--border) !important;
+            background: #030305 !important;
+            border-right: 1px solid var(--line) !important;
         }
         [data-testid="stCaptionContainer"] p {
             color: var(--text-muted) !important;
-            font-size: .78rem !important;
+            font-size: .76rem !important;
         }
         [data-testid="stMainBlockContainer"] h1 {
-            font-size: 1.38rem !important;
-            font-weight: 750 !important;
-            letter-spacing: -.025em;
-            color: var(--text) !important;
+            font-size: 1.42rem !important;
+            font-weight: 700 !important;
+            letter-spacing: -.02em;
+            color: #FFFFFF !important;
         }
         [data-testid="stMainBlockContainer"] h2 {
-            font-size: 1.12rem !important;
-            font-weight: 700 !important;
-            color: var(--text) !important;
+            font-size: 1.14rem !important;
+            font-weight: 650 !important;
+            color: #FFFFFF !important;
         }
         [data-testid="stMainBlockContainer"] h3 {
-            font-size: .98rem !important;
+            font-size: 1.0rem !important;
             font-weight: 650 !important;
-            color: #E2E8F0 !important;
+            color: #FFFFFF !important;
         }
 
-        /* Sleek Brand Bar */
-        .nav-header {
+        /* ELDO Top Navigation Bar + Editorial Hero Stage */
+        .eldo-bar {
             display: flex;
             align-items: center;
             justify-content: space-between;
             flex-wrap: wrap;
-            gap: 14px;
-            padding: 13px 20px;
-            margin: 6px 0 12px;
-            background: linear-gradient(135deg, rgba(19, 25, 38, 0.96) 0%, rgba(14, 19, 30, 0.98) 100%);
-            border: 1px solid rgba(212, 175, 99, 0.24);
-            border-radius: 14px;
-            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(232, 202, 134, 0.08);
+            gap: 12px;
+            padding: 10px 4px 14px;
+            border-bottom: 1px solid var(--line);
+            margin-bottom: 16px;
         }
-        .nav-brand {
+        .eldo-bar-left {
             display: flex;
             align-items: center;
             gap: 12px;
@@ -3593,115 +3790,156 @@ def _render_streamlit_app() -> None:
             width: 36px;
             height: 36px;
             border-radius: 10px;
-            background: linear-gradient(145deg, #F0D89E 0%, #D4AF63 55%, #B48A3B 100%);
-            color: #090C12;
-            font-weight: 900;
-            font-size: .92rem;
-            box-shadow: 0 6px 18px rgba(212, 175, 99, 0.3);
+            background: linear-gradient(155deg, rgba(232, 198, 122, 0.16) 0%, rgba(5, 5, 7, 0.96) 72%);
+            border: 1px solid rgba(232, 198, 122, 0.44);
+            color: var(--gold-hi);
+            font-family: var(--serif);
+            font-weight: 600;
+            font-size: 1.18rem;
+            letter-spacing: .02em;
+            box-shadow: 0 0 22px rgba(232, 198, 122, 0.14);
         }
-        .nav-title {
-            color: #FAF6EC;
-            font-size: 1.1rem;
-            font-weight: 800;
-            letter-spacing: -.025em;
-        }
-        .nav-subtitle {
-            color: var(--text-sub);
-            font-size: .76rem;
+        .eldo-brand-text {
+            font-family: var(--mono);
+            font-size: .72rem;
+            letter-spacing: .24em;
+            text-transform: uppercase;
+            color: rgba(255, 255, 255, 0.78);
             font-weight: 500;
+        }
+        .eldo-brand-sub {
+            font-size: .7rem;
+            color: var(--text-muted);
+            margin-top: 1px;
         }
         .nav-right {
             display: flex;
             align-items: center;
             flex-wrap: wrap;
-            gap: 10px;
+            gap: 8px;
         }
-        .live-badge {
+        .eldo-hero {
+            text-align: center;
+            padding: 6px 8px 18px;
+            position: relative;
+        }
+        .eldo-hero-title {
+            margin: 0;
+            font-family: var(--serif);
+            font-weight: 400;
+            font-size: clamp(2.15rem, 4.1vw, 3.35rem);
+            line-height: 1.04;
+            letter-spacing: .06em;
+            color: #FFFFFF;
+        }
+        .eldo-hero-title em {
+            font-style: italic;
+            font-weight: 400;
+            letter-spacing: .02em;
+            background: linear-gradient(110deg, #C99F4B 0%, #FCEAC0 42%, #FFFFFF 55%, #E8C67A 76%, #C99F4B 100%);
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+        }
+        .eldo-hero-index {
             display: inline-flex;
             align-items: center;
-            gap: 6px;
-            padding: 5px 12px;
-            border-radius: 999px;
-            background: rgba(212, 175, 99, 0.12);
-            border: 1px solid rgba(212, 175, 99, 0.34);
-            color: var(--accent-bright);
-            font-size: .74rem;
-            font-weight: 700;
+            justify-content: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-top: 9px;
+            font-family: var(--mono);
+            font-size: .64rem;
+            letter-spacing: .26em;
+            text-transform: uppercase;
+            color: var(--text-muted);
         }
-        .live-badge::before {
-            content: "";
-            width: 7px;
-            height: 7px;
+        .eldo-dot {
+            display: inline-block;
+            width: 3px;
+            height: 3px;
             border-radius: 999px;
-            background: #10B981;
-            box-shadow: 0 0 8px rgba(16, 185, 129, 0.75);
+            background: var(--gold);
+            box-shadow: 0 0 8px rgba(252, 234, 192, 0.85);
         }
         .fng-pill {
             display: inline-flex;
             align-items: center;
             gap: 9px;
-            padding: 5px 12px;
+            padding: 6px 14px;
             border-radius: 999px;
-            background: var(--bg-elevated);
-            border: 1px solid var(--border);
-            font-size: .76rem;
+            background: rgba(0, 0, 0, 0.68);
+            backdrop-filter: blur(14px);
+            border: 1px solid var(--hair);
+            font-size: .73rem;
+            transition: border-color .2s ease, box-shadow .2s ease;
+        }
+        .fng-pill:hover {
+            border-color: rgba(252, 234, 192, 0.8);
+            box-shadow: 0 0 26px rgba(232, 198, 122, 0.22);
         }
         .fng-track {
-            width: 56px;
-            height: 5px;
+            width: 52px;
+            height: 4px;
             border-radius: 99px;
-            background: rgba(255, 255, 255, 0.1);
+            background: rgba(255, 255, 255, 0.12);
             overflow: hidden;
         }
         .fng-track span {
             display: block;
             height: 100%;
-            background: linear-gradient(90deg, #F04452, #F59E0B, #00C48C);
+            background: linear-gradient(90deg, #F43F5E, #E8C67A, #10B981);
         }
 
-        /* Intuitive 3-Bot Summary Cards */
+        /* ELDO .tri-card 3-Bot Obsidian Glass Stage Cards */
         .bot-cards-grid {
             display: grid;
             grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 12px;
-            margin: 0 0 14px;
+            gap: 14px;
+            margin: 0 0 18px;
         }
         .bot-card {
-            padding: 15px 18px;
-            border-radius: 14px;
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            box-shadow: 0 4px 18px rgba(0, 0, 0, 0.18);
-            transition: border-color .18s ease;
+            position: relative;
+            padding: 16px 20px 14px;
+            border-radius: 18px;
+            background: rgba(5, 5, 7, 0.82);
+            backdrop-filter: blur(14px);
+            border: 1px solid rgba(255, 255, 255, 0.10);
+            box-shadow: 0 24px 72px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(252, 234, 192, 0.10);
+            transition: transform .22s ease, border-color .22s ease, box-shadow .22s ease;
         }
         .bot-card:hover {
-            border-color: var(--border-strong);
+            transform: translateY(-3px);
+            border-color: rgba(232, 198, 122, 0.58);
+            box-shadow: 0 28px 84px rgba(0, 0, 0, 0.94), 0 0 40px rgba(232, 198, 122, 0.15);
         }
         .bot-card-top {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            margin-bottom: 8px;
+            margin-bottom: 10px;
         }
         .bot-card-name {
             display: flex;
             align-items: center;
-            gap: 8px;
-            color: #E2E8F0;
-            font-size: .86rem;
-            font-weight: 700;
+            gap: 7px;
+            color: var(--text-sub);
+            font-size: .78rem;
+            font-weight: 600;
         }
         .accent-dot {
             display: inline-block;
-            width: 8px;
-            height: 8px;
+            width: 6px;
+            height: 6px;
             border-radius: 999px;
             flex-shrink: 0;
+            box-shadow: 0 0 8px currentColor;
         }
         .bot-card-slots {
+            font-family: var(--mono);
             color: var(--text-muted);
-            font-size: .74rem;
-            font-weight: 600;
+            font-size: .68rem;
+            letter-spacing: .04em;
         }
         .bot-card-body {
             display: flex;
@@ -3711,48 +3949,76 @@ def _render_streamlit_app() -> None:
         }
         .bot-card-amount {
             color: #FFFFFF;
-            font-size: 1.28rem;
-            font-weight: 800;
-            letter-spacing: -.02em;
+            font-size: 1.38rem;
+            font-weight: 750;
+            letter-spacing: -.025em;
+        }
+        .tri-meta {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            margin-top: 11px;
+            padding-top: 9px;
+            border-top: 1px solid rgba(255, 255, 255, 0.07);
+        }
+        .tri-serif {
+            font-family: var(--serif);
+            font-style: italic;
+            font-size: 1.24rem;
+            font-weight: 400;
+            color: rgba(255, 255, 255, 0.9);
+            line-height: 1;
+        }
+        .tri-tag {
+            font-family: var(--mono);
+            font-size: .62rem;
+            letter-spacing: .16em;
+            text-transform: uppercase;
+            color: var(--gold);
         }
         .ret-pill {
-            padding: 3px 8px;
-            border-radius: 6px;
-            font-size: .76rem;
-            font-weight: 750;
+            padding: 3px 9px;
+            border-radius: 999px;
+            font-family: var(--mono);
+            font-size: .72rem;
+            font-weight: 600;
         }
-        .ret-up { background: rgba(0, 196, 140, 0.14); color: #00C48C; }
-        .ret-down { background: rgba(240, 68, 82, 0.14); color: #F04452; }
-        .ret-flat { background: rgba(148, 163, 184, 0.14); color: #CBD5E1; }
+        .ret-up { background: rgba(16, 185, 129, 0.13); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.25); }
+        .ret-down { background: rgba(244, 63, 94, 0.13); color: #FB7185; border: 1px solid rgba(244, 63, 94, 0.25); }
+        .ret-flat { background: rgba(255, 255, 255, 0.06); color: rgba(255, 255, 255, 0.65); border: 1px solid var(--line); }
 
-        /* Clean Segmented Primary Tabs */
+        /* ELDO Stage Grid/Focus Pill Tab Rail */
         [data-baseweb="tab-list"] {
             gap: 6px !important;
-            padding: 5px !important;
-            background: var(--bg-card) !important;
-            border: 1px solid var(--border) !important;
-            border-radius: 12px !important;
-            margin-bottom: 14px !important;
+            padding: 5px 6px !important;
+            background: rgba(5, 5, 7, 0.86) !important;
+            backdrop-filter: blur(14px) !important;
+            border: 1px solid var(--line) !important;
+            border-radius: 999px !important;
+            margin-bottom: 16px !important;
+            box-shadow: 0 12px 38px rgba(0, 0, 0, 0.75) !important;
         }
         [data-baseweb="tab"] {
-            height: 40px !important;
-            padding: 0 16px !important;
-            border-radius: 9px !important;
+            height: 38px !important;
+            padding: 0 18px !important;
+            border-radius: 999px !important;
             color: var(--text-sub) !important;
-            font-size: .86rem !important;
-            font-weight: 650 !important;
+            font-size: .82rem !important;
+            font-weight: 600 !important;
+            letter-spacing: .01em !important;
             background: transparent !important;
-            border: none !important;
-            transition: all .16s ease !important;
+            border: 1px solid transparent !important;
+            transition: all .18s ease !important;
         }
         [data-baseweb="tab"]:hover {
             color: #FFFFFF !important;
-            background: rgba(255, 255, 255, 0.05) !important;
+            border-color: rgba(232, 198, 122, 0.28) !important;
+            background: rgba(232, 198, 122, 0.06) !important;
         }
         [data-baseweb="tab"][aria-selected="true"] {
-            color: #090C12 !important;
-            background: linear-gradient(135deg, #ECD294 0%, #D4AF63 100%) !important;
-            box-shadow: 0 4px 14px rgba(212, 175, 99, 0.28) !important;
+            color: #000000 !important;
+            background: linear-gradient(135deg, #FCEAC0 0%, #E8C67A 100%) !important;
+            box-shadow: 0 0 26px rgba(232, 198, 122, 0.30) !important;
             font-weight: 750 !important;
         }
         [data-baseweb="tab-highlight"],
@@ -3764,55 +4030,59 @@ def _render_streamlit_app() -> None:
         .studio-symbol {
             display: flex;
             align-items: center;
-            gap: 8px;
-            padding: 6px 12px;
-            border-radius: 10px;
+            gap: 10px;
+            padding: 8px 16px;
+            border-radius: 14px;
             background: var(--bg-card);
-            border: 1px solid var(--border);
-            min-height: 40px;
+            backdrop-filter: blur(12px);
+            border: 1px solid var(--line);
+            min-height: 44px;
         }
         .studio-code {
             color: #FFFFFF;
-            font-size: .96rem;
-            font-weight: 800;
+            font-family: var(--mono);
+            font-size: .95rem;
+            font-weight: 700;
+            letter-spacing: .03em;
         }
         .studio-name {
             color: var(--text-sub);
             font-size: .82rem;
-            font-weight: 600;
+            font-weight: 500;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
         }
         .studio-exchange {
             margin-left: auto;
-            padding: 2px 8px;
-            border-radius: 6px;
-            background: rgba(212, 175, 99, 0.14);
-            border: 1px solid rgba(212, 175, 99, 0.3);
-            color: var(--accent-bright);
-            font-size: .68rem;
-            font-weight: 700;
+            padding: 3px 10px;
+            border-radius: 999px;
+            background: rgba(232, 198, 122, 0.10);
+            border: 1px solid var(--hair);
+            color: var(--gold-hi);
+            font-family: var(--mono);
+            font-size: .64rem;
+            letter-spacing: .12em;
+            font-weight: 600;
         }
         .dock-heading {
             display: flex;
             align-items: center;
             justify-content: space-between;
             padding: 0 2px 8px;
-            color: #F1F5F9;
-            font-size: .86rem;
-            font-weight: 750;
+            color: #FFFFFF;
+            font-size: .84rem;
+            font-weight: 650;
         }
         .dock-hint {
-            color: var(--text-muted);
-            font-size: .72rem;
-            font-weight: 600;
+            font-family: var(--mono);
+            color: var(--gold);
+            font-size: .66rem;
+            letter-spacing: .08em;
         }
 
         /* Bot Clean Header */
-        .bot-header-clean {
-            padding: 4px 0 10px;
-        }
+        .bot-header-clean { padding: 4px 0 10px; }
         .bot-header-meta {
             display: flex;
             align-items: center;
@@ -3821,100 +4091,123 @@ def _render_streamlit_app() -> None:
         }
         .bot-header-title {
             color: #FFFFFF;
-            font-size: 1.15rem;
-            font-weight: 800;
+            font-size: 1.16rem;
+            font-weight: 750;
             letter-spacing: -.02em;
         }
         .bot-header-sub {
             margin: 5px 0 0;
             color: var(--text-sub);
-            font-size: .82rem;
+            font-size: .8rem;
         }
         .soft-pill {
-            padding: 3px 9px;
+            padding: 3px 10px;
             border-radius: 999px;
-            background: var(--bg-elevated);
-            border: 1px solid var(--border);
+            background: rgba(0, 0, 0, 0.65);
+            border: 1px solid var(--line);
             color: var(--text-sub);
-            font-size: .72rem;
-            font-weight: 600;
+            font-family: var(--mono);
+            font-size: .68rem;
+            font-weight: 500;
         }
         .sub-label {
             margin: 6px 0 8px;
-            color: #E2E8F0;
-            font-size: .88rem;
-            font-weight: 700;
+            color: rgba(255, 255, 255, 0.9);
+            font-size: .86rem;
+            font-weight: 650;
         }
 
-        /* Native Streamlit Surfaces & Controls */
+        /* ELDO Obsidian Glass Surfaces & 1px Champagne Showcase Frames */
         [data-testid="stMetric"],
         [data-testid="stDataFrame"],
         [data-testid="stAlert"],
         [data-testid="stExpander"],
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            background: rgba(5, 5, 7, 0.84) !important;
+            backdrop-filter: blur(12px) !important;
+            border: 1px solid rgba(255, 255, 255, 0.09) !important;
+            border-radius: 16px !important;
+            box-shadow: 0 18px 50px rgba(0, 0, 0, 0.72) !important;
+        }
         .stPlotlyChart {
-            background: var(--bg-card) !important;
-            border: 1px solid var(--border) !important;
-            border-radius: 12px !important;
-            box-shadow: 0 4px 18px rgba(0, 0, 0, 0.16) !important;
+            background: #050507 !important;
+            border: 1px solid rgba(232, 198, 122, 0.28) !important;
+            border-radius: 16px !important;
+            overflow: hidden !important;
+            box-shadow: 0 0 64px rgba(232, 198, 122, 0.09), 0 36px 96px rgba(0, 0, 0, 0.92) !important;
         }
         [data-testid="stMetric"] {
             padding: 14px 16px !important;
+            transition: border-color .2s ease !important;
+        }
+        [data-testid="stMetric"]:hover {
+            border-color: rgba(232, 198, 122, 0.36) !important;
         }
         [data-testid="stMetricLabel"] p {
-            color: var(--text-sub) !important;
-            font-size: .76rem !important;
-            font-weight: 600 !important;
+            color: var(--text-muted) !important;
+            font-family: var(--mono) !important;
+            font-size: .7rem !important;
+            letter-spacing: .05em !important;
+            font-weight: 500 !important;
         }
         [data-testid="stMetricValue"] {
             color: #FFFFFF !important;
-            font-size: 1.2rem !important;
-            font-weight: 800 !important;
+            font-size: 1.24rem !important;
+            font-weight: 750 !important;
+            letter-spacing: -.02em !important;
         }
         [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Up"]) {
-            color: var(--up) !important;
-            background: rgba(0, 196, 140, 0.14) !important;
-            border-radius: 6px;
+            color: #34D399 !important;
+            background: rgba(16, 185, 129, 0.12) !important;
+            border-radius: 999px;
         }
         [data-testid="stMetricDelta"]:has([data-testid="stMetricDeltaIcon-Down"]) {
-            color: var(--down) !important;
-            background: rgba(240, 68, 82, 0.14) !important;
-            border-radius: 6px;
+            color: #FB7185 !important;
+            background: rgba(244, 63, 94, 0.12) !important;
+            border-radius: 999px;
         }
         [data-testid="stIFrame"] {
-            border: 1px solid var(--border) !important;
-            border-radius: 0 !important;
-            background: transparent !important;
+            border: 1px solid rgba(232, 198, 122, 0.24) !important;
+            border-radius: 14px !important;
+            background: #050507 !important;
+            box-shadow: 0 24px 70px rgba(0, 0, 0, 0.85) !important;
         }
+
+        /* ELDO Hairline Pill Secondary Buttons & Liquid Gold Primary CTA */
         [data-testid="stButton"] > button,
         [data-testid="stDownloadButton"] > button {
-            min-height: 38px;
-            padding: 6px 14px !important;
-            border: 1px solid var(--border) !important;
-            border-radius: 10px !important;
-            background: var(--bg-card) !important;
-            color: #E2E8F0 !important;
-            font-size: .82rem !important;
+            min-height: 40px;
+            padding: 6px 16px !important;
+            border: 1px solid rgba(255, 255, 255, 0.12) !important;
+            border-radius: 12px !important;
+            background: rgba(5, 5, 7, 0.78) !important;
+            backdrop-filter: blur(12px) !important;
+            color: rgba(255, 255, 255, 0.86) !important;
+            font-size: .8rem !important;
             font-weight: 600 !important;
             justify-content: flex-start;
-            transition: all .15s ease !important;
+            transition: all .2s ease !important;
         }
         [data-testid="stButton"] > button:hover,
         [data-testid="stDownloadButton"] > button:hover {
-            background: var(--bg-hover) !important;
-            border-color: rgba(212, 175, 99, 0.55) !important;
-            color: var(--accent-bright) !important;
+            background: rgba(16, 14, 11, 0.92) !important;
+            border-color: rgba(232, 198, 122, 0.62) !important;
+            color: var(--gold-hi) !important;
+            box-shadow: 0 0 24px rgba(232, 198, 122, 0.16) !important;
         }
         [data-testid="stButton"] > button[kind="primary"] {
-            background: linear-gradient(135deg, #ECD294 0%, #C99F4B 100%) !important;
+            background: linear-gradient(135deg, #FCEAC0 0%, #E8C67A 100%) !important;
             border-color: transparent !important;
-            color: #090C12 !important;
+            color: #000000 !important;
             font-weight: 750 !important;
+            letter-spacing: .01em !important;
             justify-content: center;
-            box-shadow: 0 4px 16px rgba(212, 175, 99, 0.28) !important;
+            box-shadow: 0 0 30px rgba(232, 198, 122, 0.26) !important;
         }
         [data-testid="stButton"] > button[kind="primary"]:hover {
-            background: linear-gradient(135deg, #F4DFAC 0%, #D4AF63 100%) !important;
-            color: #090C12 !important;
+            background: linear-gradient(135deg, #FFF3D4 0%, #F0D28E 100%) !important;
+            color: #000000 !important;
+            box-shadow: 0 0 42px rgba(232, 198, 122, 0.42) !important;
         }
         input, textarea,
         [data-baseweb="input"],
@@ -3922,25 +4215,29 @@ def _render_streamlit_app() -> None:
         [data-testid="stDateInputField"],
         [data-testid="stNumberInput"] button,
         [data-testid="stDateInput"] button {
-            background: var(--bg-card) !important;
-            color: var(--text) !important;
-            border-color: var(--border) !important;
-            border-radius: 10px !important;
-            font-size: .82rem !important;
+            background: rgba(5, 5, 7, 0.88) !important;
+            color: #FFFFFF !important;
+            border-color: rgba(255, 255, 255, 0.12) !important;
+            border-radius: 12px !important;
+            font-size: .8rem !important;
         }
         [data-testid="stButtonGroup"] button {
-            border-radius: 8px !important;
-            font-size: .78rem !important;
-            font-weight: 650 !important;
+            border-radius: 999px !important;
+            font-size: .76rem !important;
+            font-weight: 600 !important;
         }
 
-        /* Shared Sections & Signal Cards */
+        /* ELDO Editorial Banners, Kickers & Signal Cards */
         .bot-banner {
-            margin: 2px 0 14px;
-            padding: 16px 20px;
-            border: 1px solid var(--border);
-            border-radius: 14px;
-            background: var(--bg-card);
+            margin: 2px 0 16px;
+            padding: 18px 22px;
+            border: 1px solid rgba(232, 198, 122, 0.24);
+            border-radius: 18px;
+            background:
+                radial-gradient(60% 140% at 0% 0%, rgba(232, 198, 122, 0.08), transparent 65%),
+                rgba(5, 5, 7, 0.86);
+            backdrop-filter: blur(14px);
+            box-shadow: 0 22px 60px rgba(0, 0, 0, 0.82);
         }
         .bot-banner-top {
             display: flex;
@@ -3950,37 +4247,41 @@ def _render_streamlit_app() -> None:
             gap: 8px;
             margin-bottom: 6px;
         }
-        .bot-banner h3 { margin: 0 0 4px !important; font-size: 1.08rem !important; color: #FFFFFF !important; }
-        .bot-banner p { margin: 0; color: var(--text-sub); font-size: .82rem; }
+        .bot-banner h3 { margin: 0 0 5px !important; font-size: 1.08rem !important; color: #FFFFFF !important; font-weight: 700 !important; }
+        .bot-banner p { margin: 0; color: var(--text-sub); font-size: .8rem; line-height: 1.5; }
         .pill-chip {
-            padding: 3px 9px;
+            padding: 3px 11px;
             border-radius: 999px;
-            border: 1px solid var(--border);
-            background: var(--bg-elevated);
-            color: var(--text-sub);
-            font-size: .7rem;
-            font-weight: 650;
+            border: 1px solid var(--hair);
+            background: rgba(0, 0, 0, 0.65);
+            color: var(--gold-hi);
+            font-family: var(--mono);
+            font-size: .64rem;
+            letter-spacing: .08em;
+            font-weight: 500;
         }
         .section-kicker {
-            margin: .8rem 0 .25rem;
-            color: var(--accent) !important;
-            font-size: .68rem;
-            font-weight: 750;
-            letter-spacing: .12em;
+            margin: 1.0rem 0 .35rem;
+            color: var(--gold) !important;
+            font-family: var(--mono);
+            font-size: .64rem;
+            font-weight: 600;
+            letter-spacing: .22em;
             text-transform: uppercase;
         }
-        .tv-up, .flow-positive { color: var(--up) !important; font-weight: 700; }
-        .tv-down, .flow-negative { color: var(--down) !important; font-weight: 700; }
+        .tv-up, .flow-positive { color: #34D399 !important; font-weight: 700; }
+        .tv-down, .flow-negative { color: #FB7185 !important; font-weight: 700; }
         .tv-flat, .flow-neutral { color: var(--text) !important; }
-        .trend-status { margin-top: 5px; font-size: .74rem; font-weight: 650; }
+        .trend-status { margin-top: 5px; font-size: .74rem; font-weight: 600; }
         .flow-value {
-            padding: 14px 16px;
-            border: 1px solid var(--border);
-            border-radius: 12px;
+            padding: 15px 18px;
+            border: 1px solid var(--line);
+            border-radius: 16px;
             background: var(--bg-card);
+            box-shadow: 0 14px 40px rgba(0, 0, 0, 0.72);
         }
-        .flow-value span { color: var(--text-sub); font-size: .76rem; }
-        .flow-value strong { display: block; margin-top: 6px; font-size: 1.12rem; }
+        .flow-value span { color: var(--text-muted); font-size: .74rem; }
+        .flow-value strong { display: block; margin-top: 6px; font-size: 1.15rem; }
         .tv-signal-grid {
             display: grid;
             grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -3988,11 +4289,13 @@ def _render_streamlit_app() -> None:
             margin: 12px 0;
         }
         .tv-signal-card {
-            padding: 13px 14px;
-            border: 1px solid var(--border);
-            border-radius: 12px;
+            padding: 14px 15px;
+            border: 1px solid var(--line);
+            border-radius: 14px;
             background: var(--bg-card);
+            transition: border-color .18s ease;
         }
+        .tv-signal-card:hover { border-color: var(--hair); }
         .tv-signal-head {
             display: flex;
             align-items: center;
@@ -4000,30 +4303,30 @@ def _render_streamlit_app() -> None:
             gap: 4px;
             margin-bottom: 6px;
         }
-        .tv-signal-cat { color: var(--text-muted); font-size: .64rem; font-weight: 700; text-transform: uppercase; }
-        .tv-badge { padding: 2px 7px; border-radius: 999px; font-size: .66rem; font-weight: 750; }
-        .tv-badge-bull { background: rgba(0, 196, 140, 0.16); color: #00C48C; }
-        .tv-badge-neutral { background: rgba(245, 158, 11, 0.16); color: #F59E0B; }
-        .tv-badge-bear { background: rgba(240, 68, 82, 0.16); color: #F04452; }
+        .tv-signal-cat { font-family: var(--mono); color: var(--text-muted); font-size: .62rem; letter-spacing: .1em; text-transform: uppercase; }
+        .tv-badge { padding: 2px 8px; border-radius: 999px; font-family: var(--mono); font-size: .64rem; font-weight: 700; }
+        .tv-badge-bull { background: rgba(16, 185, 129, 0.14); color: #34D399; }
+        .tv-badge-neutral { background: rgba(232, 198, 122, 0.14); color: var(--gold-hi); }
+        .tv-badge-bear { background: rgba(244, 63, 94, 0.14); color: #FB7185; }
         .tv-signal-name { color: #FFFFFF; font-size: .82rem; font-weight: 700; margin-bottom: 4px; }
-        .tv-signal-headline { color: #CBD5E1; font-size: .75rem; margin-bottom: 4px; }
+        .tv-signal-headline { color: rgba(255, 255, 255, 0.76); font-size: .74rem; margin-bottom: 4px; }
         .tv-signal-detail { color: var(--text-muted); font-size: .7rem; line-height: 1.45; }
         .tp-box {
-            padding: 12px 14px;
-            border: 1px solid var(--border);
-            border-radius: 12px;
+            padding: 14px 16px;
+            border: 1px solid var(--line);
+            border-radius: 16px;
             background: var(--bg-card);
-            margin-bottom: 8px;
+            margin-bottom: 10px;
         }
         .tp-box-title {
-            color: #F8FAFC;
+            color: #FFFFFF;
             font-size: .82rem;
-            font-weight: 750;
+            font-weight: 700;
             margin-bottom: 8px;
         }
         .tp-row {
-            padding: 7px 0;
-            border-top: 1px solid rgba(148, 163, 184, 0.1);
+            padding: 8px 0;
+            border-top: 1px solid rgba(255, 255, 255, 0.07);
         }
         .tp-row:first-of-type { border-top: none; padding-top: 2px; }
         .tp-row-head {
@@ -4033,145 +4336,172 @@ def _render_streamlit_app() -> None:
             gap: 8px;
             margin-bottom: 3px;
         }
-        .tp-badge {
-            padding: 2px 8px;
-            border-radius: 999px;
-            font-size: .7rem;
-            font-weight: 800;
-        }
-        .tp-grade { color: #E2E8F0; font-size: .76rem; font-weight: 700; }
-        .tp-price { color: #FFFFFF; font-size: .78rem; font-weight: 800; margin-left: auto; }
-        .tp-date { color: var(--text-muted); font-size: .7rem; }
-        .tp-why { color: var(--text-sub); font-size: .72rem; line-height: 1.4; }
-        .studio-live-price { color: #FFFFFF; font-size: .96rem; font-weight: 800; margin-left: 6px; }
+        .tp-badge { padding: 2px 9px; border-radius: 999px; font-size: .68rem; font-weight: 800; }
+        .tp-grade { color: rgba(255, 255, 255, 0.88); font-size: .75rem; font-weight: 650; }
+        .tp-price { font-family: var(--mono); color: #FFFFFF; font-size: .78rem; font-weight: 700; margin-left: auto; }
+        .tp-date { font-family: var(--mono); color: var(--text-muted); font-size: .68rem; }
+        .tp-why { color: var(--text-sub); font-size: .72rem; line-height: 1.42; }
+        .studio-live-price { font-family: var(--mono); color: #FFFFFF; font-size: .96rem; font-weight: 700; margin-left: 6px; }
         .sess-pill {
-            display: inline-flex; align-items: center; gap: 5px;
-            padding: 4px 10px; border-radius: 999px;
-            background: var(--bg-elevated); border: 1px solid var(--border);
-            color: var(--text-sub); font-size: .7rem; font-weight: 650;
+            display: inline-flex; align-items: center; gap: 6px;
+            padding: 5px 12px; border-radius: 999px;
+            background: rgba(0, 0, 0, 0.66); border: 1px solid var(--line);
+            color: var(--text-sub); font-family: var(--mono); font-size: .66rem; letter-spacing: .06em;
         }
-        .sess-dot-on { width: 6px; height: 6px; border-radius: 999px; background: #10B981; box-shadow: 0 0 6px #10B981; }
-        .sess-dot-off { width: 6px; height: 6px; border-radius: 999px; background: #64748B; }
+        .sess-dot-on { width: 5px; height: 5px; border-radius: 999px; background: #10B981; box-shadow: 0 0 8px #10B981; }
+        .sess-dot-off { width: 5px; height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.25); }
         .bot-card-subrow {
             display: flex; align-items: center; justify-content: space-between;
-            margin-top: 8px; font-size: .72rem; color: var(--text-muted);
+            margin-top: 9px; font-size: .72rem; color: var(--text-muted);
         }
         .bot-card-bar {
-            height: 4px; border-radius: 999px; margin-top: 6px;
-            background: rgba(148, 163, 184, 0.14); overflow: hidden;
+            height: 3px; border-radius: 999px; margin-top: 6px;
+            background: rgba(255, 255, 255, 0.08); overflow: hidden;
         }
         .bot-card-bar > span { display: block; height: 100%; border-radius: 999px; }
         .suit-wrap {
-            padding: 11px 14px; margin-bottom: 8px;
-            border-radius: 12px; background: var(--bg-card);
-            border: 1px solid var(--border);
+            padding: 13px 16px; margin-bottom: 10px;
+            border-radius: 16px; background: var(--bg-card);
+            border: 1px solid var(--line);
         }
         .suit-head {
             display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
-            margin-bottom: 8px;
+            margin-bottom: 9px;
         }
-        .suit-title { color: var(--text-sub); font-size: .74rem; font-weight: 700; }
-        .suit-verdict { color: #FFFFFF; font-size: .82rem; font-weight: 700; }
+        .suit-title { font-family: var(--mono); color: var(--gold); font-size: .68rem; letter-spacing: .1em; text-transform: uppercase; }
+        .suit-verdict { color: #FFFFFF; font-size: .84rem; font-weight: 700; }
         .suit-drivers { margin-left: auto; color: var(--text-muted); font-size: .72rem; }
         .suit-track {
-            position: relative; height: 8px; border-radius: 999px;
-            background: linear-gradient(90deg, #F43F5E 0%, #F59E0B 45%, #D4AF63 68%, #10B981 100%);
+            position: relative; height: 7px; border-radius: 999px;
+            background: linear-gradient(90deg, #F43F5E 0%, #C99F4B 48%, #E8C67A 72%, #10B981 100%);
         }
         .suit-pin {
-            position: absolute; top: -4px; width: 16px; height: 16px;
-            margin-left: -8px; border-radius: 999px;
-            background: #FFFFFF; border: 3px solid #090C12;
-            box-shadow: 0 0 10px rgba(255, 255, 255, 0.65);
+            position: absolute; top: -4px; width: 15px; height: 15px;
+            margin-left: -7px; border-radius: 999px;
+            background: #FFFFFF; border: 3px solid #000000;
+            box-shadow: 0 0 12px rgba(252, 234, 192, 0.8);
         }
         .suit-scale {
             display: flex; justify-content: space-between;
-            margin-top: 5px; font-size: .66rem; color: var(--text-muted);
+            margin-top: 6px; font-family: var(--mono); font-size: .64rem; color: var(--text-muted);
         }
         .pos-track-grid {
-            display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-            gap: 10px; margin: 6px 0 14px;
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 12px; margin: 6px 0 16px;
         }
         .pos-track-card {
-            padding: 12px 14px; border-radius: 12px;
-            background: var(--bg-card); border: 1px solid var(--border);
-            transition: border-color .18s ease, transform .15s ease;
+            padding: 14px 16px; border-radius: 16px;
+            background: var(--bg-card); border: 1px solid var(--line);
+            box-shadow: 0 16px 44px rgba(0, 0, 0, 0.78);
+            transition: border-color .2s ease, transform .18s ease;
         }
-        .pos-track-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+        .pos-track-card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
         .pos-track-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
-        .pos-track-code { color: var(--text-muted); font-size: .72rem; font-weight: 600; }
-        .pos-track-price-line { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 9px; }
-        .pos-live-price { color: #FFFFFF; font-size: 1.02rem; font-weight: 800; }
-        .pos-tv-link { color: var(--accent-bright) !important; font-size: .72rem; font-weight: 700; text-decoration: none; }
+        .pos-track-code { font-family: var(--mono); color: var(--text-muted); font-size: .7rem; }
+        .pos-track-price-line { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+        .pos-live-price { color: #FFFFFF; font-size: 1.04rem; font-weight: 750; }
+        .pos-tv-link { color: var(--gold-hi) !important; font-family: var(--mono); font-size: .68rem; font-weight: 600; text-decoration: none; }
         .pos-range-bar {
-            position: relative; height: 6px; border-radius: 999px;
-            background: rgba(148, 163, 184, 0.16); margin: 4px 0 6px;
+            position: relative; height: 5px; border-radius: 999px;
+            background: rgba(255, 255, 255, 0.1); margin: 4px 0 7px;
         }
-        .pos-range-fill { height: 100%; border-radius: 999px; opacity: 0.7; }
+        .pos-range-fill { height: 100%; border-radius: 999px; opacity: 0.78; }
         .pos-buy-tick {
-            position: absolute; top: -3px; width: 2px; height: 12px;
-            background: rgba(248, 250, 252, 0.65);
+            position: absolute; top: -3px; width: 2px; height: 11px;
+            background: rgba(255, 255, 255, 0.7);
         }
         .pos-cur-pin {
-            position: absolute; top: -4px; width: 14px; height: 14px;
-            margin-left: -7px; border-radius: 999px;
-            border: 2px solid #090C12; box-shadow: 0 0 8px rgba(255, 255, 255, 0.45);
+            position: absolute; top: -4px; width: 13px; height: 13px;
+            margin-left: -6px; border-radius: 999px;
+            border: 2px solid #000000; box-shadow: 0 0 10px rgba(252, 234, 192, 0.6);
         }
         .pos-range-labels {
             display: flex; justify-content: space-between; gap: 6px;
-            font-size: .68rem; color: var(--text-muted);
+            font-family: var(--mono); font-size: .64rem; color: var(--text-muted);
         }
         .podium-grid {
             display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 10px; margin: 10px 0 14px;
+            gap: 12px; margin: 10px 0 14px;
         }
         .podium-card {
-            padding: 13px 15px; border-radius: 12px;
-            background: var(--bg-card); border: 1px solid var(--border);
+            padding: 15px 17px; border-radius: 16px;
+            background: var(--bg-card); border: 1px solid var(--line);
+            box-shadow: 0 18px 50px rgba(0, 0, 0, 0.8);
+            transition: border-color .2s ease;
         }
+        .podium-card:hover { border-color: var(--hair); }
         .podium-gold {
-            background: linear-gradient(135deg, rgba(212, 175, 99, 0.13) 0%, rgba(17, 22, 34, 0.98) 65%);
-            border-color: rgba(212, 175, 99, 0.48);
+            background:
+                radial-gradient(80% 120% at 0% 0%, rgba(232, 198, 122, 0.14), transparent 65%),
+                rgba(5, 5, 7, 0.92);
+            border-color: rgba(232, 198, 122, 0.52);
+            box-shadow: 0 0 36px rgba(232, 198, 122, 0.12), 0 22px 60px rgba(0, 0, 0, 0.9);
         }
-        .podium-top { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
-        .podium-medal { font-size: .78rem; font-weight: 800; color: var(--accent-bright); }
-        .podium-setup { font-size: .68rem; color: var(--text-sub); padding: 2px 7px; border-radius: 999px; background: var(--bg-elevated); }
-        .podium-score { margin-left: auto; font-size: .82rem; font-weight: 800; color: #FFFFFF; }
-        .podium-name { color: #FFFFFF; font-size: .95rem; font-weight: 800; margin-bottom: 5px; }
-        .podium-name span { color: var(--text-muted); font-size: .76rem; font-weight: 600; margin-left: 4px; }
-        .podium-price-row { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; }
-        .podium-price-row strong { color: #F8FAFC; font-size: .92rem; }
-        .podium-move { margin-left: auto; font-size: .7rem; color: var(--accent-bright); font-weight: 700; }
-        .podium-levels { font-size: .72rem; color: var(--text-sub); }
+        .podium-top { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
+        .podium-medal { font-size: .78rem; font-weight: 750; color: var(--gold-hi); }
+        .podium-setup { font-family: var(--mono); font-size: .64rem; color: var(--text-sub); padding: 2px 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); }
+        .podium-score { margin-left: auto; font-family: var(--mono); font-size: .82rem; font-weight: 750; color: #FFFFFF; }
+        .podium-name { color: #FFFFFF; font-size: .96rem; font-weight: 750; margin-bottom: 6px; }
+        .podium-name span { font-family: var(--mono); color: var(--text-muted); font-size: .72rem; font-weight: 500; margin-left: 5px; }
+        .podium-price-row { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+        .podium-price-row strong { color: #FFFFFF; font-size: .95rem; }
+        .podium-move { margin-left: auto; font-family: var(--mono); font-size: .68rem; color: var(--gold); font-weight: 600; }
+        .podium-levels { font-family: var(--mono); font-size: .68rem; color: var(--text-sub); }
         .breadth-tug {
-            display: flex; height: 10px; border-radius: 999px; overflow: hidden;
-            background: rgba(148, 163, 184, 0.15); margin: 6px 0 8px;
+            display: flex; height: 9px; border-radius: 999px; overflow: hidden;
+            background: rgba(255, 255, 255, 0.08); margin: 6px 0 8px;
         }
         .breadth-tug-up { background: linear-gradient(90deg, #059669, #10B981); }
-        .breadth-tug-flat { background: #64748B; }
+        .breadth-tug-flat { background: rgba(255, 255, 255, 0.25); }
         .breadth-tug-down { background: linear-gradient(90deg, #E11D48, #F43F5E); }
         .quant-ref-grid {
             display: grid;
             grid-template-columns: repeat(4, minmax(0, 1fr));
-            gap: 10px;
-            margin: 6px 0 14px;
+            gap: 12px;
+            margin: 6px 0 16px;
         }
         .quant-ref-card {
-            padding: 11px 13px;
-            border-radius: 12px;
+            padding: 13px 15px;
+            border-radius: 16px;
             background: var(--bg-card);
-            border: 1px solid var(--border);
+            border: 1px solid var(--line);
+            transition: border-color .2s ease, transform .18s ease;
         }
+        .quant-ref-card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
         .quant-ref-head {
             display: flex;
             align-items: center;
             justify-content: space-between;
             gap: 6px;
-            margin-bottom: 3px;
+            margin-bottom: 4px;
         }
-        .quant-ref-head strong { color: #FFFFFF; font-size: .8rem; font-weight: 750; }
-        .quant-ref-head a { color: var(--accent-bright) !important; font-size: .7rem; font-weight: 700; text-decoration: none; }
-        .quant-ref-repo { color: var(--accent); font-size: .68rem; font-weight: 600; margin-bottom: 5px; }
-        .quant-ref-desc { color: var(--text-sub); font-size: .72rem; line-height: 1.42; }
+        .quant-ref-head strong { color: #FFFFFF; font-size: .8rem; font-weight: 700; }
+        .quant-ref-head a { font-family: var(--mono); color: var(--gold-hi) !important; font-size: .66rem; font-weight: 600; text-decoration: none; }
+        .quant-ref-repo { font-family: var(--mono); color: var(--gold); font-size: .64rem; margin-bottom: 5px; }
+        .quant-ref-desc { color: var(--text-sub); font-size: .72rem; line-height: 1.45; }
+        .eldo-foot {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin-top: 30px;
+            padding: 18px 4px 10px;
+            border-top: 1px solid var(--line);
+            color: var(--text-muted);
+            font-size: .72rem;
+        }
+        .eldo-foot-right {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 14px;
+            font-family: var(--mono);
+            font-size: .64rem;
+            letter-spacing: .12em;
+            text-transform: uppercase;
+            color: rgba(232, 198, 122, 0.72);
+        }
         @media (max-width: 1100px) {
             .quant-ref-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
@@ -4183,9 +4513,9 @@ def _render_streamlit_app() -> None:
         }
         .scan-card {
             margin-bottom: 10px;
-            padding: 15px;
-            border: 1px solid var(--border);
-            border-radius: 12px;
+            padding: 16px;
+            border: 1px solid var(--line);
+            border-radius: 16px;
             background: var(--bg-card);
         }
         .scan-card-grid {
@@ -4198,12 +4528,12 @@ def _render_streamlit_app() -> None:
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            padding: 7px 14px;
+            padding: 7px 16px;
             margin-top: 8px;
-            border-radius: 8px;
-            background: linear-gradient(135deg, #ECD294 0%, #D4AF63 100%);
-            color: #090C12 !important;
-            font-size: .8rem;
+            border-radius: 999px;
+            background: linear-gradient(135deg, #FCEAC0 0%, #E8C67A 100%);
+            color: #000000 !important;
+            font-size: .78rem;
             font-weight: 750;
             text-decoration: none;
         }
@@ -4213,22 +4543,22 @@ def _render_streamlit_app() -> None:
             gap: 10px;
             margin-bottom: 1.1rem;
             padding-bottom: .9rem;
-            border-bottom: 1px solid var(--border);
+            border-bottom: 1px solid var(--line);
         }
-        .brand-name { color: #FFFFFF; font-size: .95rem; font-weight: 800; }
-        .brand-caption { color: var(--text-muted); font-size: .7rem; }
+        .brand-name { color: #FFFFFF; font-size: .95rem; font-weight: 750; }
+        .brand-caption { font-family: var(--mono); color: var(--gold); font-size: .64rem; letter-spacing: .12em; text-transform: uppercase; }
         .sidebar-note {
             margin-top: 1rem;
             padding: 12px 14px;
-            border: 1px solid var(--border);
-            border-radius: 12px;
+            border: 1px solid var(--line);
+            border-radius: 14px;
             background: var(--bg-card);
             color: var(--text-sub);
             font-size: .76rem;
             line-height: 1.55;
         }
         [data-testid="stProgress"] > div { background: rgba(255, 255, 255, 0.08) !important; }
-        [data-testid="stProgress"] > div > div { background: linear-gradient(90deg, #D4AF63, #10B981) !important; }
+        [data-testid="stProgress"] > div > div { background: linear-gradient(90deg, #C99F4B, #FCEAC0) !important; }
 
         @media (max-width: 1180px) {
             .tv-signal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -4237,7 +4567,7 @@ def _render_streamlit_app() -> None:
             .bot-cards-grid { grid-template-columns: 1fr; }
         }
         @media (max-width: 768px) {
-            [data-testid="stMainBlockContainer"] { padding: 0.4rem 0.65rem 1.8rem !important; }
+            [data-testid="stMainBlockContainer"] { padding: 0.4rem 0.7rem 1.8rem !important; }
             .tv-signal-grid, .scan-card-grid { grid-template-columns: 1fr; }
             [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
             [data-testid="stColumn"] { width: 100% !important; flex: 1 1 100% !important; }
@@ -4349,7 +4679,7 @@ def _render_streamlit_app() -> None:
             unsafe_allow_html=True,
         )
 
-    # 2. Clean Brand Header Bar
+    # 2. ELDO Top Minimal Navigation Bar + Editorial Hero Stage
     cnn_reading, _ = _cached_cnn_index()
     if cnn_reading is None:
         cnn_score_text, cnn_rating_text, cnn_meter_width, cnn_cls = "—", "연결 확인", "0%", "tv-flat"
@@ -4366,29 +4696,38 @@ def _render_streamlit_app() -> None:
     )
     st.markdown(
         f"""
-        <div class="nav-header">
-          <div class="nav-brand">
+        <div class="eldo-bar">
+          <div class="eldo-bar-left">
             <span class="brand-icon">M</span>
             <div>
-              <div class="nav-title">MinhoView</div>
-              <div class="nav-subtitle">TradingView 슈퍼차트 · 한국·미국·코인 AI 모의투자 스튜디오</div>
+              <div class="eldo-brand-text">MINHOVIEW</div>
+              <div class="eldo-brand-sub">Autonomous AI Trading &amp; Quant Studio</div>
             </div>
           </div>
           <div class="nav-right">
             {session_badges_html}
             <span class="fng-pill">
-              <span style="color:#94A3B8;">공포·탐욕</span>
+              <span style="color:rgba(255,255,255,0.52);">공포·탐욕</span>
               <strong style="color:#FFFFFF;">{cnn_score_text}</strong>
               <span class="fng-track"><span style="width:{cnn_meter_width};"></span></span>
               <span class="{cnn_cls}">{html.escape(cnn_rating_text)}</span>
             </span>
           </div>
         </div>
+        <div class="eldo-hero">
+          <h1 class="eldo-hero-title">MINHOVIEW <em>Terminal</em></h1>
+          <div class="eldo-hero-index">
+            <span>KRX EQUITIES</span><span class="eldo-dot"></span>
+            <span>US EQUITIES</span><span class="eldo-dot"></span>
+            <span>UPBIT CRYPTO</span><span class="eldo-dot"></span>
+            <span>AFML QUANT AI</span>
+          </div>
+        </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # 3. Intuitive 3-Bot Live Portfolio Strip (with Real-Time Mark-to-Market Tracking)
+    # 3. ELDO .tri-card Obsidian Glass 3-Bot Live Portfolio Strip
     kr_raw_acct = _summarize_bot_account(load_account, default_initial=float(INITIAL_CAPITAL), currency="KRW")
     us_raw_acct = _summarize_bot_account(load_us_account, default_initial=float(US_INITIAL_CAPITAL), currency="USD")
     coin_raw_acct = _summarize_bot_account(load_upbit_account, default_initial=float(INITIAL_CAPITAL), currency="KRW")
@@ -4401,7 +4740,7 @@ def _render_streamlit_app() -> None:
     us_summary = _summarize_bot_account(load_us_account, default_initial=float(US_INITIAL_CAPITAL), currency="USD", live_quotes=us_live_q)
     coin_summary = _summarize_bot_account(load_upbit_account, default_initial=float(INITIAL_CAPITAL), currency="KRW", live_quotes=coin_live_q)
 
-    def _sleek_bot_card(label: str, dot_color: str, s: dict[str, Any]) -> str:
+    def _sleek_bot_card(label: str, serif_name: str, mono_tag: str, dot_color: str, s: dict[str, Any]) -> str:
         eq = f"${s['equity']:,.2f}" if s["currency"] == "USD" else f"₩{s['equity']:,.0f}"
         pnl_v = float(s["pnl"])
         pnl_str = (
@@ -4411,13 +4750,13 @@ def _render_streamlit_app() -> None:
         )
         ret = float(s["return_pct"])
         pill_cls = "ret-up" if ret > 0 else ("ret-down" if ret < 0 else "ret-flat")
-        live_tag = ' · <span style="color:#10B981;">LIVE</span>' if s.get("is_live") else ""
+        live_tag = ' · <span style="color:#34D399;">LIVE</span>' if s.get("is_live") else ""
         inv_pct = float(s.get("invested_ratio", 0.0))
         return (
             f'<div class="bot-card">'
             f'  <div class="bot-card-top">'
-            f'    <span class="bot-card-name"><span class="accent-dot" style="background:{dot_color};"></span>{html.escape(label)}</span>'
-            f'    <span class="bot-card-slots">보유 {s["holdings_count"]}/5 · {html.escape(str(s["last_updated"]))}{live_tag}</span>'
+            f'    <span class="bot-card-name"><span class="accent-dot" style="background:{dot_color};color:{dot_color};"></span>{html.escape(label)}</span>'
+            f'    <span class="bot-card-slots">{s["holdings_count"]}/5 · {html.escape(str(s["last_updated"]))}{live_tag}</span>'
             f"  </div>"
             f'  <div class="bot-card-body">'
             f'    <span class="bot-card-amount">{eq}</span>'
@@ -4427,15 +4766,19 @@ def _render_streamlit_app() -> None:
             f'    <span>평가손익 {html.escape(pnl_str)}</span>'
             f'    <span>투자비중 {inv_pct:.0f}%</span>'
             f'  </div>'
-            f'  <div class="bot-card-bar"><span style="width:{inv_pct:.1f}%;background:{dot_color};"></span></div>'
+            f'  <div class="bot-card-bar"><span style="width:{inv_pct:.1f}%;background:linear-gradient(90deg,{dot_color},#FCEAC0);"></span></div>'
+            f'  <div class="tri-meta">'
+            f'    <span class="tri-serif">{html.escape(serif_name)}</span>'
+            f'    <span class="tri-tag">{html.escape(mono_tag)}</span>'
+            f'  </div>'
             f"</div>"
         )
 
     st.markdown(
         '<div class="bot-cards-grid">'
-        + _sleek_bot_card("🇰🇷 한국주식 봇", "#60A5FA", kr_summary)
-        + _sleek_bot_card("🇺🇸 미국주식 봇", "#D4AF63", us_summary)
-        + _sleek_bot_card("🪙 코인 봇", "#10B981", coin_summary)
+        + _sleek_bot_card("🇰🇷 한국주식 봇", "Korea", "@KRX · KIS", "#60A5FA", kr_summary)
+        + _sleek_bot_card("🇺🇸 미국주식 봇", "United States", "@US · NASDAQ", "#E8C67A", us_summary)
+        + _sleek_bot_card("🪙 코인 봇", "Crypto", "@UPBIT · 24H", "#10B981", coin_summary)
         + "</div>",
         unsafe_allow_html=True,
     )
@@ -4809,6 +5152,21 @@ def _render_streamlit_app() -> None:
 
     with ai_tab:
         _render_ai_center_tab(st)
+
+    st.markdown(
+        """
+        <div class="eldo-foot">
+          <div>© 2026 MinhoView Terminal · Autonomous Quant &amp; 3-Bot Studio</div>
+          <div class="eldo-foot-right">
+            <span>AFML PURGED-CV</span>
+            <span>QLIB ALPHA30</span>
+            <span>KIS · UPBIT BRIDGE</span>
+            <span>AWS SEOUL</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 if __name__ == "__main__":

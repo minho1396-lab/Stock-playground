@@ -508,7 +508,8 @@ def _close_position(
     trade_date: str,
     price: float,
     reason: str,
-) -> None:
+    detail_reason: str | None = None,
+) -> dict[str, Any]:
     quantity = float(position["shares"])
     buy_cost = (
         float(position["buy_price"]) * quantity + float(position["buy_fee"])
@@ -519,6 +520,7 @@ def _close_position(
     realized_pnl = net_proceeds - buy_cost
     return_pct = realized_pnl / buy_cost * 100
     account["cash"] = round(float(account["cash"]) + net_proceeds, 2)
+    trade_label = reason if reason in {"손절", "목표익절", "시그널 매도"} else "목표익절"
     account["closed_trades"].append(
         {
             "ticker": ticker,
@@ -530,22 +532,24 @@ def _close_position(
             "shares": quantity,
             "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
-            "reason": "손절" if reason == "손절" else "목표익절",
+            "reason": trade_label,
         }
     )
+    log_reason = detail_reason or ("-2 ATR 손절" if trade_label == "손절" else ("+3 ATR 목표익절" if trade_label == "목표익절" else trade_label))
     record_trade_event(
         account,
-        side="손절" if reason == "손절" else "목표익절",
+        side=trade_label,
         ticker=ticker,
         name=str(position["name"]),
         price=price,
         quantity=quantity,
         fee_tax=sell_fee,
-        reason="-2 ATR 손절" if reason == "손절" else "+3 ATR 목표익절",
+        reason=log_reason,
         realized_pnl=realized_pnl,
         return_pct=return_pct,
     )
     del account["holdings"][ticker]
+    return {"ticker": ticker, "name": str(position["name"]), "shares": quantity, "price": price, "reason": log_reason}
 
 
 def update_account(
@@ -556,6 +560,8 @@ def update_account(
     ai_evaluator: Any | None = None,
     force_rescan: bool = False,
     daily_frames: dict[str, pd.DataFrame] | None = None,
+    broker_executor: Any | None = None,
+    enable_signal_exit: bool = False,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -587,14 +593,15 @@ def update_account(
                 prices = _validated_bar(daily_bars[ticker], ticker)
                 stop_price = float(position["stop_price"])
                 target_price = float(position["target_price"])
+                closed_info: dict[str, Any] | None = None
                 if prices["low"] <= stop_price:
                     fill_price = prices["open"] if prices["open"] < stop_price else stop_price
-                    _close_position(account, ticker, position, date_key, fill_price, "손절")
+                    closed_info = _close_position(account, ticker, position, date_key, fill_price, "손절")
                 elif prices["high"] >= target_price:
                     fill_price = (
                         prices["open"] if prices["open"] > target_price else target_price
                     )
-                    _close_position(
+                    closed_info = _close_position(
                         account,
                         ticker,
                         position,
@@ -603,7 +610,37 @@ def update_account(
                         "목표익절",
                     )
                 else:
-                    position["current_price"] = prices["close"]
+                    sig_exit, sig_reason = (False, "")
+                    if enable_signal_exit and daily_frames and ticker in daily_frames:
+                        from live_executor import evaluate_chart_sell_signal
+
+                        sig_exit, sig_reason = evaluate_chart_sell_signal(daily_frames[ticker])
+                    if sig_exit:
+                        closed_info = _close_position(
+                            account,
+                            ticker,
+                            position,
+                            date_key,
+                            prices["close"],
+                            "시그널 매도",
+                            detail_reason=sig_reason,
+                        )
+                    else:
+                        position["current_price"] = prices["close"]
+                if closed_info is not None and broker_executor is not None:
+                    b_rec = broker_executor(
+                        market="UPBIT",
+                        symbol=ticker,
+                        name=closed_info["name"],
+                        side="SELL",
+                        price=closed_info["price"],
+                        quantity=closed_info["shares"],
+                        source="UPBIT_BOT",
+                        signal_reason=closed_info["reason"],
+                        idempotency_key=f"UPBIT:{date_key}:{ticker}:SELL",
+                    )
+                    account.setdefault("broker_orders", []).append(b_rec)
+                    account["broker_orders"] = account["broker_orders"][-100:]
         else:
             for ticker, position in account["holdings"].items():
                 if ticker in daily_bars:
@@ -732,6 +769,21 @@ def update_account(
                     fee_tax=buy_fee,
                     reason=entry_reason,
                 )
+                if broker_executor is not None:
+                    b_rec = broker_executor(
+                        market="UPBIT",
+                        symbol=ticker,
+                        name=name,
+                        side="BUY",
+                        price=close_price,
+                        quantity=quantity,
+                        krw_amount=gross_cost,
+                        source="UPBIT_BOT",
+                        signal_reason=entry_reason,
+                        idempotency_key=f"UPBIT:{date_key}:{ticker}:BUY",
+                    )
+                    account.setdefault("broker_orders", []).append(b_rec)
+                    account["broker_orders"] = account["broker_orders"][-100:]
 
         equity = float(account["cash"]) + sum(
             float(position["current_price"]) * float(position["shares"])
@@ -818,11 +870,14 @@ def run_daily_update(
             )
             if held_history.empty or held_history.index[-1].date() + timedelta(days=1) != trade_day:
                 raise RuntimeError(f"{ticker} 보유 종목의 확정 일봉 데이터를 찾지 못했습니다.")
+            frames[ticker] = held_history
             bars[ticker] = held_history.iloc[-1].to_dict()
 
     candidates = scan_candidates(
         markets, frames, btc_is_bullish, strategy_mode=strategy_mode
     )
+    from live_executor import execute_signal_order
+
     return update_account(
         trade_day,
         candidates,
@@ -830,4 +885,6 @@ def run_daily_update(
         data_path,
         force_rescan=force_rescan,
         daily_frames=frames,
+        broker_executor=execute_signal_order if api is None else None,
+        enable_signal_exit=(strategy_mode == "tv_modern"),
     )

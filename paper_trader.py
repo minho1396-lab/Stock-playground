@@ -149,7 +149,8 @@ def _close_position(
     trade_date: str,
     price: float,
     reason: str,
-) -> None:
+    detail_reason: str | None = None,
+) -> dict[str, Any]:
     shares = int(position["shares"])
     buy_cost = float(position["buy_price"]) * shares + float(position["buy_fee"])
     gross_proceeds = price * shares
@@ -173,6 +174,7 @@ def _close_position(
             "reason": reason,
         }
     )
+    log_reason = detail_reason or ("-2 ATR 손절" if reason == "손절" else ("+3 ATR 목표익절" if reason == "목표익절" else reason))
     record_trade_event(
         account,
         side=reason,
@@ -181,11 +183,12 @@ def _close_position(
         price=price,
         quantity=shares,
         fee_tax=sell_fee + tax,
-        reason="-2 ATR 손절" if reason == "손절" else "+3 ATR 목표익절",
+        reason=log_reason,
         realized_pnl=realized_pnl,
         return_pct=return_pct,
     )
     del account["holdings"][ticker]
+    return {"ticker": ticker, "name": str(position["name"]), "shares": shares, "price": price, "reason": log_reason}
 
 
 def update_account(
@@ -194,6 +197,9 @@ def update_account(
     api: Any,
     data_path: str | Path = DEFAULT_DATA_PATH,
     ai_evaluator: Any | None = None,
+    broker_executor: Any | None = None,
+    enable_signal_exit: bool = False,
+    held_frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Apply one close's exits, entries, and equity snapshot exactly once."""
     if isinstance(trade_date, datetime):
@@ -220,22 +226,53 @@ def update_account(
             prices = _ohlc_for_day(api, ticker, date_key)
             low_hit = prices["저가"] <= float(position["stop_price"])
             target_hit = prices["고가"] >= float(position["target_price"])
+            closed_info: dict[str, Any] | None = None
             if low_hit:
                 fill_price = (
                     prices["시가"]
                     if prices["시가"] < float(position["stop_price"])
                     else float(position["stop_price"])
                 )
-                _close_position(account, ticker, position, date_key, fill_price, "손절")
+                closed_info = _close_position(account, ticker, position, date_key, fill_price, "손절")
             elif target_hit:
                 fill_price = (
                     prices["시가"]
                     if prices["시가"] > float(position["target_price"])
                     else float(position["target_price"])
                 )
-                _close_position(account, ticker, position, date_key, fill_price, "목표익절")
+                closed_info = _close_position(account, ticker, position, date_key, fill_price, "목표익절")
             else:
-                position["current_price"] = prices["종가"]
+                sig_exit, sig_reason = (False, "")
+                if enable_signal_exit and held_frames and ticker in held_frames:
+                    from live_executor import evaluate_chart_sell_signal
+
+                    sig_exit, sig_reason = evaluate_chart_sell_signal(held_frames[ticker])
+                if sig_exit:
+                    closed_info = _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        prices["종가"],
+                        "시그널 매도",
+                        detail_reason=sig_reason,
+                    )
+                else:
+                    position["current_price"] = prices["종가"]
+            if closed_info is not None and broker_executor is not None:
+                b_rec = broker_executor(
+                    market="KRX",
+                    symbol=ticker,
+                    name=closed_info["name"],
+                    side="SELL",
+                    price=closed_info["price"],
+                    quantity=closed_info["shares"],
+                    source="KR_BOT",
+                    signal_reason=closed_info["reason"],
+                    idempotency_key=f"KRX:{date_key}:{ticker}:SELL",
+                )
+                account.setdefault("broker_orders", []).append(b_rec)
+                account["broker_orders"] = account["broker_orders"][-100:]
 
         if not candidates.empty:
             sorted_candidates = candidates.copy()
@@ -345,6 +382,20 @@ def update_account(
                     fee_tax=buy_fee,
                     reason=entry_reason,
                 )
+                if broker_executor is not None:
+                    b_rec = broker_executor(
+                        market="KRX",
+                        symbol=ticker,
+                        name=name,
+                        side="BUY",
+                        price=close_price,
+                        quantity=shares,
+                        source="KR_BOT",
+                        signal_reason=entry_reason,
+                        idempotency_key=f"KRX:{date_key}:{ticker}:BUY",
+                    )
+                    account.setdefault("broker_orders", []).append(b_rec)
+                    account["broker_orders"] = account["broker_orders"][-100:]
 
         equity = float(account["cash"]) + sum(
             float(position["current_price"]) * int(position["shares"])
@@ -405,4 +456,22 @@ def run_daily_update(
         end_date=effective_date,
         send_alert=False,
     )
-    return update_account(effective_date, candidates, api, data_path)
+    from live_executor import execute_signal_order
+    from live_market_tracker import fetch_live_ohlcv
+
+    held_frames: dict[str, pd.DataFrame] = {}
+    if strategy_mode in {"swing_3d", "tv_modern"}:
+        for held_ticker in account.get("holdings", {}):
+            try:
+                held_frames[held_ticker] = fetch_live_ohlcv(f"{str(held_ticker).zfill(6)}.KS", "일봉")
+            except Exception:
+                continue
+    return update_account(
+        effective_date,
+        candidates,
+        api,
+        data_path,
+        broker_executor=execute_signal_order,
+        enable_signal_exit=(strategy_mode in {"swing_3d", "tv_modern"}),
+        held_frames=held_frames,
+    )
