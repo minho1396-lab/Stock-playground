@@ -208,3 +208,54 @@ def test_us_mid_long_swing_sepa_rs_and_50sma_chandelier_exit():
         pos, {"open": 141.0, "high": 142.0, "low": 139.0, "close": 140.0}, date(2026, 12, 18), broken_df
     )
     assert ex2 is True and "50일선" in reason2
+
+
+def test_us_earnings_avoidance_and_partial_tp1_runner(tmp_path):
+    from datetime import date
+    from us_paper_trader import is_within_earnings_window
+
+    # 1. Earnings within ±3 days blocks entry; 15 days away allows entry
+    near, msg = is_within_earnings_window(
+        "NVDA", date(2026, 12, 18), earnings_lookup=lambda t: date(2026, 12, 20)
+    )
+    assert near is True and "실적발표" in msg
+    far, _ = is_within_earnings_window(
+        "NVDA", date(2026, 12, 18), earnings_lookup=lambda t: date(2027, 1, 10)
+    )
+    assert far is False
+
+    # 2. update_account skips NVDA (near earnings) and enters AAPL (far from earnings), then TP1 sells 50%!
+    path = tmp_path / "us_tp1.json"
+    cands = pd.DataFrame(
+        [
+            {"ticker": "NVDA", "name": "엔비디아", "current_price": 100.0, "stop_price": 92.0, "target_price": 120.0, "dollar_volume": 2e9},
+            {"ticker": "AAPL", "name": "애플", "current_price": 200.0, "stop_price": 186.0, "target_price": 240.0, "dollar_volume": 1e9},
+        ]
+    )
+    a1 = update_account(
+        "20261215",
+        cands,
+        {},
+        data_path=path,
+        enable_partial_tp=True,
+        earnings_checker=lambda t, d: (True, "실적발표 임박") if t == "NVDA" else (False, ""),
+    )
+    assert "NVDA" not in a1["holdings"]
+    assert "AAPL" in a1["holdings"]
+    orig_qty = a1["holdings"]["AAPL"]["shares"]
+
+    # TP1 target ($240) hit -> sells 50% and keeps risk-free runner with raised stop & expanded TP2!
+    a2 = update_account(
+        "20261216",
+        pd.DataFrame(),
+        {"AAPL": {"open": 236.0, "high": 244.0, "low": 234.0, "close": 242.0}},
+        data_path=path,
+        enable_partial_tp=True,
+    )
+    assert "AAPL" in a2["holdings"]
+    runner = a2["holdings"]["AAPL"]
+    assert runner["tp1_taken"] is True
+    assert runner["shares"] == pytest.approx(orig_qty * 0.5, rel=1e-3)
+    assert runner["stop_price"] >= runner["buy_price"] * 1.005
+    assert runner["target_price"] > 240.0
+    assert a2["closed_trades"][-1]["reason"] == "분할익절(TP1)"

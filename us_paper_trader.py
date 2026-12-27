@@ -280,6 +280,60 @@ def _market_bullish_mid_long(spy_frame: pd.DataFrame) -> bool:
 
 
 US_MID_LONG_MAX_STAGNANT_DAYS = 60  # Rotate stagnant US swings after ~60 calendar days (<+3%)
+US_EARNINGS_AVOID_DAYS = 3  # Avoid entering US swings within ±3 calendar days of earnings
+
+
+def _fetch_next_earnings_date(ticker: str) -> date | None:
+    """Best-effort yfinance next earnings date lookup (returns None cleanly if unavailable)."""
+    try:
+        import yfinance as yf
+
+        cal = yf.Ticker(ticker).calendar
+        raw_val: Any = None
+        if isinstance(cal, dict):
+            raw_val = cal.get("Earnings Date") or cal.get("earningsDate")
+        elif isinstance(cal, pd.DataFrame) and not cal.empty:
+            if "Earnings Date" in cal.index:
+                raw_val = cal.loc["Earnings Date"].iloc[0]
+            elif "Earnings Date" in cal.columns:
+                raw_val = cal["Earnings Date"].iloc[0]
+        if isinstance(raw_val, (list, tuple)) and raw_val:
+            raw_val = raw_val[0]
+        if raw_val is None:
+            return None
+        if isinstance(raw_val, datetime):
+            return raw_val.date()
+        if isinstance(raw_val, date):
+            return raw_val
+        parsed = pd.to_datetime(raw_val, errors="coerce")
+        if pd.isna(parsed):
+            return None
+        return parsed.date()
+    except Exception:
+        return None
+
+
+def is_within_earnings_window(
+    ticker: str,
+    trade_date: date,
+    *,
+    window_days: int = US_EARNINGS_AVOID_DAYS,
+    earnings_lookup: Any | None = None,
+) -> tuple[bool, str]:
+    """Return (True, reason) if ticker's earnings date falls within ±window_days of trade_date."""
+    lookup_fn = earnings_lookup or _fetch_next_earnings_date
+    try:
+        earn_dt = lookup_fn(ticker)
+    except Exception:
+        earn_dt = None
+    if earn_dt is None:
+        return False, ""
+    if isinstance(earn_dt, datetime):
+        earn_dt = earn_dt.date()
+    diff_days = (earn_dt - trade_date).days
+    if -1 <= diff_days <= window_days:
+        return True, f"실적발표 임박 회피 ({earn_dt.isoformat()}, D{diff_days:+d})"
+    return False, ""
 
 
 def evaluate_us_mid_long_exit(
@@ -632,6 +686,72 @@ def _close_position(
     return {"ticker": ticker, "name": str(position["name"]), "shares": quantity, "price": price, "reason": log_reason}
 
 
+def _partial_close_position(
+    account: dict[str, Any],
+    ticker: str,
+    position: dict[str, Any],
+    trade_date: str,
+    price: float,
+    close_price_today: float,
+) -> dict[str, Any]:
+    """Take 50% partial profit at TP1 and convert remaining 50% into a risk-free runner."""
+    orig_qty = float(position["shares"])
+    sell_qty = round(orig_qty * 0.5, 4)
+    rem_qty = round(orig_qty - sell_qty, 4)
+    orig_buy_fee = float(position["buy_fee"])
+    sold_buy_fee = round(orig_buy_fee * (sell_qty / orig_qty), 4)
+    buy_p = float(position["buy_price"])
+    buy_cost = buy_p * sell_qty + sold_buy_fee
+    gross_proceeds = price * sell_qty
+    sell_fee = gross_proceeds * SELL_FEE_RATE
+    net_proceeds = gross_proceeds - sell_fee
+    realized_pnl = net_proceeds - buy_cost
+    return_pct = realized_pnl / buy_cost * 100.0
+    account["cash"] = round(float(account["cash"]) + net_proceeds, 4)
+    reason_txt = "1차 목표 50% 분할익절 · 잔여 50% 본절+50일선 러너 전환"
+    account["closed_trades"].append(
+        {
+            "ticker": ticker,
+            "name": position["name"],
+            "buy_date": position["buy_date"],
+            "sell_date": trade_date,
+            "buy_price": buy_p,
+            "sell_price": round(price, 4),
+            "shares": sell_qty,
+            "return_pct": round(return_pct, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "reason": "분할익절(TP1)",
+        }
+    )
+    record_trade_event(
+        account,
+        side="분할익절",
+        ticker=ticker,
+        name=str(position["name"]),
+        price=price,
+        quantity=sell_qty,
+        fee_tax=sell_fee,
+        reason=reason_txt,
+        realized_pnl=realized_pnl,
+        return_pct=return_pct,
+    )
+    orig_target = float(position["target_price"])
+    position["shares"] = rem_qty
+    position["buy_fee"] = round(max(0.0, orig_buy_fee - sold_buy_fee), 4)
+    position["tp1_taken"] = True
+    position["stop_price"] = round(max(float(position["stop_price"]), buy_p * 1.005), 4)
+    position["target_price"] = round(buy_p + max(orig_target - buy_p, buy_p * 0.12) * 1.75, 4)
+    position["current_price"] = round(close_price_today, 4)
+    return {
+        "ticker": ticker,
+        "name": str(position["name"]),
+        "shares": sell_qty,
+        "price": price,
+        "reason": reason_txt,
+        "idempotency_suffix": "TP1_SELL",
+    }
+
+
 def update_account(
     trade_date: str | date,
     candidates: pd.DataFrame,
@@ -642,7 +762,9 @@ def update_account(
     daily_frames: dict[str, pd.DataFrame] | None = None,
     broker_executor: Any | None = None,
     enable_signal_exit: bool = False,
+    enable_partial_tp: bool = False,
     exit_style: str = "chart",
+    earnings_checker: Any | None = None,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -698,9 +820,20 @@ def update_account(
                     fill_price = (
                         prices["open"] if prices["open"] > target_price else target_price
                     )
-                    closed_info = _close_position(
-                        account, ticker, position, date_key, fill_price, "목표익절"
-                    )
+                    if enable_partial_tp and not position.get("tp1_taken") and float(position["shares"]) >= 0.0004:
+                        closed_info = _partial_close_position(
+                            account, ticker, position, date_key, fill_price, prices["close"]
+                        )
+                    else:
+                        closed_info = _close_position(
+                            account,
+                            ticker,
+                            position,
+                            date_key,
+                            fill_price,
+                            "목표익절",
+                            detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else None,
+                        )
                 else:
                     sig_exit, sig_reason = (False, "")
                     if enable_signal_exit and daily_frames and ticker in daily_frames:
@@ -728,6 +861,7 @@ def update_account(
                     else:
                         position["current_price"] = round(prices["close"], 4)
                 if closed_info is not None and broker_executor is not None:
+                    idem_suffix = str(closed_info.get("idempotency_suffix") or "SELL")
                     b_rec = broker_executor(
                         market="US",
                         symbol=ticker,
@@ -737,7 +871,7 @@ def update_account(
                         quantity=closed_info["shares"],
                         source="US_BOT",
                         signal_reason=closed_info["reason"],
-                        idempotency_key=f"US:{date_key}:{ticker}:SELL",
+                        idempotency_key=f"US:{date_key}:{ticker}:{idem_suffix}",
                     )
                     account.setdefault("broker_orders", []).append(b_rec)
                     account["broker_orders"] = account["broker_orders"][-100:]
@@ -764,6 +898,11 @@ def update_account(
                 ticker = str(candidate["ticker"]).upper()
                 if ticker in account["holdings"]:
                     continue
+                if earnings_checker is not None:
+                    near_earn, earn_msg = earnings_checker(ticker, parsed_date)
+                    if near_earn:
+                        LOGGER.info("미국주식 %s %s — 진입 보류", ticker, earn_msg)
+                        continue
                 close_price = float(candidate["current_price"])
                 stop_price = float(candidate["stop_price"])
                 target_price = float(candidate["target_price"])
@@ -997,5 +1136,7 @@ def run_daily_update(
         daily_frames=frames,
         broker_executor=execute_signal_order if api is None else None,
         enable_signal_exit=(strategy_mode in {"tv_modern", "swing_mid_long"}),
+        enable_partial_tp=(strategy_mode in {"tv_modern", "swing_mid_long"}),
         exit_style="mid_long" if strategy_mode == "swing_mid_long" else "chart",
+        earnings_checker=is_within_earnings_window if (api is None and strategy_mode == "swing_mid_long") else None,
     )

@@ -197,3 +197,41 @@ def test_kr_short_swing_breakeven_trailing_timestop_and_double_buy_rank():
         )
     )
     assert ranked.iloc[0]["티커"] == "000002"
+
+
+def test_kr_partial_tp1_sells_half_and_converts_remainder_to_breakeven_runner(tmp_path):
+    path = tmp_path / "kr_tp1.json"
+    cands = candidate()
+    day1 = update_account(TRADE_DATE, cands, FakeStockApi({}), path, enable_partial_tp=True)
+    orig_shares = day1["holdings"]["005930"]["shares"]
+    orig_target = float(day1["holdings"]["005930"]["target_price"])
+    assert orig_shares >= 2
+
+    # TP1 target hit -> sells 50% and keeps remaining 50% as breakeven+tax runner!
+    day2 = update_account(
+        "20261215",
+        pd.DataFrame(),
+        FakeStockApi({"005930": bar(opening=orig_target - 10, high=orig_target + 20, low=orig_target - 15, close=orig_target + 10)}),
+        path,
+        enable_partial_tp=True,
+    )
+    assert "005930" in day2["holdings"]
+    runner = day2["holdings"]["005930"]
+    assert runner["tp1_taken"] is True
+    assert runner["shares"] == orig_shares - (orig_shares // 2)
+    assert runner["stop_price"] >= runner["buy_price"] * 1.005
+    assert runner["target_price"] > orig_target
+    assert day2["closed_trades"][-1]["reason"] == "분할익절(TP1)"
+
+    # Runner hits expanded TP2 target -> closes remaining 50% cleanly
+    tp2 = runner["target_price"]
+    day3 = update_account(
+        "20261216",
+        pd.DataFrame(),
+        FakeStockApi({"005930": bar(opening=tp2 - 5, high=tp2 + 15, low=tp2 - 10, close=tp2 + 10)}),
+        path,
+        enable_partial_tp=True,
+    )
+    assert "005930" not in day3["holdings"]
+    assert len(day3["closed_trades"]) == 2
+    assert day3["closed_trades"][-1]["reason"] == "목표익절"

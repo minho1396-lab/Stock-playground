@@ -501,6 +501,9 @@ SCALP_MAX_HOLD_BARS = 16  # 16 * 15m = 4 hours max hold time-stop
 SCALP_COOLDOWN_MINUTES = 30
 SCALP_MAX_ENTRIES_PER_CYCLE = MAX_HOLDINGS
 SCALP_MAX_SPREAD_PCT = 0.25  # Reject illiquid coins with wide bid-ask spread > 0.25%
+SCALP_MIN_ATR_PCT = 0.28  # Low-volatility sleep threshold (must exceed ~0.22% fee+spread friction)
+SCALP_LOSS_STREAK_LIMIT = 3  # Trigger circuit breaker after 3 consecutive losing exits
+SCALP_CIRCUIT_COOLDOWN_MINUTES = 120  # 2-hour cooling-off pause on new entries
 STABLECOIN_TICKERS: frozenset[str] = frozenset(
     {"KRW-USDT", "KRW-USDC", "KRW-USDS", "KRW-DAI", "KRW-TUSD", "KRW-FDUSD", "KRW-PYUSD"}
 )
@@ -541,6 +544,11 @@ def find_scalp_candidate(
     atr = float(cur["atr14"])
     vol_ma = float(cur["vol_ma20_prev"])
     if close <= 0 or atr <= 0 or vol_ma <= 0:
+        return None
+    # Low-volatility sleep filter (r/algotrading): skip flat markets where fees + spread eat edge
+    atr_pct = (atr / close) * 100.0
+    min_atr_needed = max(SCALP_MIN_ATR_PCT, (spread_pct or 0.0) + 0.18)
+    if atr_pct < min_atr_needed:
         return None
 
     rvol = float(cur["volume"]) / vol_ma
@@ -1273,6 +1281,58 @@ def _recently_exited_cooldown(
     return False
 
 
+def _scalp_circuit_breaker_active(
+    account: dict[str, Any],
+    now_ts: datetime,
+    *,
+    streak_limit: int = SCALP_LOSS_STREAK_LIMIT,
+    cooldown_minutes: int = SCALP_CIRCUIT_COOLDOWN_MINUTES,
+) -> tuple[bool, str]:
+    """Pause new scalping entries for 2 hours after 3 consecutive losing exits (open exits still run)."""
+    # 1. Check persisted circuit-breaker expiry first
+    until_raw = str(account.get("scalp_circuit_until") or "")
+    if until_raw:
+        try:
+            until_dt = datetime.fromisoformat(until_raw)
+            if until_dt.tzinfo is None:
+                until_dt = until_dt.replace(tzinfo=KST)
+            if now_ts < until_dt:
+                return True, f"연속 손절 냉각기 가동 중 ({until_dt.strftime('%H:%M KST')}까지 신규진입 휴식)"
+        except ValueError:
+            pass
+
+    # 2. Check latest consecutive closed scalp exits inside recent 12h window
+    exit_events = [
+        ev
+        for ev in reversed(account.get("trade_logs", [])[-30:])
+        if ev.get("side") in {"손절", "목표익절", "시그널 매도"} and ev.get("realized_pnl") is not None
+    ]
+    if len(exit_events) < streak_limit:
+        return False, ""
+
+    loss_streak = 0
+    latest_loss_dt: datetime | None = None
+    for ev in exit_events[:streak_limit]:
+        pnl_v = float(ev.get("realized_pnl") or 0.0)
+        if pnl_v < 0:
+            loss_streak += 1
+            if latest_loss_dt is None:
+                try:
+                    dt = datetime.fromisoformat(str(ev.get("timestamp") or ""))
+                    latest_loss_dt = dt if dt.tzinfo is not None else dt.replace(tzinfo=KST)
+                except ValueError:
+                    latest_loss_dt = now_ts
+        else:
+            break
+
+    if loss_streak >= streak_limit and latest_loss_dt is not None:
+        until_dt = latest_loss_dt + timedelta(minutes=cooldown_minutes)
+        if now_ts < until_dt:
+            account["scalp_circuit_until"] = until_dt.isoformat(timespec="minutes")
+            return True, f"연속 {loss_streak}회 손절 냉각기 발동 ({until_dt.strftime('%H:%M KST')}까지 휴식)"
+    return False, ""
+
+
 def update_scalp_account(
     bar_timestamp: datetime,
     candidates: pd.DataFrame,
@@ -1374,9 +1434,16 @@ def update_scalp_account(
                 account.setdefault("broker_orders", []).append(b_rec)
                 account["broker_orders"] = account["broker_orders"][-100:]
 
-        # 2. Process fast scalping entries (capped per 15m bar to avoid correlation overload & save API quota)
+        # 2. Check consecutive-loss circuit breaker before opening any new scalp positions
+        circuit_on, circuit_msg = _scalp_circuit_breaker_active(account, bar_dt)
+        if circuit_on:
+            LOGGER.warning("업비트 스캘핑 %s", circuit_msg)
+        else:
+            account.pop("scalp_circuit_until", None)
+
+        # 3. Process fast scalping entries (skipped during circuit-breaker cooldown; exits above always run)
         entries_done = 0
-        if not candidates.empty:
+        if not circuit_on and not candidates.empty:
             for _, candidate in candidates.iterrows():
                 if len(account["holdings"]) >= MAX_HOLDINGS or entries_done >= max_entries_per_cycle:
                     break

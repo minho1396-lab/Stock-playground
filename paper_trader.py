@@ -191,6 +191,73 @@ def _close_position(
     return {"ticker": ticker, "name": str(position["name"]), "shares": shares, "price": price, "reason": log_reason}
 
 
+def _partial_close_position(
+    account: dict[str, Any],
+    ticker: str,
+    position: dict[str, Any],
+    trade_date: str,
+    price: float,
+    close_price_today: float,
+) -> dict[str, Any]:
+    """Sell 50% at TP1 and convert remaining 50% into a breakeven+tax-protected runner."""
+    orig_shares = int(position["shares"])
+    sell_shares = orig_shares // 2
+    rem_shares = orig_shares - sell_shares
+    orig_buy_fee = float(position["buy_fee"])
+    sold_buy_fee = round(orig_buy_fee * (sell_shares / orig_shares), 2)
+    buy_p = float(position["buy_price"])
+    buy_cost = buy_p * sell_shares + sold_buy_fee
+    gross_proceeds = price * sell_shares
+    sell_fee = gross_proceeds * SELL_FEE_RATE
+    tax = gross_proceeds * SELL_TAX_RATE
+    net_proceeds = gross_proceeds - sell_fee - tax
+    realized_pnl = net_proceeds - buy_cost
+    return_pct = realized_pnl / buy_cost * 100.0
+    account["cash"] = round(float(account["cash"]) + net_proceeds, 2)
+    reason_txt = "1차 목표 50% 분할익절 · 잔여 50% 본절+트레일링 전환"
+    account["closed_trades"].append(
+        {
+            "ticker": ticker,
+            "name": position["name"],
+            "buy_date": position["buy_date"],
+            "sell_date": trade_date,
+            "buy_price": buy_p,
+            "sell_price": round(price, 2),
+            "shares": sell_shares,
+            "return_pct": round(return_pct, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "reason": "분할익절(TP1)",
+        }
+    )
+    record_trade_event(
+        account,
+        side="분할익절",
+        ticker=ticker,
+        name=str(position["name"]),
+        price=price,
+        quantity=sell_shares,
+        fee_tax=sell_fee + tax,
+        reason=reason_txt,
+        realized_pnl=realized_pnl,
+        return_pct=return_pct,
+    )
+    orig_target = float(position["target_price"])
+    position["shares"] = rem_shares
+    position["buy_fee"] = round(max(0.0, orig_buy_fee - sold_buy_fee), 2)
+    position["tp1_taken"] = True
+    position["stop_price"] = round(max(float(position["stop_price"]), buy_p * 1.005), 2)
+    position["target_price"] = round(buy_p + max(orig_target - buy_p, buy_p * 0.03) * 1.65, 2)
+    position["current_price"] = close_price_today
+    return {
+        "ticker": ticker,
+        "name": str(position["name"]),
+        "shares": sell_shares,
+        "price": price,
+        "reason": reason_txt,
+        "idempotency_suffix": "TP1_SELL",
+    }
+
+
 KR_SHORT_SWING_MAX_CALENDAR_DAYS = 7  # ~5 KRX trading days time-stop
 
 
@@ -277,6 +344,7 @@ def update_account(
     ai_evaluator: Any | None = None,
     broker_executor: Any | None = None,
     enable_signal_exit: bool = False,
+    enable_partial_tp: bool = False,
     held_frames: dict[str, pd.DataFrame] | None = None,
     candidate_frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
@@ -328,7 +396,20 @@ def update_account(
                     if prices["시가"] > float(position["target_price"])
                     else float(position["target_price"])
                 )
-                closed_info = _close_position(account, ticker, position, date_key, fill_price, "목표익절")
+                if enable_partial_tp and not position.get("tp1_taken") and int(position["shares"]) >= 2:
+                    closed_info = _partial_close_position(
+                        account, ticker, position, date_key, fill_price, prices["종가"]
+                    )
+                else:
+                    closed_info = _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        fill_price,
+                        "목표익절",
+                        detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else None,
+                    )
             else:
                 sig_exit, sig_reason = (False, "")
                 if enable_signal_exit:
@@ -357,6 +438,7 @@ def update_account(
                 else:
                     position["current_price"] = prices["종가"]
             if closed_info is not None and broker_executor is not None:
+                idem_suffix = str(closed_info.get("idempotency_suffix") or "SELL")
                 b_rec = broker_executor(
                     market="KRX",
                     symbol=ticker,
@@ -366,7 +448,7 @@ def update_account(
                     quantity=closed_info["shares"],
                     source="KR_BOT",
                     signal_reason=closed_info["reason"],
-                    idempotency_key=f"KRX:{date_key}:{ticker}:SELL",
+                    idempotency_key=f"KRX:{date_key}:{ticker}:{idem_suffix}",
                 )
                 account.setdefault("broker_orders", []).append(b_rec)
                 account["broker_orders"] = account["broker_orders"][-100:]
@@ -706,6 +788,7 @@ def run_daily_update(
         data_path,
         broker_executor=execute_signal_order,
         enable_signal_exit=(strategy_mode in {"swing_3d", "tv_modern"}),
+        enable_partial_tp=(strategy_mode in {"swing_3d", "tv_modern"}),
         held_frames=held_frames,
         candidate_frames=candidate_frames,
     )

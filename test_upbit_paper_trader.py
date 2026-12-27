@@ -478,3 +478,62 @@ def test_scalp_intraday_multiple_cycles_same_day_cooldown_and_broker(tmp_path):
     assert len(a2["history"]) == 1  # single daily equity snapshot updated cleanly in-place
     assert len(orders) == 2 and orders[1]["side"] == "SELL"
     assert orders[0]["idempotency_key"] != orders[1]["idempotency_key"]
+
+
+def test_scalp_low_volatility_sleep_and_3_loss_circuit_breaker(tmp_path):
+    from upbit_paper_trader import find_scalp_candidate, new_account, update_scalp_account, _save_account
+
+    # 1. Flat ultra-low-volatility coin (ATR% < 0.28%) must sleep (return None)
+    idx = pd.date_range("2026-12-26 00:00:00+09:00", periods=80, freq="15min")
+    flat_c = np.linspace(1000.0, 1001.5, 80)
+    flat_df = pd.DataFrame(
+        {
+            "open": flat_c * 0.9999,
+            "high": flat_c * 1.0003,
+            "low": flat_c * 0.9997,
+            "close": flat_c,
+            "volume": np.concatenate([np.full(79, 100.0), [300.0]]),
+        },
+        index=idx,
+    )
+    assert find_scalp_candidate("KRW-FLAT", "플랫", flat_df, btc_regime_ok=True, spread_pct=0.05) is None
+
+    # 2. 3 consecutive losing exits trigger 2-hour circuit breaker pausing NEW entries
+    from datetime import timedelta
+    path = tmp_path / "circuit.json"
+    acct = new_account()
+    t_now = datetime(2026, 12, 27, 12, 0, tzinfo=KST)
+    acct["trade_logs"] = [
+        {"timestamp": (t_now - timedelta(minutes=90)).isoformat(), "side": "손절", "ticker": "KRW-A", "realized_pnl": -15000.0},
+        {"timestamp": (t_now - timedelta(minutes=60)).isoformat(), "side": "손절", "ticker": "KRW-B", "realized_pnl": -12000.0},
+        {"timestamp": (t_now - timedelta(minutes=30)).isoformat(), "side": "손절", "ticker": "KRW-C", "realized_pnl": -18000.0},
+    ]
+    _save_account(acct, path)
+
+    fresh_cand = pd.DataFrame(
+        [
+            {
+                "ticker": "KRW-SOL",
+                "name": "솔라나",
+                "current_price": 200_000.0,
+                "stop_price": 197_500.0,
+                "target_price": 204_500.0,
+                "turnover_24h": 5e10,
+                "tv_score": 85,
+                "tv_tags": "15m 스캘핑",
+            }
+        ]
+    )
+    paused = update_scalp_account(
+        t_now, fresh_cand, {}, data_path=path, ai_evaluator=lambda **kw: type("D", (), {"skipped": True})()
+    )
+    assert "KRW-SOL" not in paused["holdings"]
+    assert paused.get("scalp_circuit_until") is not None
+
+    # After 2+ hours pass -> circuit breaker clears and new entries resume cleanly!
+    t_later = datetime(2026, 12, 27, 14, 15, tzinfo=KST)
+    resumed = update_scalp_account(
+        t_later, fresh_cand, {}, data_path=path, ai_evaluator=lambda **kw: type("D", (), {"skipped": True})()
+    )
+    assert "KRW-SOL" in resumed["holdings"]
+    assert resumed.get("scalp_circuit_until") is None

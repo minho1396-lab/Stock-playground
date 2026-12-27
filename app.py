@@ -1898,6 +1898,16 @@ def _render_paper_dashboard(
         last_bar_disp = str(account.get("last_scalp_bar") or "").replace("T", " ")[:16]
         scalp_lbl = f"⚡ 15분봉 초단타 스캘핑 · {last_bar_disp}" if last_bar_disp else "⚡ 15분봉 초단타 스캘핑 (24/7 자동)"
         scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(scalp_lbl)}</span>'
+        circuit_until = str(account.get("scalp_circuit_until") or "")
+        if circuit_until:
+            try:
+                c_dt = datetime.fromisoformat(circuit_until)
+                if c_dt.tzinfo is None:
+                    c_dt = c_dt.replace(tzinfo=KST)
+                if datetime.now(KST) < c_dt:
+                    scalp_pill += f'<span class="soft-pill" style="color:#FB7185;border-color:rgba(244,63,94,0.45);">🧊 냉각기 ({c_dt.strftime("%H:%M")}까지)</span>'
+            except ValueError:
+                pass
     elif bot_position_badge:
         scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(bot_position_badge)}</span>'
 
@@ -2133,6 +2143,8 @@ def _render_paper_dashboard(
                     track_status = f"🎯 목표 근접 ({to_target:+.1f}%)"
                 else:
                     track_status = f"목표 {to_target:+.1f}% · 손절 {to_stop:+.1f}%"
+                if position.get("tp1_taken"):
+                    track_status = f"🎯 TP1 분할완료(러너) · {track_status}"
 
                 span = max(target_p - stop_p, 1e-9)
                 cur_pos_pct = max(2.0, min(98.0, (live_price - stop_p) / span * 100.0))
@@ -2350,12 +2362,12 @@ def _render_paper_dashboard(
             if supports_scalp_mode:
                 st.caption(
                     "🪙 코인 봇 포지션: 15분봉 초단타 스캘핑 (24/7 15분 자동) · 호가스프레드 ≤0.25% · 1H 상위추세 + ADX/StochF · "
-                    "4단계 트레일링(+0.8% 본절 → +1.4% → +2.2% → +3.0%) · 4시간 시간청산 · 일일 횟수 무제한"
+                    "4단계 트레일링(+0.8%→+1.4%→+2.2%→+3.0%) · 극저변동성 수면(ATR<0.28%) · 연속 3회 손절 시 2시간 냉각기 · 일일 횟수 무제한"
                 )
             elif supports_mid_long_mode:
                 st.caption(
-                    "🇺🇸 미국주식 봇 포지션: 2~8주 중장기 포지션 스윙 · Minervini SEPA 5/8+ & SPY 상대강도(RS) 주도주 선별 · "
-                    "손절 -5~9.5% / 목표 +18~38% · +8% 본절 · +15% 50일선 Chandelier 트레일링 · 50일선 2연속 이탈 시 청산"
+                    "🇺🇸 미국주식 봇 포지션: 2~8주 중장기 포지션 스윙 · Minervini SEPA 5/8+ & SPY 상대강도(RS) · 실적발표 ±3일 자동 회피 · "
+                    "1차 목표 50% 분할익절(TP1) + 잔여 50% 50일선·Chandelier 러너 트레일링 · 50일선 2연속 이탈 시 청산"
                 )
             else:
                 st.caption("선택한 전략은 상단 '지금 업데이트' 버튼 실행 시 즉시 적용됩니다.")
@@ -2363,7 +2375,7 @@ def _render_paper_dashboard(
             st.markdown('<div class="sub-label">매매 전략 포지션</div>', unsafe_allow_html=True)
             st.caption(
                 "🇰🇷 한국주식 봇 포지션: 한국장 특성 맞춤 단기스윙 (2~5거래일) · 외인·기관 쌍끌이 수급 + 3일 스윙 점수 우선 · "
-                "+3.0% 도달 시 본절+세금 방어 · +5.5% 트레일링 · 5일선 이탈 방어 · 5거래일 횡보 시 시간청산"
+                "1차 목표 50% 분할익절(TP1) + 잔여 50% 본절+세금 러너 · +3.0% 본절방어 · 5일선 이탈 · 5거래일 시간청산"
             )
 
         st.markdown('<div class="sub-label" style="margin-top:14px;">가상계좌 초기화</div>', unsafe_allow_html=True)
