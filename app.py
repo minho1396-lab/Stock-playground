@@ -5738,6 +5738,8 @@ def _render_streamlit_app() -> None:
                 border-radius: 9px !important;
                 box-sizing: border-box !important;
             }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"]:nth-child(7),
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"]:nth-child(7),
             div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] > button:nth-of-type(7) {
                 grid-column: 1 / -1 !important;
             }
@@ -5809,8 +5811,8 @@ def _render_streamlit_app() -> None:
             [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]:nth-child(3):last-child):has(.bot-header-clean) > [data-testid="stColumn"]:first-child {
                 grid-column: 1 / -1 !important;
             }
-            /* 2-Column Button Pairs -> Exact 50% / 50% Grid */
-            [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]:nth-child(2):last-child):has([data-testid="stButton"]) {
+            /* Pure 2-Column Button Pairs Stay Side-by-Side (Exclude Chart/Table/Watchlist 2-Col Splits) */
+            [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]:nth-child(2):last-child):has([data-testid="stButton"]):not(:has(.stPlotlyChart)):not(:has([data-testid="stIFrame"])):not(:has([data-testid="stDataFrame"])):not(:has([data-testid="stExpander"])):not(:has([data-testid="stButtonGroup"])):not(:has(.dock-heading)) {
                 grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
                 gap: 8px !important;
             }
