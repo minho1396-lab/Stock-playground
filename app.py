@@ -5583,6 +5583,189 @@ def _render_streamlit_app() -> None:
         .sess-dot-on {
             box-shadow: 0 0 10px #10B981, inset 0 1px 1px rgba(255, 255, 255, 0.85) !important;
         }
+
+        /* =====================================================================
+           CRISP BLACK OUTER BEZEL FRAME (Black Outer Rim Around Colored Edges)
+           ===================================================================== */
+        /* 1. Major Cards, KPI Tiles & Studio Frames: Pure Black Outer Border + Inner Accent Rim */
+        .eldo-bar,
+        .bot-card,
+        [data-testid="stMetric"],
+        .pos-track-card,
+        .podium-card,
+        .tv-signal-card,
+        .quant-ref-card,
+        .flow-value,
+        .tp-box,
+        .suit-wrap,
+        .scan-card,
+        .studio-symbol,
+        .sidebar-health-card,
+        .sidebar-note,
+        .bot-banner,
+        .login-gate-card,
+        .stPlotlyChart,
+        [data-testid="stDataFrame"],
+        [data-testid="stIFrame"],
+        [data-testid="stExpander"] {
+            border: 2px solid #000000 !important;
+            outline: 1px solid #000000 !important;
+            box-shadow:
+                0 0 0 1px #000000,
+                0 18px 36px -10px rgba(0, 0, 0, 0.94),
+                0 5px 0 #000000,
+                inset 0 0 0 1px rgba(232, 198, 122, 0.28),
+                inset 0 1.5px 0 rgba(255, 255, 255, 0.16),
+                inset 0 -2px 0 rgba(0, 0, 0, 0.72) !important;
+        }
+        .podium-gold,
+        .stPlotlyChart,
+        [data-testid="stIFrame"] {
+            box-shadow:
+                0 0 0 1.5px #000000,
+                0 22px 48px -10px rgba(0, 0, 0, 0.96),
+                0 5px 0 #000000,
+                inset 0 0 0 1.5px rgba(232, 198, 122, 0.50),
+                inset 0 2px 0 rgba(252, 234, 192, 0.30) !important;
+        }
+        .bot-card:hover,
+        [data-testid="stMetric"]:hover,
+        .pos-track-card:hover,
+        .podium-card:hover,
+        .tv-signal-card:hover,
+        .quant-ref-card:hover,
+        .flow-value:hover {
+            border: 2px solid #000000 !important;
+            outline: 1px solid #000000 !important;
+            box-shadow:
+                0 0 0 1.5px #000000,
+                0 26px 46px -10px rgba(0, 0, 0, 0.98),
+                0 6px 0 #000000,
+                0 0 26px rgba(232, 198, 122, 0.16),
+                inset 0 0 0 1.5px rgba(232, 198, 122, 0.62),
+                inset 0 2px 0 rgba(252, 234, 192, 0.34) !important;
+        }
+
+        /* 2. Champagne Gold Dock, Tab Keycaps, Sub-Tab Active Pill & Primary CTA: Black Outer Outline */
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 0 0 1px #000000,
+                0 5px 0 #000000,
+                0 20px 36px -6px rgba(0, 0, 0, 0.92),
+                inset 0 1.5px 0 rgba(255, 248, 224, 0.42),
+                inset 0 -3px 0 #675431 !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+            border: 1.5px solid #000000 !important;
+            box-shadow:
+                0 3px 0 #000000,
+                inset 0 1px 0 rgba(255, 248, 226, 0.28),
+                inset 0 -2px 0 rgba(88, 70, 36, 0.45) !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"],
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 4px 0 #000000,
+                0 10px 18px rgba(0, 0, 0, 0.48),
+                inset 0 2px 0 rgba(255, 252, 240, 0.72),
+                inset 0 -2px 0 #7B653A !important;
+        }
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] {
+            border: 2px solid #000000 !important;
+        }
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+            border: 1.5px solid #000000 !important;
+        }
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"],
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 4px 0 #000000,
+                0 10px 18px rgba(0, 0, 0, 0.74),
+                inset 0 2px 0 rgba(255, 248, 224, 0.62),
+                inset 0 -2px 0 #624E29 !important;
+        }
+        [data-testid="stButton"] > button,
+        [data-testid="stDownloadButton"] > button,
+        [data-testid="stFormSubmitButton"] > button,
+        [data-testid="stButtonGroup"] button {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 5px 0 #000000,
+                0 14px 24px -4px rgba(0, 0, 0, 0.92),
+                inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+                inset 0 1.5px 0 rgba(255, 255, 255, 0.24),
+                inset 0 -2px 0 rgba(0, 0, 0, 0.72) !important;
+        }
+        [data-testid="stButton"] > button:hover,
+        [data-testid="stDownloadButton"] > button:hover,
+        [data-testid="stFormSubmitButton"] > button:hover,
+        [data-testid="stButtonGroup"] button:hover {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 7px 0 #000000,
+                0 18px 30px -4px rgba(0, 0, 0, 0.95),
+                inset 0 0 0 1px rgba(232, 198, 122, 0.58),
+                inset 0 2px 0 rgba(252, 234, 192, 0.38) !important;
+        }
+        [data-testid="stButton"] > button:active,
+        [data-testid="stDownloadButton"] > button:active,
+        [data-testid="stFormSubmitButton"] > button:active,
+        [data-testid="stButtonGroup"] button:active {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 1px 0 #000000,
+                0 4px 10px rgba(0, 0, 0, 0.80),
+                inset 0 2px 6px rgba(0, 0, 0, 0.58) !important;
+        }
+        [data-testid="stButton"] > button[kind="primary"],
+        [data-testid="stFormSubmitButton"] > button[kind="primary"],
+        [data-testid="stButtonGroup"] button[aria-pressed="true"],
+        [data-testid="stButtonGroup"] button[kind="segmented_controlActive"],
+        .scan-card a {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 5px 0 #000000,
+                0 14px 26px -4px rgba(0, 0, 0, 0.92),
+                inset 0 2px 0 rgba(255, 250, 232, 0.68),
+                inset 0 -3px 0 #6C5730 !important;
+        }
+        [data-testid="stButton"] > button[kind="primary"]:hover,
+        [data-testid="stFormSubmitButton"] > button[kind="primary"]:hover,
+        .scan-card a:hover {
+            border: 2px solid #000000 !important;
+            box-shadow:
+                0 7px 0 #000000,
+                0 18px 30px -4px rgba(0, 0, 0, 0.95),
+                inset 0 2px 0 rgba(255, 252, 240, 0.78),
+                inset 0 -3px 0 #6C5730 !important;
+        }
+
+        /* 3. Colored Status Pills & Badges: Crisp Black Outer Outline Around Color Rim */
+        .soft-pill,
+        .sess-pill,
+        .fng-pill,
+        .pill-chip,
+        .ret-pill,
+        .tv-badge,
+        .tp-badge {
+            outline: 1.5px solid #000000 !important;
+            box-shadow:
+                0 0 0 1.5px #000000,
+                0 3px 0 #000000,
+                0 6px 12px rgba(0, 0, 0, 0.72),
+                inset 0 1px 0 rgba(255, 255, 255, 0.16) !important;
+        }
+        button:focus-visible,
+        [role="tab"]:focus-visible,
+        input:focus-visible {
+            outline: 2px solid #E8C67A !important;
+            outline-offset: 2px !important;
+        }
         /* =====================================================================
            RESPONSIVE MOBILE & TABLET FRAME SYSTEM (Phone 360px+ · Tablet 1024px)
            ===================================================================== */
@@ -6378,7 +6561,7 @@ def _render_streamlit_app() -> None:
             title="🇰🇷 한국주식 봇",
             subtitle="한국장 특성 맞춤 단기스윙 (2~5거래일 · 외인·기관 쌍끌이 수급 + 본절·5일 방어)",
             accent_color="#3182F6",
-            start_date_label="2026.12.12",
+            start_date_label="2026.01.01",
             chart_exchange="KRX",
             currency="KRW",
             initial_capital=float(INITIAL_CAPITAL),
@@ -6397,7 +6580,7 @@ def _render_streamlit_app() -> None:
             title="🇺🇸 미국주식 봇",
             subtitle="미국 대표 30대 주도주 중장기 포지션 스윙 (2~8주 · Minervini SEPA · SPY RS · 50일선 트레일링)",
             accent_color="#D4AF63",
-            start_date_label="2026.12.12",
+            start_date_label="2026.01.01",
             chart_exchange="US",
             currency="USD",
             initial_capital=float(US_INITIAL_CAPITAL),
@@ -6418,7 +6601,7 @@ def _render_streamlit_app() -> None:
             title="🪙 코인 봇",
             subtitle="업비트 거래대금 상위 20종목 · 하이브리드 실시간 초단타 (1초 WebSocket 청산 · 1분봉+호가·체결강도 진입 · Gemini 장세캐시/건별심사 전환)",
             accent_color="#00C48C",
-            start_date_label="2026.12.12",
+            start_date_label="2026.01.01",
             chart_exchange="UPBIT",
             currency="KRW",
             initial_capital=float(INITIAL_CAPITAL),

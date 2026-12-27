@@ -56,6 +56,7 @@ from upbit_paper_trader import (
     STABLECOIN_TICKERS,
     UpbitPublicAPI,
     _account_lock,
+    _account_start_date,
     _add_scalp_indicators,
     _close_position,
     _save_account,
@@ -1016,6 +1017,8 @@ def process_realtime_entries(
 
     with _account_lock(path):
         account = load_account(path, persist_migration=False)
+        if now.date() < _account_start_date(account):
+            return []
         if len(account.get("holdings", {})) >= effective_max_holdings:
             return []
 

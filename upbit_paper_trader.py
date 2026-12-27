@@ -25,7 +25,7 @@ from trade_logging import record_trade_event
 from tv_strategies import analyze_tv_strategies
 
 INITIAL_CAPITAL = 10_000_000
-START_DATE = date(2026, 12, 12)
+START_DATE = date(2026, 1, 1)
 LEGACY_START_DATE = date(2026, 12, 13)
 BUY_FEE_RATE = 0.0005
 SELL_FEE_RATE = 0.0005
@@ -92,6 +92,8 @@ def load_account(
     legacy_dates = {
         LEGACY_START_DATE.isoformat(),
         LEGACY_START_DATE.strftime("%Y%m%d"),
+        "2026-12-12",
+        "20261212",
     }
     if stored_start_date is None:
         account["start_date"] = (
@@ -988,11 +990,11 @@ def update_account(
     date_key = parsed_date.strftime("%Y%m%d")
     path = Path(data_path)
     account = load_account(path)
-    if parsed_date <= _account_start_date(account):
+    if parsed_date < _account_start_date(account):
         return account
     with _account_lock(path):
         account = load_account(path, persist_migration=False)
-        if parsed_date <= _account_start_date(account):
+        if parsed_date < _account_start_date(account):
             return account
         last_date = account["last_updated_date"]
         same_day_rescan = last_date == date_key and force_rescan
@@ -1351,12 +1353,12 @@ def update_scalp_account(
     path = Path(data_path)
 
     account = load_account(path)
-    if bar_dt.date() <= _account_start_date(account):
+    if bar_dt.date() < _account_start_date(account):
         return account
 
     with _account_lock(path):
         account = load_account(path, persist_migration=False)
-        if bar_dt.date() <= _account_start_date(account):
+        if bar_dt.date() < _account_start_date(account):
             return account
         if account.get("last_scalp_bar") == bar_key and not force_rescan:
             LOGGER.info("업비트 스캘핑 %s 15분봉 업데이트가 이미 완료되었습니다.", bar_key)
@@ -1618,7 +1620,7 @@ def run_scalp_update(
     latest_bar_ts = btc_intraday.index[-1].to_pydatetime()
     bar_key = latest_bar_ts.isoformat(timespec="minutes")
     account = load_account(data_path)
-    if latest_bar_ts.date() <= _account_start_date(account):
+    if latest_bar_ts.date() < _account_start_date(account):
         LOGGER.info("업비트 스캘핑 시작 기준일 이전이므로 업데이트를 생략합니다.")
         return account
     if account.get("last_scalp_bar") == bar_key and not force_rescan:
@@ -1698,7 +1700,7 @@ def run_daily_update(
     trade_day = last_candle_date + timedelta(days=1)
     trade_date = trade_day.strftime("%Y%m%d")
     account = load_account(data_path)
-    if trade_day <= _account_start_date(account):
+    if trade_day < _account_start_date(account):
         LOGGER.info("업비트 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
         return account
     if account["last_updated_date"] == trade_date and not (

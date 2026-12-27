@@ -145,7 +145,7 @@ def test_only_top_thirty_krw_markets_are_sorted_by_24h_value(monkeypatch):
     assert sleeps == [0.1, 0.1]
 
 
-@pytest.mark.parametrize("trade_date", ["20261211", "20261212"])
+@pytest.mark.parametrize("trade_date", ["20251230", "20251231"])
 def test_crypto_start_date_is_strictly_after_baseline(tmp_path, trade_date):
     path = tmp_path / "upbit_paper.json"
 
@@ -177,8 +177,8 @@ def test_empty_legacy_account_start_date_is_migrated_and_saved(tmp_path):
     account = load_account(path)
     persisted = json.loads(path.read_text(encoding="utf-8"))
 
-    assert account["start_date"] == "2026-12-12"
-    assert persisted["start_date"] == "2026-12-12"
+    assert account["start_date"] == "2026-01-01"
+    assert persisted["start_date"] == "2026-01-01"
 
 
 @pytest.mark.parametrize(
@@ -235,9 +235,9 @@ def test_active_legacy_account_without_start_date_keeps_legacy_baseline(tmp_path
 def test_december_13_is_first_eligible_date_after_new_baseline(tmp_path):
     path = tmp_path / "upbit_paper.json"
 
-    account = update_account("20261213", candidate(), {}, path)
+    account = update_account("20260101", candidate(), {}, path)
 
-    assert account["last_updated_date"] == "20261213"
+    assert account["last_updated_date"] == "20260101"
     assert len(account["history"]) == 1
 
 
@@ -537,3 +537,60 @@ def test_scalp_low_volatility_sleep_and_3_loss_circuit_breaker(tmp_path):
     )
     assert "KRW-SOL" in resumed["holdings"]
     assert resumed.get("scalp_circuit_until") is None
+
+
+def test_reset_all_bots_resets_three_accounts_to_2026_01_01_and_preserves_kill_switch(tmp_path):
+    from live_executor import load_broker_ledger
+    from paper_trader import INITIAL_CAPITAL as KR_CAP, load_account as load_kr
+    from reset_all_bots import reset_all_bot_accounts
+    from us_paper_trader import INITIAL_CAPITAL as US_CAP, load_account as load_us
+
+    kr_p = tmp_path / "kr.json"
+    us_p = tmp_path / "us.json"
+    up_p = tmp_path / "upbit.json"
+    lg_p = tmp_path / "ledger.json"
+
+    up_p.write_text(
+        json.dumps(
+            {
+                "initial_capital": INITIAL_CAPITAL,
+                "start_date": "2026-12-12",
+                "cash": 5_000_000,
+                "holdings": {"KRW-BTC": {"shares": 0.05}},
+                "history": [{"date": "20261227", "equity": 9_900_000}],
+                "closed_trades": [{"ticker": "KRW-XRP"}],
+                "trade_logs": [{"side": "매수"}],
+                "last_updated_date": "20261227",
+                "scalp_circuit_until": "2026-12-27T23:21:00+09:00",
+                "scalp_ai_mode": "per_trade",
+            }
+        ),
+        encoding="utf-8",
+    )
+    lg_p.write_text(
+        json.dumps({"kill_switch": True, "daily_counts": {"20261227": 4}, "orders": [{"id": 1}]}),
+        encoding="utf-8",
+    )
+
+    summary = reset_all_bot_accounts(kr_path=kr_p, us_path=us_p, upbit_path=up_p, ledger_path=lg_p)
+
+    assert summary["kr"] == {"start_date": "2026-01-01", "cash": KR_CAP, "holdings": 0}
+    assert summary["us"] == {"start_date": "2026-01-01", "cash": US_CAP, "holdings": 0}
+    assert summary["upbit"] == {
+        "start_date": "2026-01-01",
+        "cash": INITIAL_CAPITAL,
+        "holdings": 0,
+        "ai_mode": "per_trade",
+    }
+    assert load_kr(kr_p)["start_date"] == "2026-01-01"
+    assert load_us(us_p)["start_date"] == "2026-01-01"
+    up_reset = load_account(up_p)
+    assert up_reset["start_date"] == "2026-01-01"
+    assert up_reset["holdings"] == {}
+    assert up_reset.get("scalp_circuit_until") is None
+    assert up_reset.get("scalp_ai_mode") == "per_trade"
+
+    lg = load_broker_ledger(lg_p)
+    assert lg["kill_switch"] is True
+    assert lg["orders"] == []
+    assert lg["daily_counts"] == {}

@@ -1,7 +1,7 @@
 # MinhoBot Paper Trading
 
 MinhoBot simulates trades only; it does not submit orders to a brokerage account.
-The account starts with KRW 10,000,000 and begins recording after 2026-12-12.
+The account starts with KRW 10,000,000 and begins recording from 2026-01-01.
 Daily account state is stored in `data/minhobot_paper.json`, which is ignored by
 Git so deployment pulls do not overwrite the server's paper-trading history.
 

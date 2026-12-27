@@ -19,7 +19,7 @@ from ai_decider import evaluate_trade_candidate_sync
 from trade_logging import record_trade_event
 
 INITIAL_CAPITAL = 10_000_000
-START_DATE = date(2026, 12, 12)
+START_DATE = date(2026, 1, 1)
 MAX_HOLDINGS = 5
 BUY_FEE_RATE = 0.00015
 SELL_FEE_RATE = 0.00015
@@ -31,6 +31,7 @@ LOGGER = logging.getLogger(__name__)
 def new_account() -> dict[str, Any]:
     return {
         "initial_capital": INITIAL_CAPITAL,
+        "start_date": START_DATE.isoformat(),
         "cash": INITIAL_CAPITAL,
         "holdings": {},
         "history": [],
@@ -55,6 +56,7 @@ def load_account(data_path: str | Path = DEFAULT_DATA_PATH) -> dict[str, Any]:
         account["closed_trades"] = account.pop("trades", [])
     else:
         account.pop("trades", None)
+    account.setdefault("start_date", START_DATE.isoformat())
     account.setdefault("trade_logs", [])
     if (
         not isinstance(account["holdings"], dict)
@@ -355,7 +357,7 @@ def update_account(
         parsed_date = trade_date
     else:
         parsed_date = datetime.strptime(trade_date, "%Y%m%d").date()
-    if parsed_date <= START_DATE:
+    if parsed_date < START_DATE:
         return load_account(data_path)
     date_key = parsed_date.strftime("%Y%m%d")
     path = Path(data_path)
@@ -717,7 +719,7 @@ def run_daily_update(
 
     assert effective_date is not None
     parsed_date = datetime.strptime(effective_date, "%Y%m%d").date()
-    if parsed_date <= START_DATE:
+    if parsed_date < START_DATE:
         LOGGER.info(
             "가상투자 시작일(%s) 이전이므로 업데이트를 생략합니다.",
             START_DATE.isoformat(),

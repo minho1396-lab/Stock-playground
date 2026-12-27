@@ -101,7 +101,7 @@ def test_same_date_update_is_idempotent(tmp_path):
     assert load_account(path) == first
 
 
-@pytest.mark.parametrize("trade_date", ["20261211", "20261212"])
+@pytest.mark.parametrize("trade_date", ["20251230", "20251231"])
 def test_updates_before_first_eligible_day_do_not_create_records(tmp_path, trade_date):
     path = tmp_path / "paper.json"
 

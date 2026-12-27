@@ -23,7 +23,7 @@ from trade_logging import record_trade_event
 from tv_strategies import analyze_tv_strategies
 
 INITIAL_CAPITAL = 10_000.0
-START_DATE = date(2026, 12, 12)
+START_DATE = date(2026, 1, 1)
 BUY_FEE_RATE = 0.0007
 SELL_FEE_RATE = 0.0007
 DEFAULT_DATA_PATH = Path(__file__).parent / "data" / "us_paper.json"
@@ -775,12 +775,12 @@ def update_account(
     date_key = parsed_date.strftime("%Y%m%d")
     path = Path(data_path)
     account = load_account(path)
-    if parsed_date <= _account_start_date(account):
+    if parsed_date < _account_start_date(account):
         return account
 
     with _account_lock(path):
         account = load_account(path)
-        if parsed_date <= _account_start_date(account):
+        if parsed_date < _account_start_date(account):
             return account
         last_date = account["last_updated_date"]
         same_day_rescan = last_date == date_key and force_rescan
@@ -1069,7 +1069,7 @@ def run_daily_update(
     trade_day = spy_history.index[-1].date()
     trade_date = trade_day.strftime("%Y%m%d")
     account = load_account(data_path)
-    if trade_day <= _account_start_date(account):
+    if trade_day < _account_start_date(account):
         LOGGER.info("미국주식 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
         return account
     if account["last_updated_date"] == trade_date and not (
