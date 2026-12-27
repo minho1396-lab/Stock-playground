@@ -5217,30 +5217,9 @@ def _render_streamlit_app() -> None:
 
         @media (max-width: 1180px) {
             .tv-signal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
-                overflow-x: auto !important;
-                flex-wrap: nowrap !important;
-                scrollbar-width: none !important;
-                -webkit-overflow-scrolling: touch !important;
-            }
-            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar {
-                display: none !important;
-            }
-            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
-            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
-                flex: 0 0 auto !important;
-                white-space: nowrap !important;
-                padding: 0 14px !important;
-            }
         }
         @media (max-width: 860px) {
             .bot-cards-grid { grid-template-columns: 1fr; }
-        }
-        @media (max-width: 768px) {
-            [data-testid="stMainBlockContainer"] { padding: 0.4rem 0.7rem 1.8rem !important; }
-            .tv-signal-grid, .scan-card-grid { grid-template-columns: 1fr; }
-            [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
-            [data-testid="stColumn"] { width: 100% !important; flex: 1 1 100% !important; }
         }
 
         /* =====================================================================
@@ -5604,6 +5583,346 @@ def _render_streamlit_app() -> None:
         .sess-dot-on {
             box-shadow: 0 0 10px #10B981, inset 0 1px 1px rgba(255, 255, 255, 0.85) !important;
         }
+        /* =====================================================================
+           RESPONSIVE MOBILE & TABLET FRAME SYSTEM (Phone 360px+ · Tablet 1024px)
+           ===================================================================== */
+        html, body, .stApp, [data-testid="stAppViewContainer"] {
+            overflow-x: clip !important;
+            max-width: 100vw !important;
+        }
+        .tri-meta {
+            gap: 6px 12px !important;
+            flex-wrap: wrap !important;
+        }
+        [data-testid="stButtonGroup"],
+        [data-testid="stButtonGroup"] > div,
+        [data-testid="stButtonGroup"] [role="group"] {
+            flex-wrap: wrap !important;
+            max-width: 100% !important;
+        }
+
+        /* Tablet & Narrow Laptop (<= 1180px): 2-Row Balanced Main Tab Keycap Grid */
+        @media (max-width: 1180px) {
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
+                display: flex !important;
+                flex-wrap: wrap !important;
+                overflow-x: visible !important;
+                gap: 6px !important;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+                flex: 1 1 calc(25% - 6px) !important;
+                min-width: 120px !important;
+                white-space: nowrap !important;
+            }
+            /* Hide BaseWeb/Streamlit horizontal scroll-arrow overlays when tabs wrap cleanly */
+            div[data-testid="stTabs"] button[aria-label*="scroll" i],
+            div[data-testid="stTabs"] button[aria-label*="Scroll" i],
+            div[data-testid="stTabs"] [data-baseweb="tab-list"] ~ button {
+                display: none !important;
+            }
+        }
+
+        /* Smartphone Frame (<= 768px): Pixel-Exact Symmetric Native Layout */
+        @media (max-width: 768px) {
+            [data-testid="stAppViewContainer"] > section.main,
+            [data-testid="stMain"] {
+                width: 100% !important;
+                max-width: 100vw !important;
+                padding-inline: 0 !important;
+                margin-inline: 0 !important;
+            }
+            [data-testid="stMainBlockContainer"] {
+                width: 100% !important;
+                max-width: 100% !important;
+                margin-inline: auto !important;
+                padding: 2.35rem 12px calc(2.2rem + env(safe-area-inset-bottom, 0px)) !important;
+                box-sizing: border-box !important;
+            }
+            [data-testid="stMainBlockContainer"] [data-testid="stVerticalBlock"],
+            [data-testid="stMainBlockContainer"] [data-testid="stElementContainer"],
+            [data-testid="stMainBlockContainer"] [data-testid="stColumn"] {
+                box-sizing: border-box !important;
+                max-width: 100% !important;
+                margin-inline: 0 !important;
+            }
+            [data-testid="stExpandSidebarButton"],
+            [data-testid="collapsedControl"] {
+                background: rgba(12, 14, 22, 0.88) !important;
+                backdrop-filter: blur(10px) !important;
+                border: 1px solid rgba(232, 198, 122, 0.34) !important;
+                border-radius: 10px !important;
+                box-shadow: 0 4px 14px rgba(0, 0, 0, 0.72) !important;
+            }
+            .live-ticker-bar {
+                width: 100% !important;
+                box-sizing: border-box !important;
+                height: 32px !important;
+                padding: 0 10px !important;
+                margin: 0 auto 8px !important;
+            }
+            .tk-item { font-size: .66rem !important; gap: 5px !important; }
+            .eldo-bar {
+                width: 100% !important;
+                box-sizing: border-box !important;
+                padding: 10px 12px !important;
+                gap: 8px !important;
+                margin: 0 auto 10px !important;
+                border-radius: 14px !important;
+                justify-content: center !important;
+            }
+            .eldo-bar-left {
+                width: 100% !important;
+                justify-content: center !important;
+            }
+            .brand-icon { width: 32px !important; height: 32px !important; font-size: 1.02rem !important; }
+            .eldo-brand-text { font-size: .66rem !important; letter-spacing: .18em !important; }
+            .eldo-brand-sub { font-size: .64rem !important; }
+            .nav-right {
+                gap: 5px !important;
+                width: 100% !important;
+                justify-content: center !important;
+            }
+            .sess-pill, .fng-pill { padding: 4px 9px !important; font-size: .62rem !important; }
+            .eldo-hero { padding: 0 4px 8px !important; text-align: center !important; }
+            .eldo-hero-title {
+                font-size: clamp(1.55rem, 7.2vw, 2.1rem) !important;
+                letter-spacing: .05em !important;
+            }
+            .eldo-hero-index {
+                margin-top: 6px !important;
+                gap: 6px !important;
+                font-size: .56rem !important;
+                letter-spacing: .15em !important;
+                justify-content: center !important;
+            }
+
+            /* 3-Bot Stage Cards Compact Symmetric Mobile Frame */
+            .bot-cards-grid {
+                grid-template-columns: 1fr !important;
+                gap: 10px !important;
+                width: 100% !important;
+                margin: 0 auto 12px !important;
+            }
+            .bot-card {
+                width: 100% !important;
+                box-sizing: border-box !important;
+                padding: 12px 14px 11px !important;
+                border-radius: 14px !important;
+            }
+            .bot-card-amount { font-size: 1.18rem !important; }
+            .tri-meta { margin-top: 8px !important; padding-top: 7px !important; gap: 4px 10px !important; }
+            .tri-serif { font-size: 1.02rem !important; }
+            .tri-tag { font-size: .58rem !important; letter-spacing: .08em !important; }
+
+            /* Main 7-Tab Champagne Gold Dock: Exact Symmetric 3 + 3 + 1 CSS Grid (0 Clipping, 0 Arrows) */
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
+                display: grid !important;
+                grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+                overflow-x: visible !important;
+                width: 100% !important;
+                box-sizing: border-box !important;
+                gap: 6px !important;
+                padding: 7px 7px 9px !important;
+                margin: 0 auto 12px !important;
+                border-radius: 14px !important;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+                width: 100% !important;
+                min-width: 0 !important;
+                flex: none !important;
+                height: 38px !important;
+                padding: 0 5px !important;
+                margin: 0 !important;
+                border-radius: 9px !important;
+                box-sizing: border-box !important;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] > button:nth-of-type(7) {
+                grid-column: 1 / -1 !important;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"] *,
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] * {
+                font-size: .72rem !important;
+                white-space: nowrap !important;
+                overflow: hidden !important;
+                text-overflow: ellipsis !important;
+            }
+
+            /* Sub-Tab Rail: Exact 3-Column Equal Grid (33.33% / 33.33% / 33.33%) */
+            div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] {
+                display: grid !important;
+                grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+                width: 100% !important;
+                box-sizing: border-box !important;
+                gap: 5px !important;
+                padding: 5px 6px 8px !important;
+                margin: 0 auto 10px !important;
+                border-radius: 13px !important;
+            }
+            div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+            div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+                width: 100% !important;
+                min-width: 0 !important;
+                grid-column: auto !important;
+                height: 34px !important;
+                padding: 0 4px !important;
+                border-radius: 10px !important;
+            }
+            div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"] *,
+            div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] * {
+                font-size: .68rem !important;
+                overflow: hidden !important;
+                text-overflow: ellipsis !important;
+                white-space: nowrap !important;
+            }
+
+            /* Exact Left-Right Symmetric CSS Grid for Columns, 2x2 KPIs, and Action Button Pairs */
+            .tv-signal-grid, .scan-card-grid, .podium-grid, .pos-track-grid {
+                grid-template-columns: 1fr !important;
+                gap: 9px !important;
+                width: 100% !important;
+            }
+            [data-testid="stHorizontalBlock"] {
+                display: grid !important;
+                grid-template-columns: 1fr !important;
+                gap: 8px !important;
+                width: 100% !important;
+                margin-inline: 0 !important;
+            }
+            [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+                width: 100% !important;
+                min-width: 0 !important;
+                flex: none !important;
+                padding-inline: 0 !important;
+            }
+            /* 4-KPI Row -> Exact Symmetric 2x2 Grid (0.0px Edge Error) */
+            [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]:nth-child(4)):has([data-testid="stMetric"]) {
+                grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+                gap: 8px !important;
+            }
+            /* Bot Header Row: Full-Width Title + Exact 50% / 50% Action Buttons */
+            [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]:nth-child(3):last-child):has(.bot-header-clean) {
+                grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+                gap: 8px !important;
+            }
+            [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]:nth-child(3):last-child):has(.bot-header-clean) > [data-testid="stColumn"]:first-child {
+                grid-column: 1 / -1 !important;
+            }
+            /* 2-Column Button Pairs -> Exact 50% / 50% Grid */
+            [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]:nth-child(2):last-child):has([data-testid="stButton"]) {
+                grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+                gap: 8px !important;
+            }
+
+            /* Compact Symmetric Mobile Metrics, Headers, Overlay Pills & Touch Inputs */
+            [data-testid="stMetric"] {
+                width: 100% !important;
+                box-sizing: border-box !important;
+                padding: 11px 12px !important;
+                border-radius: 13px !important;
+            }
+            [data-testid="stMetricLabel"] p { font-size: .64rem !important; }
+            [data-testid="stMetricValue"] { font-size: 1.06rem !important; }
+            .bot-header-clean { width: 100% !important; box-sizing: border-box !important; }
+            .bot-header-title { font-size: 1.04rem !important; }
+            .bot-header-sub { font-size: .74rem !important; line-height: 1.45 !important; }
+            .soft-pill { padding: 2px 8px !important; font-size: .63rem !important; }
+            .suit-drivers { margin-left: 0 !important; width: 100% !important; }
+
+            /* Overlay & Segmented Button Groups Wrap Symmetrically Inside Viewport */
+            [data-testid="stButtonGroup"],
+            [data-testid="stButtonGroup"] > div,
+            [data-testid="stButtonGroup"] [role="group"] {
+                display: flex !important;
+                flex-wrap: wrap !important;
+                justify-content: flex-start !important;
+                gap: 6px !important;
+                width: 100% !important;
+                max-width: 100% !important;
+            }
+            [data-testid="stButtonGroup"] button {
+                flex: 1 1 auto !important;
+                justify-content: center !important;
+                text-align: center !important;
+                padding: 5px 10px !important;
+                font-size: .71rem !important;
+                min-height: 34px !important;
+                white-space: nowrap !important;
+            }
+            [data-testid="stButton"] > button,
+            [data-testid="stDownloadButton"] > button,
+            [data-testid="stFormSubmitButton"] > button {
+                width: 100% !important;
+                justify-content: center !important;
+                text-align: center !important;
+                min-height: 42px !important;
+                margin-bottom: 4px !important;
+                padding: 6px 10px !important;
+                font-size: .78rem !important;
+                box-sizing: border-box !important;
+            }
+            /* Prevent iOS Safari Auto-Zoom on Input Tap */
+            input, textarea {
+                font-size: 16px !important;
+            }
+
+            /* Responsive Chart / IFrame / DataFrame Full-Width Centered Symmetry */
+            .stPlotlyChart {
+                width: 100% !important;
+                margin-inline: auto !important;
+                box-sizing: border-box !important;
+                border-radius: 13px !important;
+                touch-action: pan-y !important;
+            }
+            .stPlotlyChart > div,
+            .stPlotlyChart .js-plotly-plot,
+            .stPlotlyChart .plot-container {
+                width: 100% !important;
+                max-height: 54vh !important;
+            }
+            [data-testid="stIFrame"] {
+                width: 100% !important;
+                max-width: 100% !important;
+                margin-inline: auto !important;
+                max-height: 56vh !important;
+                border-radius: 12px !important;
+                box-sizing: border-box !important;
+            }
+            [data-testid="stDataFrame"] {
+                width: 100% !important;
+                max-width: 100% !important;
+                margin-inline: auto !important;
+                border-radius: 13px !important;
+                overflow-x: auto !important;
+                -webkit-overflow-scrolling: touch !important;
+                box-sizing: border-box !important;
+            }
+            .eldo-foot {
+                margin-top: 20px !important;
+                padding: 14px 2px 6px !important;
+                font-size: .66rem !important;
+                justify-content: center !important;
+                text-align: center !important;
+            }
+            .eldo-foot-right {
+                justify-content: center !important;
+            }
+        }
+
+        /* Touch Devices: Keep Tactile Press-Down, Avoid Sticky Hover Tilt */
+        @media (hover: none) {
+            .bot-card:hover,
+            [data-testid="stMetric"]:hover,
+            .pos-track-card:hover,
+            .podium-card:hover,
+            .tv-signal-card:hover,
+            .quant-ref-card:hover,
+            .flow-value:hover {
+                transform: none !important;
+            }
+        }
+
         @media (prefers-reduced-motion: reduce) {
             .bot-card:hover,
             [data-testid="stMetric"]:hover,
