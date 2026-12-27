@@ -3824,22 +3824,23 @@ def _render_streamlit_app() -> None:
             position: relative;
         }
         .eldo-hero-title {
-            margin: 0;
-            font-family: var(--serif);
-            font-weight: 400;
-            font-size: clamp(2.15rem, 4.1vw, 3.35rem);
-            line-height: 1.04;
-            letter-spacing: .06em;
-            color: #FFFFFF;
+            margin: 0 !important;
+            font-family: var(--serif) !important;
+            font-weight: 400 !important;
+            font-size: clamp(2.65rem, 5.0vw, 4.1rem) !important;
+            line-height: 1.02 !important;
+            letter-spacing: .07em !important;
+            color: #FFFFFF !important;
         }
         .eldo-hero-title em {
-            font-style: italic;
-            font-weight: 400;
-            letter-spacing: .02em;
-            background: linear-gradient(110deg, #C99F4B 0%, #FCEAC0 42%, #FFFFFF 55%, #E8C67A 76%, #C99F4B 100%);
-            -webkit-background-clip: text;
-            background-clip: text;
-            color: transparent;
+            font-family: var(--serif) !important;
+            font-style: italic !important;
+            font-weight: 400 !important;
+            letter-spacing: .02em !important;
+            background: linear-gradient(110deg, #C99F4B 0%, #FCEAC0 42%, #FFFFFF 55%, #E8C67A 76%, #C99F4B 100%) !important;
+            -webkit-background-clip: text !important;
+            background-clip: text !important;
+            color: transparent !important;
         }
         .eldo-hero-index {
             display: inline-flex;
@@ -3988,37 +3989,47 @@ def _render_streamlit_app() -> None:
         .ret-flat { background: rgba(255, 255, 255, 0.06); color: rgba(255, 255, 255, 0.65); border: 1px solid var(--line); }
 
         /* ELDO Stage Grid/Focus Pill Tab Rail */
+        [data-testid="stTabs"] [role="tablist"],
         [data-baseweb="tab-list"] {
             gap: 6px !important;
             padding: 5px 6px !important;
-            background: rgba(5, 5, 7, 0.86) !important;
+            background: rgba(5, 5, 7, 0.88) !important;
             backdrop-filter: blur(14px) !important;
             border: 1px solid var(--line) !important;
             border-radius: 999px !important;
             margin-bottom: 16px !important;
             box-shadow: 0 12px 38px rgba(0, 0, 0, 0.75) !important;
         }
+        [data-testid="stTabs"] button[role="tab"],
         [data-baseweb="tab"] {
-            height: 38px !important;
-            padding: 0 18px !important;
+            height: 36px !important;
+            padding: 0 16px !important;
             border-radius: 999px !important;
             color: var(--text-sub) !important;
-            font-size: .82rem !important;
+            font-size: .8rem !important;
             font-weight: 600 !important;
             letter-spacing: .01em !important;
             background: transparent !important;
             border: 1px solid transparent !important;
             transition: all .18s ease !important;
         }
+        [data-testid="stTabs"] button[role="tab"]:hover,
         [data-baseweb="tab"]:hover {
             color: #FFFFFF !important;
-            border-color: rgba(232, 198, 122, 0.28) !important;
+            border-color: rgba(232, 198, 122, 0.30) !important;
             background: rgba(232, 198, 122, 0.06) !important;
         }
+        [data-testid="stTabs"] button[role="tab"][aria-selected="true"],
         [data-baseweb="tab"][aria-selected="true"] {
             color: #000000 !important;
             background: linear-gradient(135deg, #FCEAC0 0%, #E8C67A 100%) !important;
-            box-shadow: 0 0 26px rgba(232, 198, 122, 0.30) !important;
+            border-color: transparent !important;
+            box-shadow: 0 0 24px rgba(232, 198, 122, 0.32) !important;
+            font-weight: 750 !important;
+        }
+        [data-testid="stTabs"] button[role="tab"][aria-selected="true"] p,
+        [data-baseweb="tab"][aria-selected="true"] p {
+            color: #000000 !important;
             font-weight: 750 !important;
         }
         [data-baseweb="tab-highlight"],
@@ -4715,7 +4726,7 @@ def _render_streamlit_app() -> None:
           </div>
         </div>
         <div class="eldo-hero">
-          <h1 class="eldo-hero-title">MINHOVIEW <em>Terminal</em></h1>
+          <div class="eldo-hero-title">MINHOVIEW <em>Terminal</em></div>
           <div class="eldo-hero-index">
             <span>KRX EQUITIES</span><span class="eldo-dot"></span>
             <span>US EQUITIES</span><span class="eldo-dot"></span>
