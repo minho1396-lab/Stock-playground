@@ -201,6 +201,83 @@ TRADINGVIEW_WATCHLIST: dict[str, tuple[dict[str, str], ...]] = {
 }
 
 
+def _build_bot_holdings_watchlist(
+    kr_account: dict[str, Any] | None,
+    us_account: dict[str, Any] | None,
+    coin_account: dict[str, Any] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Build Chart-tab Watchlist dynamically from the 3 live trading bots' current holdings."""
+    us_tv_lookup = {
+        item["code"].upper(): item["tv"]
+        for item in TRADINGVIEW_WATCHLIST["🇺🇸 미국주식"]
+    }
+    kr_yf_lookup = {item[0]: item[1] for item in KR_LEADER_UNIVERSE}
+
+    us_items: list[dict[str, Any]] = []
+    for raw_t, pos in (us_account or {}).get("holdings", {}).items():
+        if not isinstance(pos, dict):
+            continue
+        code = str(raw_t).strip().upper()
+        us_items.append(
+            {
+                "tv": us_tv_lookup.get(code, code),
+                "data": code,
+                "code": code,
+                "name": str(pos.get("name") or code),
+                "currency": "USD",
+                "buy_price": float(pos.get("buy_price") or 0.0),
+                "stop_price": float(pos.get("stop_price") or 0.0),
+                "target_price": float(pos.get("target_price") or 0.0),
+                "is_holding": True,
+            }
+        )
+
+    coin_items: list[dict[str, Any]] = []
+    for raw_t, pos in (coin_account or {}).get("holdings", {}).items():
+        if not isinstance(pos, dict):
+            continue
+        market_code = str(raw_t).strip().upper()
+        short_code = market_code.split("-", 1)[1] if "-" in market_code else market_code
+        coin_items.append(
+            {
+                "tv": f"UPBIT:{short_code}KRW",
+                "data": market_code if "-" in market_code else f"KRW-{short_code}",
+                "code": short_code,
+                "name": str(pos.get("name") or short_code),
+                "currency": "KRW",
+                "buy_price": float(pos.get("buy_price") or 0.0),
+                "stop_price": float(pos.get("stop_price") or 0.0),
+                "target_price": float(pos.get("target_price") or 0.0),
+                "is_holding": True,
+            }
+        )
+
+    kr_items: list[dict[str, Any]] = []
+    for raw_t, pos in (kr_account or {}).get("holdings", {}).items():
+        if not isinstance(pos, dict):
+            continue
+        code = str(raw_t).strip().zfill(6)
+        kr_items.append(
+            {
+                "tv": f"KRX:{code}",
+                "data": kr_yf_lookup.get(code, f"{code}.KS"),
+                "code": code,
+                "name": str(pos.get("name") or code),
+                "currency": "KRW",
+                "buy_price": float(pos.get("buy_price") or 0.0),
+                "stop_price": float(pos.get("stop_price") or 0.0),
+                "target_price": float(pos.get("target_price") or 0.0),
+                "is_holding": True,
+            }
+        )
+
+    return {
+        "🇺🇸 미국주식": us_items,
+        "🪙 코인": coin_items,
+        "🇰🇷 한국주식": kr_items,
+    }
+
+
 def _resolve_symbol_query(query: str, *, allow_network: bool = True) -> dict[str, str] | None:
     """Resolve Korean names, US names, crypto aliases, or tickers via local universe + Naver autocomplete."""
     return search_symbol_live(query, TRADINGVIEW_WATCHLIST, allow_network=allow_network)
@@ -2623,10 +2700,32 @@ def _render_superchart_terminal(
     us_summary: dict[str, Any],
     coin_summary: dict[str, Any],
 ) -> None:
-    """Intuitive, sleek TradingView Supercharts Studio with Watchlist & TA Gauge."""
-    default_item = TRADINGVIEW_WATCHLIST["🇺🇸 미국주식"][0]
+    """Intuitive, sleek TradingView Supercharts Studio with 3-Bot Holdings Watchlist & TA Gauge."""
+    def _safe_load_bot(loader: Any) -> dict[str, Any]:
+        try:
+            return loader()
+        except Exception:
+            return {}
+
+    bot_watchlist = _build_bot_holdings_watchlist(
+        _safe_load_bot(load_account),
+        _safe_load_bot(load_us_account),
+        _safe_load_bot(load_upbit_account),
+    )
+
+    default_item: dict[str, Any] | None = None
+    default_market = "🇺🇸 미국주식"
+    for m_key in ("🇺🇸 미국주식", "🪙 코인", "🇰🇷 한국주식"):
+        if bot_watchlist[m_key]:
+            default_item = dict(bot_watchlist[m_key][0])
+            default_market = m_key
+            break
+    if default_item is None:
+        default_item = dict(TRADINGVIEW_WATCHLIST["🇺🇸 미국주식"][0])
+
     if "active_tv_item" not in st.session_state:
         st.session_state["active_tv_item"] = dict(default_item)
+        st.session_state.setdefault("active_tv_market", default_market)
     active = st.session_state["active_tv_item"]
 
     @st.cache_data(ttl=120, show_spinner=False)
@@ -3022,11 +3121,16 @@ def _render_superchart_terminal(
                 LOGGER.warning("개별 종목 수급 조회 실패(%s): %s", active["code"], exc)
 
     with dock_col:
+        total_bot_held = sum(len(v) for v in bot_watchlist.values())
         st.markdown(
-            '<div class="dock-heading"><span>관심 종목</span><span class="dock-hint">클릭 시 차트 연동</span></div>',
+            f'<div class="dock-heading"><span>관심 종목 (3대 봇 보유 {total_bot_held})</span><span class="dock-hint">클릭 시 차트 연동</span></div>',
             unsafe_allow_html=True,
         )
-        market_labels = {"🇺🇸 미국주식": "미국", "🪙 코인": "코인", "🇰🇷 한국주식": "한국"}
+        market_labels = {
+            "🇺🇸 미국주식": f"미국 ({len(bot_watchlist['🇺🇸 미국주식'])})",
+            "🪙 코인": f"코인 ({len(bot_watchlist['🪙 코인'])})",
+            "🇰🇷 한국주식": f"한국 ({len(bot_watchlist['🇰🇷 한국주식'])})",
+        }
         wl_market = st.segmented_control(
             "워치리스트 시장",
             options=list(TRADINGVIEW_WATCHLIST.keys()),
@@ -3037,13 +3141,21 @@ def _render_superchart_terminal(
         ) or "🇺🇸 미국주식"
         st.session_state["active_tv_market"] = wl_market
 
-        wl_items = TRADINGVIEW_WATCHLIST[wl_market]
+        held_items = bot_watchlist.get(wl_market) or []
+        using_fallback = len(held_items) == 0
+        wl_items = list(TRADINGVIEW_WATCHLIST[wl_market]) if using_fallback else held_items
+        if using_fallback:
+            st.caption("현재 보유 종목 없음 · 대표 종목 표시")
+
         wl_exch = "KRX" if wl_market.startswith("🇰🇷") else ("UPBIT" if wl_market.startswith("🪙") else "US")
         wl_keys = tuple(item["code"] if wl_exch == "KRX" else item["data"] for item in wl_items)
         wl_quotes = _cached_wl_quotes(wl_exch, wl_keys)
 
-        for item in wl_items:
+        selected_holding_meta: dict[str, Any] | None = None
+        for idx_wl, item in enumerate(wl_items):
             is_selected = active["tv"] == item["tv"]
+            if is_selected and item.get("is_holding"):
+                selected_holding_meta = item
             q_key = item["code"] if wl_exch == "KRX" else item["data"]
             q = wl_quotes.get(q_key)
             quote_suffix = ""
@@ -3052,17 +3164,35 @@ def _render_superchart_terminal(
                     p_short = f"${q.price:,.2f}"
                 elif q.price >= 1_000_000:
                     p_short = f"₩{q.price / 1_000_000:,.2f}M"
+                elif q.price < 1000:
+                    p_short = f"₩{q.price:,.2f}"
                 else:
                     p_short = f"₩{q.price:,.0f}"
-                chg_part = f" ({q.change_pct:+.1f}%)" if q.change_pct is not None else ""
-                quote_suffix = f"  ·  {p_short}{chg_part}"
+                buy_p = float(item.get("buy_price") or 0.0)
+                if item.get("is_holding") and buy_p > 0:
+                    pnl_pct = (q.price / buy_p - 1.0) * 100.0
+                    chg_part = f" ({pnl_pct:+.1f}%)"
+                else:
+                    chg_part = f" ({q.change_pct:+.1f}%)" if q.change_pct is not None else ""
+                quote_suffix = f" · {p_short}{chg_part}"
             st.button(
                 f"{item['code']} · {item['name']}{quote_suffix}",
-                key=f"wl_btn_{item['tv']}",
+                key=f"wl_btn_{wl_exch}_{idx_wl}_{item['tv']}",
                 type="primary" if is_selected else "secondary",
                 width="stretch",
                 on_click=_select_watchlist_item,
                 args=(item,),
+            )
+
+        if selected_holding_meta is not None and float(selected_holding_meta.get("buy_price") or 0.0) > 0:
+            fmt_h = (
+                (lambda v: f"${v:,.2f}")
+                if selected_holding_meta["currency"] == "USD"
+                else (lambda v: f"₩{v:,.2f}" if v < 1000 else f"₩{v:,.0f}")
+            )
+            st.caption(
+                f"🤖 봇 포지션 · 매수 {fmt_h(selected_holding_meta['buy_price'])} · "
+                f"손절 {fmt_h(selected_holding_meta['stop_price'])} · 목표 {fmt_h(selected_holding_meta['target_price'])}"
             )
 
         st.markdown(

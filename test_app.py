@@ -9,6 +9,7 @@ os.environ["AI_ENABLED"] = "false"
 
 from app import (
     TRADINGVIEW_WATCHLIST,
+    _build_bot_holdings_watchlist,
     _build_tv_heatmap_html,
     _build_tv_superchart_html,
     _build_tv_ta_gauge_html,
@@ -174,3 +175,39 @@ def test_resolve_symbol_query_supports_korean_names_coins_and_tickers():
     assert _resolve_symbol_query("AMD", allow_network=False)["tv"] == "AMD"
     assert _resolve_symbol_query("존재하지않는종목", allow_network=False) is None
     assert _resolve_symbol_query("   ", allow_network=False) is None
+
+
+def test_build_bot_holdings_watchlist_maps_all_three_bots():
+    wl = _build_bot_holdings_watchlist(
+        kr_account={
+            "holdings": {
+                "005930": {"name": "삼성전자", "buy_price": 80000, "stop_price": 76000, "target_price": 88000},
+                "196170": {"name": "알테오젠", "buy_price": 300000, "stop_price": 280000, "target_price": 340000},
+            }
+        },
+        us_account={
+            "holdings": {
+                "NVDA": {"name": "엔비디아", "buy_price": 140.0, "stop_price": 130.0, "target_price": 160.0},
+                "CRWD": {"name": "크라우드스트라이크", "buy_price": 350.0, "stop_price": 330.0, "target_price": 390.0},
+            }
+        },
+        coin_account={
+            "holdings": {
+                "KRW-PIEVERSE": {"name": "파이버스", "buy_price": 5990.0, "stop_price": 5930.0, "target_price": 6088.0},
+                "KRW-ETH": {"name": "이더리움", "buy_price": 4500000.0, "stop_price": 4400000.0, "target_price": 4650000.0},
+            }
+        },
+    )
+    assert len(wl["🇰🇷 한국주식"]) == 2
+    assert wl["🇰🇷 한국주식"][0]["tv"] == "KRX:005930"
+    assert wl["🇰🇷 한국주식"][0]["data"] == "005930.KS"
+    assert wl["🇰🇷 한국주식"][1]["data"] == "196170.KQ"
+
+    assert len(wl["🇺🇸 미국주식"]) == 2
+    assert wl["🇺🇸 미국주식"][0]["tv"] == "NASDAQ:NVDA"
+    assert wl["🇺🇸 미국주식"][1]["tv"] == "CRWD"
+
+    assert len(wl["🪙 코인"]) == 2
+    assert wl["🪙 코인"][0]["tv"] == "UPBIT:PIEVERSEKRW"
+    assert wl["🪙 코인"][0]["data"] == "KRW-PIEVERSE"
+    assert wl["🪙 코인"][0]["is_holding"] is True
