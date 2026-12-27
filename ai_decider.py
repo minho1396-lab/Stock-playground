@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Generator
+from zoneinfo import ZoneInfo
 
 import httpx
 
 LOGGER = logging.getLogger(__name__)
+
+PT_TZ = ZoneInfo("America/Los_Angeles")
+KST_TZ = ZoneInfo("Asia/Seoul")
+DEFAULT_QUOTA_LEDGER_PATH = Path(__file__).resolve().parent / "data" / "gemini_quota_ledger.json"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEEP_GEMINI_MODEL = "gemini-3-flash-preview"
@@ -22,6 +33,381 @@ GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
 )
+FREE_TIER_SAFE_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+)
+PAID_ONLY_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-pro-preview-customtools",
+        "gemini-2.5-pro",
+        "gemini-pro-latest",
+    }
+)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(float(raw.strip())))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, float(raw.strip()))
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class GeminiQuotaConfig:
+    free_tier_mode: bool = True
+    daily_limit: int = 80
+    bot_reserve: int = 20
+    rpm_limit: int = 6
+    min_interval_sec: float = 4.5
+    cache_ttl_seconds: int = 1800
+
+    @classmethod
+    def from_environment(cls) -> "GeminiQuotaConfig":
+        daily = _env_int("GEMINI_DAILY_LIMIT", 80, minimum=1)
+        reserve = min(daily, _env_int("GEMINI_BOT_RESERVE", 20, minimum=0))
+        return cls(
+            free_tier_mode=_env_bool("GEMINI_FREE_TIER_MODE", True),
+            daily_limit=daily,
+            bot_reserve=reserve,
+            rpm_limit=_env_int("GEMINI_RPM_LIMIT", 6, minimum=1),
+            min_interval_sec=_env_float("GEMINI_MIN_INTERVAL_SEC", 4.5, minimum=0.0),
+            cache_ttl_seconds=_env_int("GEMINI_CACHE_TTL_SECONDS", 1800, minimum=0),
+        )
+
+
+def _resolve_quota_ledger_path(ledger_path: str | Path | None = None) -> Path | None:
+    if ledger_path is not None:
+        return Path(ledger_path)
+    env_path = os.getenv("GEMINI_QUOTA_LEDGER_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    return DEFAULT_QUOTA_LEDGER_PATH
+
+
+def _pt_today_and_next_reset() -> tuple[str, str, float]:
+    now_pt = datetime.now(PT_TZ)
+    pt_date = now_pt.strftime("%Y-%m-%d")
+    next_midnight_pt = (now_pt + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    next_reset_kst = next_midnight_pt.astimezone(KST_TZ).strftime("%m/%d %H:%M KST")
+    return pt_date, next_reset_kst, next_midnight_pt.timestamp()
+
+
+@contextmanager
+def _quota_lock(path: Path) -> Generator[None, None, None]:
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            if lock_file.read(1) == b"":
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _new_quota_ledger(pt_date: str) -> dict[str, Any]:
+    return {
+        "pt_date": pt_date,
+        "daily_calls": 0,
+        "daily_by_source": {},
+        "daily_by_model": {},
+        "recent_timestamps": [],
+        "cache_hits_today": 0,
+        "rate_limited_until": 0.0,
+        "rate_limit_reason": "",
+        "response_cache": {},
+    }
+
+
+def _load_quota_ledger_unlocked(path: Path, pt_date: str) -> dict[str, Any]:
+    if not path.exists():
+        return _new_quota_ledger(pt_date)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return _new_quota_ledger(pt_date)
+    except (OSError, json.JSONDecodeError):
+        return _new_quota_ledger(pt_date)
+    if data.get("pt_date") != pt_date:
+        # Roll over cleanly at midnight PT while preserving only unexpired short-term cache entries
+        fresh = _new_quota_ledger(pt_date)
+        fresh["response_cache"] = data.get("response_cache") if isinstance(data.get("response_cache"), dict) else {}
+        return fresh
+    data.setdefault("daily_calls", 0)
+    data.setdefault("daily_by_source", {})
+    data.setdefault("daily_by_model", {})
+    data.setdefault("recent_timestamps", [])
+    data.setdefault("cache_hits_today", 0)
+    data.setdefault("rate_limited_until", 0.0)
+    data.setdefault("rate_limit_reason", "")
+    data.setdefault("response_cache", {})
+    return data
+
+
+def _save_quota_ledger_unlocked(data: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            temp_path = tmp.name
+            json.dump(data, tmp, ensure_ascii=False, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def _make_cache_key(
+    *,
+    api_key: str,
+    model: str,
+    market: str,
+    action: str,
+    symbol: str,
+    price: float,
+    stop_price: float | None,
+    target_price: float | None,
+    min_score: int,
+    deep_analysis: bool,
+) -> str:
+    key_fp = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:8]
+    raw = (
+        f"{key_fp}|{model}|{market.upper()}|{action.upper()}|{symbol.upper()}|"
+        f"{round(float(price), 2)}|{round(float(stop_price), 2) if stop_price else 0}|"
+        f"{round(float(target_price), 2) if target_price else 0}|{min_score}|{int(deep_analysis)}"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _quota_lookup_cache(
+    ledger_path: Path | None,
+    cache_key: str,
+    ttl_seconds: int,
+) -> dict[str, Any] | None:
+    if ledger_path is None or ttl_seconds <= 0:
+        return None
+    pt_date, _, _ = _pt_today_and_next_reset()
+    now = time.time()
+    with _quota_lock(ledger_path):
+        data = _load_quota_ledger_unlocked(ledger_path, pt_date)
+        cache = data.get("response_cache") or {}
+        entry = cache.get(cache_key)
+        if not isinstance(entry, dict):
+            return None
+        ts = float(entry.get("ts", 0.0))
+        if (now - ts) > ttl_seconds:
+            cache.pop(cache_key, None)
+            _save_quota_ledger_unlocked(data, ledger_path)
+            return None
+        data["cache_hits_today"] = int(data.get("cache_hits_today", 0)) + 1
+        _save_quota_ledger_unlocked(data, ledger_path)
+        return dict(entry)
+
+
+def _quota_store_cache(
+    ledger_path: Path | None,
+    cache_key: str,
+    payload: dict[str, Any],
+    ttl_seconds: int,
+) -> None:
+    if ledger_path is None or ttl_seconds <= 0:
+        return
+    pt_date, _, _ = _pt_today_and_next_reset()
+    now = time.time()
+    with _quota_lock(ledger_path):
+        data = _load_quota_ledger_unlocked(ledger_path, pt_date)
+        cache = data.get("response_cache")
+        if not isinstance(cache, dict):
+            cache = {}
+        # Prune expired entries and cap at 40 entries
+        fresh_cache = {
+            k: v
+            for k, v in cache.items()
+            if isinstance(v, dict) and (now - float(v.get("ts", 0.0))) <= ttl_seconds
+        }
+        fresh_cache[cache_key] = {**payload, "ts": now}
+        if len(fresh_cache) > 40:
+            ordered = sorted(fresh_cache.items(), key=lambda kv: float(kv[1].get("ts", 0.0)), reverse=True)
+            fresh_cache = dict(ordered[:40])
+        data["response_cache"] = fresh_cache
+        _save_quota_ledger_unlocked(data, ledger_path)
+
+
+def _quota_try_acquire(
+    ledger_path: Path | None,
+    cfg: GeminiQuotaConfig,
+    *,
+    caller_source: str,
+    model: str,
+) -> tuple[bool, float, str]:
+    """Check free-tier daily/bot-reserve/RPM limits and atomically reserve one call slot."""
+    if ledger_path is None:
+        return True, 0.0, ""
+    pt_date, next_reset_kst, _ = _pt_today_and_next_reset()
+    now = time.time()
+    src = caller_source.strip().upper() or "BOT"
+    with _quota_lock(ledger_path):
+        data = _load_quota_ledger_unlocked(ledger_path, pt_date)
+        cooldown_until = float(data.get("rate_limited_until", 0.0))
+        if cooldown_until > now:
+            rem_sec = int(max(1, cooldown_until - now))
+            reason = data.get("rate_limit_reason") or f"API 429 쿨다운({rem_sec}초 남음)"
+            return False, 0.0, reason
+
+        daily_calls = int(data.get("daily_calls", 0))
+        if daily_calls >= cfg.daily_limit:
+            return (
+                False,
+                0.0,
+                f"무료 API 일일 한도 도달({daily_calls}/{cfg.daily_limit}회 · 초기화 {next_reset_kst})",
+            )
+
+        remaining = cfg.daily_limit - daily_calls
+        if src == "UI" and cfg.bot_reserve > 0 and remaining <= cfg.bot_reserve:
+            return (
+                False,
+                0.0,
+                f"자동매매 봇 전용 예약 한도({cfg.bot_reserve}회) 보호 중 — 자체 퀀트 ML 심사",
+            )
+
+        recent = [float(t) for t in (data.get("recent_timestamps") or []) if (now - float(t)) < 60.0]
+        if len(recent) >= cfg.rpm_limit:
+            return (
+                False,
+                0.0,
+                f"분당 무료 한도({cfg.rpm_limit} RPM) 보호 — 자체 퀀트 ML 대체",
+            )
+
+        wait_sec = 0.0
+        if recent and cfg.min_interval_sec > 0:
+            elapsed = now - max(recent)
+            if elapsed < cfg.min_interval_sec:
+                wait_sec = round(cfg.min_interval_sec - elapsed, 2)
+
+        slot_ts = now + wait_sec
+        recent.append(slot_ts)
+        data["recent_timestamps"] = recent[-30:]
+        data["daily_calls"] = daily_calls + 1
+        by_src = data.get("daily_by_source") or {}
+        by_src[src] = int(by_src.get(src, 0)) + 1
+        data["daily_by_source"] = by_src
+        by_mod = data.get("daily_by_model") or {}
+        by_mod[model] = int(by_mod.get(model, 0)) + 1
+        data["daily_by_model"] = by_mod
+        _save_quota_ledger_unlocked(data, ledger_path)
+        return True, wait_sec, ""
+
+
+def _quota_record_rate_limit(
+    ledger_path: Path | None,
+    *,
+    is_daily_exhausted: bool = False,
+) -> None:
+    if ledger_path is None:
+        return
+    pt_date, next_reset_kst, next_midnight_ts = _pt_today_and_next_reset()
+    now = time.time()
+    with _quota_lock(ledger_path):
+        data = _load_quota_ledger_unlocked(ledger_path, pt_date)
+        if is_daily_exhausted:
+            data["rate_limited_until"] = next_midnight_ts
+            data["rate_limit_reason"] = f"Google 무료 일일 쿼터 소진(초기화 {next_reset_kst})"
+        else:
+            data["rate_limited_until"] = now + 65.0
+            data["rate_limit_reason"] = "Google 무료 분당 한도(429) 감지 — 65초 보호 쿨다운"
+        _save_quota_ledger_unlocked(data, ledger_path)
+
+
+def get_gemini_quota_status(ledger_path: str | Path | None = None) -> dict[str, Any]:
+    """Return live free-tier daily/RPM quota status for UI & operational monitoring."""
+    cfg = GeminiQuotaConfig.from_environment()
+    pt_date, next_reset_kst, _ = _pt_today_and_next_reset()
+    path = Path(ledger_path) if ledger_path is not None else (
+        Path(os.getenv("GEMINI_QUOTA_LEDGER_PATH", "").strip())
+        if os.getenv("GEMINI_QUOTA_LEDGER_PATH", "").strip()
+        else DEFAULT_QUOTA_LEDGER_PATH
+    )
+    now = time.time()
+    data = _load_quota_ledger_unlocked(path, pt_date)
+    daily_used = int(data.get("daily_calls", 0))
+    daily_remaining = max(0, cfg.daily_limit - daily_used)
+    ui_remaining = max(0, daily_remaining - cfg.bot_reserve)
+    recent = [float(t) for t in (data.get("recent_timestamps") or []) if (now - float(t)) < 60.0]
+    cooldown_sec = max(0, int(float(data.get("rate_limited_until", 0.0)) - now))
+    return {
+        "free_tier_mode": cfg.free_tier_mode,
+        "primary_model": resolve_gemini_model(deep_analysis=False),
+        "deep_model": resolve_gemini_model(deep_analysis=True),
+        "daily_used": daily_used,
+        "daily_limit": cfg.daily_limit,
+        "daily_remaining": daily_remaining,
+        "bot_reserve": cfg.bot_reserve,
+        "ui_remaining": ui_remaining,
+        "rpm_used": len(recent),
+        "rpm_limit": cfg.rpm_limit,
+        "min_interval_sec": cfg.min_interval_sec,
+        "cache_ttl_minutes": round(cfg.cache_ttl_seconds / 60.0, 1),
+        "cache_hits_today": int(data.get("cache_hits_today", 0)),
+        "pt_date": pt_date,
+        "next_reset_kst": next_reset_kst,
+        "cooldown_sec": cooldown_sec,
+        "rate_limit_reason": str(data.get("rate_limit_reason") or "") if cooldown_sec > 0 else "",
+        "daily_by_source": dict(data.get("daily_by_source") or {}),
+        "daily_by_model": dict(data.get("daily_by_model") or {}),
+    }
 
 
 def _gemini_generate_url(model: str, api_key: str) -> str:
@@ -35,18 +421,28 @@ def _gemini_generate_url(model: str, api_key: str) -> str:
 
 
 def resolve_gemini_model(*, deep_analysis: bool = False) -> str:
-    """Resolve the active Gemini model (defaults to latest 2026 Flash / Pro tiers)."""
+    """Resolve the active Gemini model (enforces free-tier-safe models when GEMINI_FREE_TIER_MODE=true)."""
+    free_tier = _env_bool("GEMINI_FREE_TIER_MODE", True)
     if deep_analysis:
-        return os.getenv("GEMINI_DEEP_MODEL", DEEP_GEMINI_MODEL).strip() or DEEP_GEMINI_MODEL
-    return os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        chosen = os.getenv("GEMINI_DEEP_MODEL", DEEP_GEMINI_MODEL).strip() or DEEP_GEMINI_MODEL
+        if free_tier and chosen in PAID_ONLY_MODELS:
+            return DEEP_GEMINI_MODEL
+        return chosen
+    chosen = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    if free_tier and chosen in PAID_ONLY_MODELS:
+        return DEFAULT_GEMINI_MODEL
+    return chosen
 
 
-def _candidate_gemini_models(primary_model: str) -> list[str]:
+def _candidate_gemini_models(primary_model: str, *, free_tier_mode: bool | None = None) -> list[str]:
+    is_free = _env_bool("GEMINI_FREE_TIER_MODE", True) if free_tier_mode is None else free_tier_mode
+    pool = FREE_TIER_SAFE_MODELS if is_free else GEMINI_FALLBACK_MODELS
     candidates = [primary_model]
-    for fallback in GEMINI_FALLBACK_MODELS:
+    for fallback in pool:
         if fallback not in candidates:
             candidates.append(fallback)
-    return candidates
+    # In free-tier mode, cap retries to at most 2 models per decision to conserve RPD
+    return candidates[:2] if is_free else candidates
 
 
 def _parse_agent_consensus(raw_agents: Any) -> list[dict[str, str]]:
@@ -114,12 +510,29 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-async def should_execute(action: str, symbol: str, price: float | None) -> tuple[bool, str]:
+async def should_execute(
+    action: str,
+    symbol: str,
+    price: float | None,
+    *,
+    caller_source: str = "WEBHOOK",
+    quota_ledger_path: str | Path | None = None,
+) -> tuple[bool, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     primary_model = resolve_gemini_model()
 
     if not api_key:
         return False, "AI is enabled but GEMINI_API_KEY is not configured"
+
+    q_cfg = GeminiQuotaConfig.from_environment()
+    q_path = _resolve_quota_ledger_path(quota_ledger_path)
+    allowed, wait_sec, block_reason = _quota_try_acquire(
+        q_path, q_cfg, caller_source=caller_source, model=primary_model
+    )
+    if not allowed:
+        return False, f"Gemini quota guard: {block_reason}"
+    if wait_sec > 0:
+        await asyncio.sleep(min(wait_sec, 6.0))
 
     prompt = (
         "You are a conservative filter for a US stock trading signal, not a financial adviser. "
@@ -129,7 +542,7 @@ async def should_execute(action: str, symbol: str, price: float | None) -> tuple
     )
 
     last_exc: Exception | None = None
-    cand_models = _candidate_gemini_models(primary_model)
+    cand_models = _candidate_gemini_models(primary_model, free_tier_mode=q_cfg.free_tier_mode)
     async with httpx.AsyncClient(timeout=15.0) as client:
         for idx, candidate_model in enumerate(cand_models):
             url = _gemini_generate_url(candidate_model, api_key)
@@ -143,6 +556,12 @@ async def should_execute(action: str, symbol: str, price: float | None) -> tuple
                     },
                 )
                 status_code = getattr(response, "status_code", 200)
+                if status_code == 429:
+                    body_txt = str(getattr(response, "text", "") or "").lower()
+                    _quota_record_rate_limit(
+                        q_path,
+                        is_daily_exhausted=("perday" in body_txt or "daily" in body_txt),
+                    )
                 if status_code in {400, 404, 429, 503} and idx < len(cand_models) - 1:
                     LOGGER.warning("Gemini 모델 %s 사용 불가(HTTP %s) — 폴백 시도", candidate_model, status_code)
                     continue
@@ -519,8 +938,10 @@ async def evaluate_trade_candidate(
     budget: float | None = None,
     model_dir: Any | None = None,
     deep_analysis: bool = False,
+    caller_source: str = "BOT",
+    quota_ledger_path: str | Path | None = None,
 ) -> AIDecision:
-    """Ask Gemini (with TradingAgents 3-role consensus & automatic model fallback) or Quant-ML."""
+    """Ask Gemini (with Free-Tier Daily/RPM Quota Guard, 30m Cache & TradingAgents 3-role consensus) or Quant-ML."""
     model = resolve_gemini_model(deep_analysis=deep_analysis)
     if not force and not is_ai_enabled():
         return AIDecision(
@@ -560,6 +981,91 @@ async def evaluate_trade_candidate(
             skipped=False,
         )
 
+    q_cfg = GeminiQuotaConfig.from_environment()
+    q_path = _resolve_quota_ledger_path(quota_ledger_path)
+
+    # 1. Free-tier quota saver: never spend an API call on structurally invalid stop/target setups
+    if quant_decision is not None and quant_decision.details:
+        d_pre = quant_decision.details
+        pre_rr = d_pre.get("rr_ratio")
+        if (quant_decision.score is not None and quant_decision.score <= 25) or (
+            pre_rr is not None and float(pre_rr) < 1.15
+        ):
+            saved_details = dict(d_pre)
+            saved_details["quota_note"] = "가격·손익비 구조 미달로 사전 차단 (무료 API 호출 절약)"
+            return AIDecision(
+                approved=False,
+                score=quant_decision.score,
+                reason=quant_decision.reason,
+                model=quant_decision.model,
+                skipped=False,
+                details=saved_details,
+            )
+
+    # 2. Persistent 30-min response cache (0 API calls for repeated audits of the same setup)
+    cache_key = _make_cache_key(
+        api_key=api_key,
+        model=model,
+        market=market,
+        action=action,
+        symbol=symbol,
+        price=price,
+        stop_price=stop_price,
+        target_price=target_price,
+        min_score=min_score,
+        deep_analysis=deep_analysis,
+    )
+    cached = _quota_lookup_cache(q_path, cache_key, q_cfg.cache_ttl_seconds)
+    if cached is not None:
+        cached_details = dict(quant_decision.details) if (quant_decision and quant_decision.details) else {}
+        if isinstance(cached.get("agent_consensus"), list) and cached["agent_consensus"]:
+            cached_details["agent_consensus"] = cached["agent_consensus"]
+        cached_details.update(
+            {
+                "engine": f"{cached['model']} (캐시 재사용 · 무료 API 절약)",
+                "gemini_model": cached["model"],
+                "decision": "APPROVE" if cached["approved"] else "REJECT",
+                "score": cached["score"],
+                "summary": cached["reason"],
+                "cache_hit": True,
+            }
+        )
+        return AIDecision(
+            approved=bool(cached["approved"]),
+            score=int(cached["score"]),
+            reason=f"{cached['reason']} (캐시)",
+            model=str(cached["model"]),
+            skipped=False,
+            details=cached_details,
+        )
+
+    # 3. Persistent Free-Tier Daily / Bot-Reserve / RPM Quota Guard
+    allowed, wait_sec, block_reason = _quota_try_acquire(
+        q_path, q_cfg, caller_source=caller_source, model=model
+    )
+    if not allowed:
+        LOGGER.info("Gemini 무료 한도 가드 발동(%s/%s): %s", caller_source, symbol, block_reason)
+        if allow_local_fallback and quant_decision is not None:
+            fb_details = dict(quant_decision.details or {})
+            fb_details["quota_note"] = block_reason
+            return AIDecision(
+                approved=quant_decision.approved,
+                score=quant_decision.score,
+                reason=f"{quant_decision.reason} ({block_reason})",
+                model=quant_decision.model,
+                skipped=False,
+                details=fb_details,
+            )
+        return AIDecision(
+            approved=False,
+            score=0,
+            reason=block_reason,
+            model=model,
+            skipped=False,
+        )
+    if wait_sec > 0:
+        await asyncio.sleep(min(wait_sec, 6.0))
+
     rr_text = "unknown"
     if stop_price and target_price and stop_price < price < target_price:
         rr = (target_price - price) / max(price - stop_price, 1e-9)
@@ -594,7 +1100,7 @@ async def evaluate_trade_candidate(
         f"quant_score={tv_score}; context={quant_ctx}."
     )
 
-    candidate_models = _candidate_gemini_models(model)
+    candidate_models = _candidate_gemini_models(model, free_tier_mode=q_cfg.free_tier_mode)
     try:
         used_model = model
         response = None
@@ -623,6 +1129,12 @@ async def evaluate_trade_candidate(
                         continue
                     raise
                 status_code = getattr(resp, "status_code", 200)
+                if status_code == 429:
+                    body_txt = str(getattr(resp, "text", "") or "").lower()
+                    _quota_record_rate_limit(
+                        q_path,
+                        is_daily_exhausted=("perday" in body_txt or "daily" in body_txt),
+                    )
                 if status_code == 400 and "thinkingConfig" in gen_cfg:
                     gen_cfg.pop("thinkingConfig", None)
                     resp = await client.post(
@@ -658,6 +1170,18 @@ async def evaluate_trade_candidate(
         if decision_str == "APPROVE" and score_val < min_score:
             reason_str = f"점수 미달({score_val}<{min_score}): {reason_str}"
         agent_consensus = _parse_agent_consensus(parsed.get("agents"))
+        _quota_store_cache(
+            q_path,
+            cache_key,
+            {
+                "approved": approved,
+                "score": score_val,
+                "reason": reason_str,
+                "model": used_model,
+                "agent_consensus": agent_consensus,
+            },
+            q_cfg.cache_ttl_seconds,
+        )
         merged_details = dict(quant_decision.details) if (quant_decision and quant_decision.details) else {}
         if agent_consensus:
             merged_details["agent_consensus"] = agent_consensus
@@ -682,6 +1206,7 @@ async def evaluate_trade_candidate(
                 "decision": "APPROVE" if approved else "REJECT",
                 "score": score_val,
                 "summary": reason_str,
+                "cache_hit": False,
             }
         )
         return AIDecision(

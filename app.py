@@ -18,6 +18,7 @@ from plotly.subplots import make_subplots
 from ai_decider import (
     DEEP_GEMINI_MODEL,
     evaluate_trade_candidate_sync,
+    get_gemini_quota_status,
     resolve_gemini_model,
     should_execute,
 )
@@ -3123,6 +3124,27 @@ def _render_ai_center_tab(st: Any) -> None:
         delta_arrow="off",
     )
 
+    # Free-Tier Gemini Daily/RPM Quota Monitor
+    q_stat = get_gemini_quota_status()
+    q_pct = min(1.0, q_stat["daily_used"] / max(1, q_stat["daily_limit"]))
+    q_mode_lbl = "🆓 무료 API 일일 한도 모드 ON" if q_stat["free_tier_mode"] else "⚙️ 사용자 지정 API 한도"
+    q_cool_txt = f" · ⏳ {q_stat['rate_limit_reason']}" if q_stat["cooldown_sec"] > 0 else ""
+    with st.container(border=True):
+        qc1, qc2 = st.columns([2.2, 1.0], vertical_alignment="center")
+        with qc1:
+            st.markdown(
+                f"**{q_mode_lbl}** — 오늘 사용 **{q_stat['daily_used']} / {q_stat['daily_limit']}회** "
+                f"(잔여 **{q_stat['daily_remaining']}회** · 3개 봇 전용 예약 **{q_stat['bot_reserve']}회** · "
+                f"웹 테스트 잔여 **{q_stat['ui_remaining']}회**){q_cool_txt}"
+            )
+            st.caption(
+                f"기본 모델 `{q_stat['primary_model']}` · 분당 제한 `{q_stat['rpm_used']}/{q_stat['rpm_limit']} RPM` "
+                f"(호출 간격 {q_stat['min_interval_sec']}초) · {int(q_stat['cache_ttl_minutes'])}분 캐시 절약 **{q_stat['cache_hits_today']}회** · "
+                f"일일 초기화 `{q_stat['next_reset_kst']}` · 한도 도달 시 자체 LightGBM 퀀트 ML로 자동 전환"
+            )
+        with qc2:
+            st.progress(q_pct, text=f"일일 쿼터 {q_pct * 100:.0f}% 사용")
+
     # ── Verified GitHub / Institutional Quant ML Training Studio ──
     st.markdown('<div class="section-kicker">VERIFIED QUANT STANDARDS &amp; PURGED WALK-FORWARD ML STUDIO</div>', unsafe_allow_html=True)
     ref_cards_html = []
@@ -3401,6 +3423,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     allow_local_fallback=True,
                     budget=float(sim_budget) if sim_budget > 0 else None,
                     deep_analysis=bool(sim_deep),
+                    caller_source="UI",
                 )
             st.session_state["ai_last_decision"] = decision
 

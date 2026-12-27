@@ -377,3 +377,104 @@ def test_kr_public_fallback_api_and_fast_candidate_adapter():
         )
     )
     assert {"추천손절(-2ATR)", "1차익절(+3ATR)", "외인(억)", "기관(억)", "RSI14"}.issubset(adapted.columns)
+
+
+def test_gemini_free_tier_quota_guard_daily_cap_bot_reserve_and_cache(monkeypatch, tmp_path):
+    ledger = tmp_path / "gemini_quota.json"
+    monkeypatch.setenv("AI_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.free-tier-test-key")
+    monkeypatch.setenv("GEMINI_FREE_TIER_MODE", "true")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.1-pro-preview")  # paid-only -> must steer to free-tier safe model
+    monkeypatch.setenv("GEMINI_DAILY_LIMIT", "4")
+    monkeypatch.setenv("GEMINI_BOT_RESERVE", "2")
+    monkeypatch.setenv("GEMINI_RPM_LIMIT", "10")
+    monkeypatch.setenv("GEMINI_MIN_INTERVAL_SEC", "0")
+    monkeypatch.setenv("GEMINI_CACHE_TTL_SECONDS", "1800")
+
+    # Paid-only model automatically steered to free-tier safe default
+    assert ai_decider.resolve_gemini_model() == "gemini-3.5-flash-lite"
+
+    http_calls = {"count": 0}
+
+    class _CountingClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, headers, json):
+            http_calls["count"] += 1
+            return _FakeGeminiResp('{"decision":"APPROVE","score":82,"reason":"무료 API 정상 응답"}')
+
+    monkeypatch.setattr(ai_decider.httpx, "AsyncClient", lambda **kwargs: _CountingClient())
+
+    # 1. UI call #1 -> hits API (daily_used = 1/4)
+    d1 = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US", action="BUY", symbol="NVDA", name="엔비디아",
+            price=140.0, stop_price=133.0, target_price=156.0,
+            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
+        )
+    )
+    assert d1.approved is True and http_calls["count"] == 1
+
+    # 2. Exact repeat UI call -> served from 30m cache (0 extra API calls!)
+    d1_cached = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US", action="BUY", symbol="NVDA", name="엔비디아",
+            price=140.0, stop_price=133.0, target_price=156.0,
+            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
+        )
+    )
+    assert d1_cached.approved is True and http_calls["count"] == 1
+    assert (d1_cached.details or {}).get("cache_hit") is True
+
+    # 3. UI call #2 (distinct symbol) -> hits API (daily_used = 2/4, remaining = 2 == bot_reserve!)
+    d2 = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US", action="BUY", symbol="AAPL", name="애플",
+            price=220.0, stop_price=210.0, target_price=245.0,
+            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
+        )
+    )
+    assert d2.approved is True and http_calls["count"] == 2
+
+    # 4. UI call #3 -> BLOCKED by bot_reserve (2 remaining reserved for BOT), gracefully falls back to local Quant!
+    d3_ui_blocked = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US", action="BUY", symbol="MSFT", name="마소",
+            price=420.0, stop_price=400.0, target_price=465.0,
+            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
+        )
+    )
+    assert http_calls["count"] == 2
+    assert "예약 한도" in d3_ui_blocked.reason
+
+    # 5. BOT calls #1 and #2 -> allowed to use the 2 reserved slots (daily_used = 4/4)
+    for sym in ("MSFT", "META"):
+        asyncio.run(
+            ai_decider.evaluate_trade_candidate(
+                market="US", action="BUY", symbol=sym, name=sym,
+                price=300.0, stop_price=285.0, target_price=335.0,
+                allow_local_fallback=True, caller_source="BOT", quota_ledger_path=ledger,
+            )
+        )
+    assert http_calls["count"] == 4
+
+    # 6. BOT call #3 -> BLOCKED by daily_limit (4/4), 0 extra API calls, falls back cleanly!
+    d_cap = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US", action="BUY", symbol="GOOGL", name="알파벳",
+            price=180.0, stop_price=171.0, target_price=202.0,
+            allow_local_fallback=True, caller_source="BOT", quota_ledger_path=ledger,
+        )
+    )
+    assert http_calls["count"] == 4
+    assert "일일 한도" in d_cap.reason
+
+    status = ai_decider.get_gemini_quota_status(ledger_path=ledger)
+    assert status["daily_used"] == 4
+    assert status["daily_remaining"] == 0
+    assert status["cache_hits_today"] == 1
+    assert status["daily_by_source"] == {"UI": 2, "BOT": 2}
