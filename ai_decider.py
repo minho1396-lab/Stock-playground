@@ -495,6 +495,23 @@ def is_ai_enabled() -> bool:
     }
 
 
+def _join_response_parts(parts: list[dict[str, Any]]) -> str:
+    """Join non-thought text parts from a Gemini response, falling back to all text parts."""
+    non_thought = [
+        part["text"]
+        for part in parts
+        if isinstance(part, dict)
+        and isinstance(part.get("text"), str)
+        and not part.get("thought")
+    ]
+    chosen = non_thought or [
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    ]
+    return " ".join(chosen).strip()
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     cleaned = raw_text.strip()
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
@@ -504,7 +521,28 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
         brace_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
         if brace_match:
             cleaned = brace_match.group(0)
-    parsed = json.loads(cleaned)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        repaired = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        try:
+            parsed = json.loads(repaired)
+        except json.JSONDecodeError:
+            # Retry from the last balanced top-level JSON object if prefix noise contained braces
+            decoder = json.JSONDecoder()
+            parsed = None
+            for idx in range(len(repaired) - 1, -1, -1):
+                if repaired[idx] != "{":
+                    continue
+                try:
+                    obj, _ = decoder.raw_decode(repaired[idx:])
+                    if isinstance(obj, dict):
+                        parsed = obj
+                        break
+                except json.JSONDecodeError:
+                    continue
+            if parsed is None:
+                raise
     if not isinstance(parsed, dict):
         raise ValueError("AI 응답이 JSON 객체가 아닙니다.")
     return parsed
@@ -1110,7 +1148,7 @@ async def evaluate_trade_candidate(
                 url = _gemini_generate_url(cand_model, api_key)
                 gen_cfg: dict[str, Any] = {
                     "temperature": 0.1,
-                    "maxOutputTokens": 768,
+                    "maxOutputTokens": 1024,
                     "responseMimeType": "application/json",
                 }
                 if "2.5" in cand_model:
@@ -1156,9 +1194,7 @@ async def evaluate_trade_candidate(
         if not candidates:
             return AIDecision(False, 0, "Gemini 응답 후보 없음", used_model)
         parts = candidates[0].get("content", {}).get("parts", [])
-        raw_text = " ".join(
-            part["text"] for part in parts if isinstance(part.get("text"), str)
-        ).strip()
+        raw_text = _join_response_parts(parts)
         parsed = _extract_json_object(raw_text)
         decision_str = str(parsed.get("decision", "")).strip().upper()
         score_val = int(round(float(parsed.get("score", 0))))
@@ -1520,7 +1556,7 @@ async def evaluate_crypto_regime(
                 url = _gemini_generate_url(cand_model, api_key)
                 gen_cfg: dict[str, Any] = {
                     "temperature": 0.1,
-                    "maxOutputTokens": 256,
+                    "maxOutputTokens": 384,
                     "responseMimeType": "application/json",
                 }
                 try:
@@ -1550,7 +1586,7 @@ async def evaluate_crypto_regime(
         response.raise_for_status()
         cands = response.json().get("candidates", [])
         parts = cands[0].get("content", {}).get("parts", []) if cands else []
-        raw_text = " ".join(p["text"] for p in parts if isinstance(p.get("text"), str)).strip()
+        raw_text = _join_response_parts(parts)
         parsed = _extract_json_object(raw_text)
         dec_str = str(parsed.get("decision", "")).strip().upper()
         regime_str = str(parsed.get("regime", "NEUTRAL")).strip().upper()

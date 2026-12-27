@@ -73,3 +73,18 @@ def test_unexpected_gemini_response_fails_closed(monkeypatch):
 
     assert approved is False
     assert reason == "Gemini returned an invalid decision"
+
+
+def test_extract_json_and_thought_parts_resilience():
+    parts = [
+        {"thought": True, "text": "Let me analyze {some draft} before answering."},
+        {"text": '{"decision": "APPROVE", "score": 78, "reason": "양호",}'},
+    ]
+    joined = ai_decider._join_response_parts(parts)
+    parsed = ai_decider._extract_json_object(joined)
+    assert parsed["decision"] == "APPROVE"
+    assert parsed["score"] == 78
+
+    noisy = 'note {ignore} {"decision": "REJECT", "score": 40, "reason": "보류"}'
+    parsed_noisy = ai_decider._extract_json_object(noisy)
+    assert parsed_noisy["decision"] == "REJECT"

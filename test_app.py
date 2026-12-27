@@ -280,3 +280,37 @@ def test_streamlit_app_discovery_keeps_script_mode():
         f"app.py must run as a Streamlit script, not ASGI mode (detected {result.import_string})"
     )
 
+
+def test_app_py_has_no_undefined_global_names():
+    import ast
+    import builtins
+    from pathlib import Path
+
+    src = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    defined = set(dir(builtins)) | {"__file__", "__name__"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                defined.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                defined.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            defined.add(node.id)
+        elif isinstance(node, ast.arg):
+            defined.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            defined.add(node.name)
+
+    missing = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id not in defined
+    }
+    assert missing == set(), f"Undefined names in app.py: {sorted(missing)}"
+

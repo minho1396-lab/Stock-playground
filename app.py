@@ -88,6 +88,7 @@ from tv_strategies import (
     extract_numbered_trade_points,
 )
 from upbit_paper_trader import (
+    KST,
     UpbitPublicAPI,
     load_account as load_upbit_account,
     reset_account as reset_upbit_account,
@@ -2049,6 +2050,8 @@ def _render_paper_dashboard(
                 c_dt = datetime.fromisoformat(circuit_until)
                 if c_dt.tzinfo is None:
                     c_dt = c_dt.replace(tzinfo=KST)
+                else:
+                    c_dt = c_dt.astimezone(KST)
                 if datetime.now(KST) < c_dt:
                     scalp_pill += f'<span class="soft-pill" style="color:#FB7185;border-color:rgba(244,63,94,0.45);">🧊 냉각기 ({c_dt.strftime("%H:%M")}까지)</span>'
             except ValueError:

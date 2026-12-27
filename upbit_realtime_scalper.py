@@ -962,8 +962,13 @@ def process_realtime_entries(
 
         circuit_on, circuit_msg = _scalp_circuit_breaker_active(account, now)
         if circuit_on:
-            LOGGER.warning("업비트 하이브리드 %s", circuit_msg)
+            now_mono = time.monotonic()
+            last_log = getattr(process_realtime_entries, "_last_circuit_log_at", 0.0)
+            if now_mono - last_log >= 300.0:
+                LOGGER.warning("업비트 하이브리드 %s", circuit_msg)
+                setattr(process_realtime_entries, "_last_circuit_log_at", now_mono)
             return []
+        setattr(process_realtime_entries, "_last_circuit_log_at", 0.0)
         account.pop("scalp_circuit_until", None)
 
         dirty = False
