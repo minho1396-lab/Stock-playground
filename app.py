@@ -1819,21 +1819,25 @@ def _render_paper_dashboard(
     # Intuitive top bar: Bot info on left, immediate primary + live refresh buttons on right
     head_left, head_mid, head_right = st.columns([3.0, 0.95, 1.05], vertical_alignment="center")
     with head_left:
+        pills_html = "".join(
+            p for p in (
+                f'<span class="soft-pill">초기자본 {html.escape(capital_label)}</span>',
+                f'<span class="soft-pill">확정 반영: {html.escape(str(account["last_updated_date"] or "대기 중"))}</span>',
+                scalp_pill,
+                tracking_pill,
+                broker_pill,
+            )
+            if p
+        )
         st.markdown(
-            f"""
-            <div class="bot-header-clean">
-              <div class="bot-header-meta">
-                <span class="accent-dot" style="background:{accent_color};"></span>
-                <span class="bot-header-title">{html.escape(title)}</span>
-                <span class="soft-pill">초기자본 {html.escape(capital_label)}</span>
-                <span class="soft-pill">확정 반영: {html.escape(str(account['last_updated_date'] or '대기 중'))}</span>
-                {scalp_pill}
-                {tracking_pill}
-                {broker_pill}
-              </div>
-              <p class="bot-header-sub">{html.escape(subtitle)} · 시작일 {html.escape(account_start_date)}</p>
-            </div>
-            """,
+            f'<div class="bot-header-clean">'
+            f'<div class="bot-header-meta">'
+            f'<span class="accent-dot" style="background:{accent_color};"></span>'
+            f'<span class="bot-header-title">{html.escape(title)}</span>'
+            f'{pills_html}'
+            f'</div>'
+            f'<p class="bot-header-sub">{html.escape(subtitle)} · 시작일 {html.escape(account_start_date)}</p>'
+            f'</div>',
             unsafe_allow_html=True,
         )
     with head_mid:
@@ -2265,9 +2269,13 @@ def _render_paper_dashboard(
                 st.caption("선택한 전략은 상단 '지금 업데이트' 버튼 실행 시 즉시 적용됩니다.")
 
         st.markdown('<div class="sub-label" style="margin-top:14px;">가상계좌 초기화</div>', unsafe_allow_html=True)
+        confirm_key = f"confirm_reset_{account_id}"
+        reset_clear_flag = f"_clear_{confirm_key}"
+        if st.session_state.pop(reset_clear_flag, False):
+            st.session_state[confirm_key] = False
         confirmed = st.checkbox(
             f"기존 기록을 비우고 {capital_label}으로 초기화합니다",
-            key=f"confirm_reset_{account_id}",
+            key=confirm_key,
         )
         if st.button(
             f"계좌 초기화 ({capital_label})",
@@ -2276,8 +2284,11 @@ def _render_paper_dashboard(
         ):
             try:
                 reset_runner()
-                st.session_state[f"confirm_reset_{account_id}"] = False
-                st.success("가상계좌를 초기화했습니다.")
+                st.session_state[reset_clear_flag] = True
+                st.session_state[feedback_key] = (
+                    "success",
+                    f"{title} 가상계좌를 {capital_label}으로 초기화했습니다.",
+                )
                 st.rerun()
             except Exception as exc:
                 LOGGER.exception("가상계좌 초기화 실패")
@@ -3125,9 +3136,9 @@ def _render_ai_center_tab(st: Any) -> None:
 
     diag = st.columns(4, gap="small")
     if ai_enabled and has_gemini_key:
-        ai_stat, ai_sub = "Gemini + ML 가동", f"{gemini_model} · 학습 {trained_markets_cnt}/3 시장"
+        ai_stat, ai_sub = "Gemini + ML 가동", f"{gemini_model} · ML {trained_markets_cnt}/3"
     elif trained_markets_cnt > 0:
-        ai_stat, ai_sub = "학습 ML AI 가동", f"quant-ml-v3 ({len(ALL_MODEL_FEATURES)}F) · {trained_markets_cnt}/3 시장"
+        ai_stat, ai_sub = "학습 ML AI 가동", f"quant-ml-v3 ({len(ALL_MODEL_FEATURES)}F) · {trained_markets_cnt}/3"
     elif has_gemini_key:
         ai_stat, ai_sub = "Gemini 키 연결", gemini_model
     else:
@@ -3151,7 +3162,7 @@ def _render_ai_center_tab(st: Any) -> None:
     diag[3].metric(
         "리스크 가드",
         "킬스위치 ON" if guard_cfg.kill_switch else ("실주문 ON" if guard_cfg.live_trading else "안전 잠금"),
-        f"₩{guard_cfg.max_order_krw:,.0f} / ${guard_cfg.max_order_usd:,.0f} · 주식 {guard_cfg.daily_max_orders}회 / 스캘핑 무제한",
+        f"주식 {guard_cfg.daily_max_orders}회 · 스캘핑 무제한",
         delta_color="off",
         delta_arrow="off",
     )
@@ -3199,9 +3210,9 @@ def _render_ai_center_tab(st: Any) -> None:
             "학습 대상 시장",
             options=["US", "KRX", "UPBIT"],
             format_func=lambda k: (
-                "🇺🇸 미국 대표주 ML (16종목)"
+                "🇺🇸 미국 ML (16)"
                 if k == "US"
-                else ("🇰🇷 한국 대표주 ML (16종목)" if k == "KRX" else "🪙 업비트 코인 ML (12종목)")
+                else ("🇰🇷 한국 ML (16)" if k == "KRX" else "🪙 업비트 ML (12)")
             ),
             default="US",
             label_visibility="collapsed",
