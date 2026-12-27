@@ -3988,16 +3988,17 @@ def _render_streamlit_app() -> None:
         .ret-down { background: rgba(244, 63, 94, 0.13); color: #FB7185; border: 1px solid rgba(244, 63, 94, 0.25); }
         .ret-flat { background: rgba(255, 255, 255, 0.06); color: rgba(255, 255, 255, 0.65); border: 1px solid var(--line); }
 
-        /* Primary 7-Tab Main Navigation Bar — High-Visibility Brushed Champagne Gold */
+        /* Primary 7-Tab Main Navigation Bar — Refined Smoked Dark Champagne Gold Glass */
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
             gap: 6px !important;
             padding: 6px 8px !important;
-            background: linear-gradient(135deg, #F5E1B0 0%, #E5C274 50%, #CFA44E 100%) !important;
-            background-color: #E5C274 !important;
-            border: 1px solid rgba(252, 234, 192, 0.92) !important;
+            background: linear-gradient(135deg, rgba(212, 175, 99, 0.24) 0%, rgba(154, 118, 52, 0.16) 52%, rgba(212, 175, 99, 0.22) 100%) !important;
+            background-color: #1A150C !important;
+            backdrop-filter: blur(14px) !important;
+            border: 1px solid rgba(232, 198, 122, 0.46) !important;
             border-radius: 16px !important;
             margin-bottom: 18px !important;
-            box-shadow: 0 10px 34px rgba(232, 198, 122, 0.26), 0 18px 46px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.58) !important;
+            box-shadow: 0 8px 30px rgba(232, 198, 122, 0.10), 0 18px 46px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(252, 234, 192, 0.20) !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
@@ -4011,32 +4012,33 @@ def _render_streamlit_app() -> None:
             background: transparent !important;
             background-color: transparent !important;
             border: 1px solid transparent !important;
-            color: #141008 !important;
+            color: #F5E8CC !important;
             transition: all .18s ease !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"] *,
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] * {
-            color: #141008 !important;
+            color: #F5E8CC !important;
             font-size: .88rem !important;
-            font-weight: 750 !important;
+            font-weight: 700 !important;
             letter-spacing: -.01em !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"]:hover,
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"]:hover {
-            background: rgba(0, 0, 0, 0.12) !important;
-            background-color: rgba(0, 0, 0, 0.12) !important;
+            background: rgba(232, 198, 122, 0.16) !important;
+            background-color: rgba(232, 198, 122, 0.16) !important;
+            border-color: rgba(232, 198, 122, 0.30) !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"],
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] {
-            background: linear-gradient(145deg, #16151B 0%, #050507 100%) !important;
-            background-color: #050507 !important;
-            border: 1px solid rgba(252, 234, 192, 0.48) !important;
-            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.62) !important;
-            color: #FCEAC0 !important;
+            background: linear-gradient(135deg, #D9B66B 0%, #B78F42 100%) !important;
+            background-color: #C9A050 !important;
+            border: 1px solid rgba(252, 234, 192, 0.52) !important;
+            box-shadow: 0 4px 18px rgba(201, 159, 75, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.32) !important;
+            color: #090805 !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"] *,
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] * {
-            color: #FCEAC0 !important;
+            color: #090805 !important;
             font-weight: 800 !important;
         }
         /* Nested Sub-Tabs inside tab panels stay dark obsidian */
@@ -4264,18 +4266,18 @@ def _render_streamlit_app() -> None:
             box-shadow: 0 0 24px rgba(232, 198, 122, 0.16) !important;
         }
         [data-testid="stButton"] > button[kind="primary"] {
-            background: linear-gradient(135deg, #FCEAC0 0%, #E8C67A 100%) !important;
-            border-color: transparent !important;
-            color: #000000 !important;
+            background: linear-gradient(135deg, #DEC07A 0%, #BE9647 100%) !important;
+            border-color: rgba(252, 234, 192, 0.4) !important;
+            color: #090805 !important;
             font-weight: 750 !important;
             letter-spacing: .01em !important;
             justify-content: center;
-            box-shadow: 0 0 30px rgba(232, 198, 122, 0.26) !important;
+            box-shadow: 0 0 24px rgba(201, 159, 75, 0.24) !important;
         }
         [data-testid="stButton"] > button[kind="primary"]:hover {
-            background: linear-gradient(135deg, #FFF3D4 0%, #F0D28E 100%) !important;
-            color: #000000 !important;
-            box-shadow: 0 0 42px rgba(232, 198, 122, 0.42) !important;
+            background: linear-gradient(135deg, #ECD192 0%, #CFA756 100%) !important;
+            color: #090805 !important;
+            box-shadow: 0 0 34px rgba(232, 198, 122, 0.36) !important;
         }
         input, textarea,
         [data-baseweb="input"],
