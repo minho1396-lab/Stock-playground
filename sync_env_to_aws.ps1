@@ -73,8 +73,8 @@ print("한국투자증권(KIS):", "키 연결됨" if KISBrokerAdapter().is_confi
 PY
 
 '@
-$remoteCmd = $remoteCmd.Replace("`r`n", "`n") + "`n"
-$remoteCmd | & $ssh -T -o "StrictHostKeyChecking=accept-new" -o "BatchMode=yes" -i $keyPath "ubuntu@52.79.142.80" "bash -s"
+$remoteCmd = $remoteCmd.Replace("`r`n", "`n")
+$remoteCmd | & $ssh -T -o "StrictHostKeyChecking=accept-new" -o "BatchMode=yes" -i $keyPath "ubuntu@52.79.142.80" "tr -d '\r' | bash -s"
 if ($LASTEXITCODE -ne 0) {
     throw "AWS 재시작/점검 실패 (exit $LASTEXITCODE)"
 }
