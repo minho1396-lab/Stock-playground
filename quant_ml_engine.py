@@ -894,7 +894,7 @@ def _attach_macro_features_to_symbol(
     feats: pd.DataFrame,
     macro_table: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Attach strictly causal macro/benchmark features aligned to a single symbol's dates."""
+    """Attach strictly causal macro/benchmark features aligned to daily OR intraday bars."""
     out = feats.copy()
     if macro_table is None or macro_table.empty:
         for col in (
@@ -908,16 +908,20 @@ def _attach_macro_features_to_symbol(
             out[col] = 0.0
         return out
 
-    ndf = _normalize_date_index(raw_df)
-    aligned_dates = ndf.index
-    sym_ret_1d = ndf["close"].astype(float).pct_change()
-    m_aligned = macro_table.reindex(aligned_dates, method="ffill")
+    df_norm = normalize_ohlcv_frame(raw_df)
+    idx = pd.DatetimeIndex(df_norm.index)
+    if idx.tz is not None:
+        idx = idx.tz_convert(KST).tz_localize(None)
+    # Map each bar (daily or intraday) to its calendar date without dropping intraday rows
+    bar_dates = idx.normalize()
+    sym_ret_1d = df_norm["close"].astype(float).pct_change()
+    m_aligned = macro_table.reindex(bar_dates, method="ffill")
 
     bench_roc_20 = m_aligned["macro_bench_roc_20"].to_numpy(dtype=float)
     bench_ma20 = m_aligned["macro_bench_ma20_ratio"].to_numpy(dtype=float)
     global_roc_20 = m_aligned["macro_global_roc_20"].to_numpy(dtype=float)
     stress_z = m_aligned["macro_stress_z"].to_numpy(dtype=float)
-    bench_ret_s = pd.Series(m_aligned["bench_ret_1d"].to_numpy(dtype=float), index=aligned_dates)
+    bench_ret_s = pd.Series(m_aligned["bench_ret_1d"].to_numpy(dtype=float), index=df_norm.index)
     beta_corr = sym_ret_1d.rolling(20, min_periods=10).corr(bench_ret_s).fillna(0.0).clip(-1.0, 1.0).to_numpy(dtype=float)
 
     sym_roc_20 = out["roc_20"].to_numpy(dtype=float)

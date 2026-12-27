@@ -308,3 +308,14 @@ def test_macro_regime_table_krx_shifts_spy_and_42_features_train_cleanly(tmp_pat
     assert rep["feature_count"] == 42
     assert "v3" in rep["engine_version"]
 
+    # Intraday 15m bar alignment must preserve full row count without broadcasting error
+    from quant_ml_engine import _attach_macro_features_to_symbol
+
+    intra_idx = pd.date_range("2026-12-26 00:00:00+09:00", periods=90, freq="15min")
+    intra_df = _make_synthetic_ohlcv(seed=404, n=90)
+    intra_df.index = intra_idx
+    intra_feats = extract_qlib_alpha_features(intra_df)
+    attached = _attach_macro_features_to_symbol(intra_df, intra_feats, tbl1)
+    assert len(attached) == 90
+    assert attached["macro_bench_roc_20"].notna().all()
+

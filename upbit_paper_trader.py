@@ -434,6 +434,9 @@ SCALP_BAR_MINUTES = 15
 SCALP_MAX_HOLD_BARS = 16  # 16 * 15m = 4 hours max hold time-stop
 SCALP_COOLDOWN_MINUTES = 30
 SCALP_MAX_ENTRIES_PER_CYCLE = 2
+STABLECOIN_TICKERS: frozenset[str] = frozenset(
+    {"KRW-USDT", "KRW-USDC", "KRW-USDS", "KRW-DAI", "KRW-TUSD", "KRW-FDUSD", "KRW-PYUSD"}
+)
 
 
 def find_scalp_candidate(
@@ -445,7 +448,7 @@ def find_scalp_candidate(
     min_score: int = 62,
 ) -> dict[str, Any] | None:
     """Evaluate a 15m crypto chart for an ultra-short-term scalping entry."""
-    if not btc_regime_ok or len(frame) < 40:
+    if not btc_regime_ok or len(frame) < 40 or str(ticker).upper() in STABLECOIN_TICKERS:
         return None
     df = _add_scalp_indicators(frame)
     cur = df.iloc[-1]

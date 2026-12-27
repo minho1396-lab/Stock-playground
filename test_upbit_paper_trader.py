@@ -390,8 +390,9 @@ def test_find_scalp_candidate_and_tight_brackets():
     assert 1.29 <= tp_pct <= 3.81
     assert (cand["target_price"] - cand["current_price"]) / (cand["current_price"] - cand["stop_price"]) >= 1.5
 
-    # Blocked if BTC crash guard triggers or candle is bearish/low volume
+    # Blocked if BTC crash guard triggers, coin is a stablecoin, or candle is bearish/low volume
     assert find_scalp_candidate("KRW-SOL", "솔라나", bull_df, btc_regime_ok=False) is None
+    assert find_scalp_candidate("KRW-USDT", "테더", bull_df, btc_regime_ok=True) is None
     bear_df = _make_scalp_15m_frame(surge=False)
     assert find_scalp_candidate("KRW-SOL", "솔라나", bear_df, btc_regime_ok=True) is None
 
