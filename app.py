@@ -554,16 +554,8 @@ def _is_admin_unlocked(st: Any) -> bool:
     return bool(st.session_state.get("mv_admin_unlocked", False))
 
 
-def _create_fastapi_app() -> FastAPI:
-    enable_docs = env_bool("ENABLE_API_DOCS", False)
-    api = FastAPI(
-        title="TradingView webhook trading bot",
-        docs_url="/docs" if enable_docs else None,
-        redoc_url="/redoc" if enable_docs else None,
-        openapi_url="/openapi.json" if enable_docs else None,
-    )
-
-    @api.middleware("http")
+def _attach_security_headers(api_app: FastAPI) -> FastAPI:
+    @api_app.middleware("http")
     async def _security_headers_middleware(request: Request, call_next: Any) -> Any:
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -572,7 +564,19 @@ def _create_fastapi_app() -> FastAPI:
         response.headers.setdefault("Cache-Control", "no-store")
         return response
 
-    return api
+    return api_app
+
+
+def _create_fastapi_app() -> FastAPI:
+    enable_docs = env_bool("ENABLE_API_DOCS", False)
+    return _attach_security_headers(
+        FastAPI(
+            title="TradingView webhook trading bot",
+            docs_url="/docs" if enable_docs else None,
+            redoc_url="/redoc" if enable_docs else None,
+            openapi_url="/openapi.json" if enable_docs else None,
+        )
+    )
 
 
 app = _create_fastapi_app()

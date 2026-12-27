@@ -268,3 +268,15 @@ def test_error_sanitizer_and_security_posture():
     for sensitive in (".env", "data/us_paper.json", "data/upbit_realtime_status.json", "data/upbit_regime_cache.json"):
         assert sensitive in gi
 
+
+def test_streamlit_app_discovery_keeps_script_mode():
+    from pathlib import Path
+    try:
+        from streamlit.web.server.app_discovery import discover_asgi_app
+    except ImportError:
+        return
+    result = discover_asgi_app(Path(__file__).with_name("app.py"))
+    assert result.is_asgi_app is False, (
+        f"app.py must run as a Streamlit script, not ASGI mode (detected {result.import_string})"
+    )
+
