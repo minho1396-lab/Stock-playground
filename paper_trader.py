@@ -191,6 +191,84 @@ def _close_position(
     return {"ticker": ticker, "name": str(position["name"]), "shares": shares, "price": price, "reason": log_reason}
 
 
+KR_SHORT_SWING_MAX_CALENDAR_DAYS = 7  # ~5 KRX trading days time-stop
+
+
+def evaluate_kr_short_swing_exit(
+    position: dict[str, Any],
+    prices: dict[str, float],
+    trade_date: date,
+    frame: pd.DataFrame | None = None,
+) -> tuple[bool, str, float | None]:
+    """KRX short-term swing (2~5 trading days) defense: breakeven+tax lock, trailing, and 5-day time-stop.
+
+    Tailored for Korean stock characteristics (foreign+inst flow rotation, 0.21% round-trip tax/fee,
+    upper-wick profit givebacks).
+    """
+    buy_p = float(position["buy_price"])
+    stop_p = float(position["stop_price"])
+    close_p = float(prices["종가"])
+    high_p = float(prices["고가"])
+    if buy_p <= 0 or close_p <= 0:
+        return False, "", None
+
+    pnl_pct = (close_p / buy_p - 1.0) * 100.0
+    peak_pct = (high_p / buy_p - 1.0) * 100.0
+    best_pct = max(pnl_pct, peak_pct)
+
+    # 1. Profit-protecting stop ratchet (protects against KRX afternoon upper-wick reversals)
+    new_stop = stop_p
+    if best_pct >= 5.5:
+        new_stop = max(new_stop, buy_p * 1.030, close_p * 0.972)
+    elif best_pct >= 3.0:
+        # Breakeven + KRX sell tax & fees (~0.21%) + small buffer (+0.5%)
+        new_stop = max(new_stop, buy_p * 1.005)
+    updated_stop = round(new_stop, 2) if new_stop > stop_p * 1.0005 else None
+
+    held_days = 0
+    try:
+        buy_dt = datetime.strptime(str(position.get("buy_date", "")), "%Y%m%d").date()
+        held_days = max(0, (trade_date - buy_dt).days)
+    except ValueError:
+        held_days = 0
+
+    # 2. Short-term overbought profit-taking on KRX surge
+    if frame is not None and len(frame) >= 20:
+        closes = pd.to_numeric(frame["close"], errors="coerce").dropna()
+        if len(closes) >= 15:
+            delta = closes.diff()
+            ag = delta.clip(lower=0.0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+            al = (-delta.clip(upper=0.0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+            rsi14 = float((100.0 - 100.0 / (1.0 + ag / al.replace(0.0, float("nan")))).iloc[-1])
+            if math.isfinite(rsi14) and rsi14 >= 76.0 and pnl_pct >= 4.0:
+                return True, f"한국장 단기과열 익절 (RSI14 {rsi14:.0f} · {pnl_pct:+.1f}%)", updated_stop
+            sma5 = float(closes.rolling(5, min_periods=5).mean().iloc[-1])
+            if held_days >= 2 and math.isfinite(sma5) and close_p < sma5 and pnl_pct <= -1.5:
+                return True, f"5일선 이탈 단기방어 ({pnl_pct:+.1f}%)", updated_stop
+
+    # 3. 5-trading-day (7 calendar days) capital-rotation time-stop for stagnant swings
+    if held_days >= KR_SHORT_SWING_MAX_CALENDAR_DAYS and pnl_pct < 1.5:
+        return True, f"단기스윙 시간청산 ({held_days}일 경과 · {pnl_pct:+.1f}%)", updated_stop
+
+    return False, "", updated_stop
+
+
+def _rank_kr_short_swing_candidates(candidates: pd.DataFrame) -> pd.DataFrame:
+    """Rank KRX candidates by 3-day swing score + foreign/institution double-buy (쌍끌이) bonus."""
+    df = candidates.copy()
+    if "3일 점수" in df.columns:
+        base_score = pd.to_numeric(df["3일 점수"], errors="coerce").fillna(50.0)
+        f_flow = pd.to_numeric(df["외인(억)"], errors="coerce").fillna(0.0) if "외인(억)" in df.columns else pd.Series(0.0, index=df.index)
+        i_flow = pd.to_numeric(df["기관(억)"], errors="coerce").fillna(0.0) if "기관(억)" in df.columns else pd.Series(0.0, index=df.index)
+        double_buy_bonus = ((f_flow > 0) & (i_flow > 0)).astype(float) * 12.0
+        flow_bonus = ((f_flow + i_flow) / 50.0).clip(-5.0, 10.0)
+        df["_kr_rank"] = base_score + double_buy_bonus + flow_bonus
+        return df.sort_values("_kr_rank", ascending=False, kind="stable").drop(columns=["_kr_rank"])
+    if "외인(억)" in df.columns:
+        return df.sort_values("외인(억)", ascending=False, kind="stable")
+    return df
+
+
 def update_account(
     trade_date: str | date,
     candidates: pd.DataFrame,
@@ -234,7 +312,16 @@ def update_account(
                     if prices["시가"] < float(position["stop_price"])
                     else float(position["stop_price"])
                 )
-                closed_info = _close_position(account, ticker, position, date_key, fill_price, "손절")
+                is_profit_stop = fill_price >= float(position["buy_price"]) * 1.003
+                closed_info = _close_position(
+                    account,
+                    ticker,
+                    position,
+                    date_key,
+                    fill_price,
+                    "목표익절" if is_profit_stop else "손절",
+                    detail_reason="단기스윙 본절/트레일링 익절" if is_profit_stop else None,
+                )
             elif target_hit:
                 fill_price = (
                     prices["시가"]
@@ -244,10 +331,19 @@ def update_account(
                 closed_info = _close_position(account, ticker, position, date_key, fill_price, "목표익절")
             else:
                 sig_exit, sig_reason = (False, "")
-                if enable_signal_exit and held_frames and ticker in held_frames:
-                    from live_executor import evaluate_chart_sell_signal
+                if enable_signal_exit:
+                    kr_frame = (held_frames or {}).get(ticker)
+                    kr_exit, kr_reason, new_stop = evaluate_kr_short_swing_exit(
+                        position, prices, parsed_date, kr_frame
+                    )
+                    if new_stop is not None:
+                        position["stop_price"] = new_stop
+                    if kr_exit:
+                        sig_exit, sig_reason = True, kr_reason
+                    elif kr_frame is not None:
+                        from live_executor import evaluate_chart_sell_signal
 
-                    sig_exit, sig_reason = evaluate_chart_sell_signal(held_frames[ticker])
+                        sig_exit, sig_reason = evaluate_chart_sell_signal(kr_frame)
                 if sig_exit:
                     closed_info = _close_position(
                         account,
@@ -276,11 +372,7 @@ def update_account(
                 account["broker_orders"] = account["broker_orders"][-100:]
 
         if not candidates.empty:
-            sorted_candidates = candidates.copy()
-            if "외인(억)" in sorted_candidates:
-                sorted_candidates = sorted_candidates.sort_values(
-                    "외인(억)", ascending=False, kind="stable"
-                )
+            sorted_candidates = _rank_kr_short_swing_candidates(candidates)
             for _, candidate in sorted_candidates.iterrows():
                 if len(account["holdings"]) >= MAX_HOLDINGS:
                     break

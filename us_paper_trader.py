@@ -266,6 +266,96 @@ def _market_bullish(spy_frame: pd.DataFrame) -> bool:
     return bool(closes.iloc[-1] > sma20)
 
 
+def _market_bullish_mid_long(spy_frame: pd.DataFrame) -> bool:
+    """Mid/long-term US bull regime: SPY above 50-day SMA (or 20-day SMA)."""
+    if len(spy_frame) < 20:
+        raise RuntimeError("SPY 시장 필터에 필요한 확정 일봉 20개가 부족합니다.")
+    closes = pd.to_numeric(spy_frame["close"], errors="raise")
+    last_c = float(closes.iloc[-1])
+    sma20 = float(closes.rolling(20, min_periods=20).mean().iloc[-1])
+    if len(closes) >= 50:
+        sma50 = float(closes.rolling(50, min_periods=50).mean().iloc[-1])
+        return bool(last_c > sma50 or last_c > sma20)
+    return bool(last_c > sma20)
+
+
+US_MID_LONG_MAX_STAGNANT_DAYS = 60  # Rotate stagnant US swings after ~60 calendar days (<+3%)
+
+
+def evaluate_us_mid_long_exit(
+    position: dict[str, Any],
+    prices: dict[str, float],
+    trade_date: date,
+    frame: pd.DataFrame | None = None,
+) -> tuple[bool, str, float | None]:
+    """Mid/long-term US trend-following exit (Minervini SEPA + 50SMA + Chandelier ATR trailing).
+
+    Ignores noisy short-term RSI blips so US mega-cap trends can run 2~8+ weeks.
+    Returns (should_exit, reason_text, updated_stop_price).
+    """
+    buy_p = float(position["buy_price"])
+    stop_p = float(position["stop_price"])
+    close_p = float(prices["close"])
+    high_p = float(prices["high"])
+    if buy_p <= 0 or close_p <= 0:
+        return False, "", None
+
+    pnl_pct = (close_p / buy_p - 1.0) * 100.0
+    peak_pct = (high_p / buy_p - 1.0) * 100.0
+    best_pct = max(pnl_pct, peak_pct)
+
+    sma50_cur: float | None = None
+    sma50_prev: float | None = None
+    prev_close_val: float | None = None
+    atr14_val: float | None = None
+    if frame is not None and len(frame) >= 55:
+        analyzed = _add_indicators(frame)
+        closes = analyzed["close"]
+        sma50_s = closes.rolling(50, min_periods=50).mean()
+        if np.isfinite(sma50_s.iloc[-1]) and np.isfinite(sma50_s.iloc[-2]):
+            sma50_cur = float(sma50_s.iloc[-1])
+            sma50_prev = float(sma50_s.iloc[-2])
+            prev_close_val = float(closes.iloc[-2])
+        if np.isfinite(analyzed["atr14"].iloc[-1]) and float(analyzed["atr14"].iloc[-1]) > 0:
+            atr14_val = float(analyzed["atr14"].iloc[-1])
+
+    # 1. Minervini + Chandelier ATR + 50SMA Trailing Stop Ratchet
+    new_stop = stop_p
+    if best_pct >= 15.0:
+        # Ride big winners with 50-day SMA & 2.5*ATR Chandelier floor (never below +8% lock)
+        cands = [new_stop, buy_p * 1.08]
+        if sma50_cur is not None:
+            cands.append(sma50_cur * 0.99)
+        if atr14_val is not None:
+            cands.append(close_p - 2.5 * atr14_val)
+        new_stop = max(cands)
+    elif best_pct >= 8.0:
+        # Lock breakeven + fees (+0.5%) once +8% cushion is achieved
+        new_stop = max(new_stop, buy_p * 1.005)
+    updated_stop = round(new_stop, 4) if new_stop > stop_p * 1.0005 else None
+
+    # 2. Structural Stage-2 breakdown: 2 consecutive daily closes below 50-day SMA
+    if (
+        sma50_cur is not None
+        and sma50_prev is not None
+        and prev_close_val is not None
+        and close_p < sma50_cur
+        and prev_close_val < sma50_prev
+    ):
+        return True, f"중장기 50일선 2연속 이탈 ({pnl_pct:+.1f}%)", updated_stop
+
+    # 3. Stagnant position rotation after 60 calendar days with < +3% gain
+    try:
+        buy_dt = datetime.strptime(str(position.get("buy_date", "")), "%Y%m%d").date()
+        held_days = max(0, (trade_date - buy_dt).days)
+        if held_days >= US_MID_LONG_MAX_STAGNANT_DAYS and pnl_pct < 3.0:
+            return True, f"중장기 횡보 교체 ({held_days}일 경과 · {pnl_pct:+.1f}%)", updated_stop
+    except ValueError:
+        pass
+
+    return False, "", updated_stop
+
+
 def _add_indicators(frame: pd.DataFrame) -> pd.DataFrame:
     result = _normalize_ohlcv(frame)
     for col in ("open", "high", "low", "close", "volume"):
@@ -307,6 +397,7 @@ def find_candidate(
     frame: pd.DataFrame,
     spy_is_bullish: bool,
     strategy_mode: str = "classic",
+    spy_frame: pd.DataFrame | None = None,
 ) -> dict[str, Any] | None:
     if not spy_is_bullish or len(frame) < 70:
         return None
@@ -330,8 +421,46 @@ def find_candidate(
     close = float(today["close"])
     atr = float(today["atr14"])
     tv_result = analyze_tv_strategies(frame)
+    rs_vs_spy_pct: float | None = None
+    sepa_passed_count = 0
 
-    if strategy_mode == "tv_modern":
+    if strategy_mode == "swing_mid_long":
+        from quant_ml_engine import evaluate_minervini_sepa
+
+        sepa_eval = evaluate_minervini_sepa(frame)
+        sepa_passed_count = int(sepa_eval.get("passed", 0))
+        closes_s = analyzed["close"]
+        sma50 = float(closes_s.rolling(50, min_periods=50).mean().iloc[-1])
+        ema21 = float(closes_s.ewm(span=21, adjust=False).mean().iloc[-1])
+        if not np.isfinite(sma50) or sma50 <= 0:
+            return None
+
+        # Relative Strength vs SPY (60-trading-day alpha — GitHub mark_minervini_stock_screener standard)
+        roc_win = min(60, len(closes_s) - 1)
+        stock_roc = (close / max(float(closes_s.iloc[-1 - roc_win]), 1e-9) - 1.0) * 100.0
+        if spy_frame is not None and len(spy_frame) > roc_win:
+            spy_c = pd.to_numeric(spy_frame["close"], errors="coerce").dropna()
+            if len(spy_c) > roc_win:
+                spy_roc = (float(spy_c.iloc[-1]) / max(float(spy_c.iloc[-1 - roc_win]), 1e-9) - 1.0) * 100.0
+                rs_vs_spy_pct = round(stock_roc - spy_roc, 2)
+        if rs_vs_spy_pct is None:
+            rs_vs_spy_pct = round(stock_roc, 2)
+
+        # Minervini Stage-2 alignment + RS leadership + non-extended entry zone (avoid chasing > +18% over 50MA)
+        stage2_ok = sepa_passed_count >= 5 and close > sma50 and ema21 >= sma50 * 0.99
+        not_extended = close <= sma50 * 1.18 and float(today["rsi14"]) <= 74.0
+        rs_ok = rs_vs_spy_pct >= -1.0 and stock_roc > 0.0
+        momentum_ok = tv_result.supertrend_direction == 1 or (close > float(today["open"]) and close >= ema21 * 0.99)
+        if not (stage2_ok and not_extended and rs_ok and momentum_ok):
+            return None
+
+        # Mid/long-term Minervini brackets: 5%~9.5% stop (below 50MA/2.6ATR), 18%~38% target (R:R >= 2.5:1)
+        raw_stop = max(close - 2.6 * atr, sma50 * 0.975)
+        stop_price = min(close * 0.95, max(close * 0.905, raw_stop))
+        risk_dist = max(close - stop_price, close * 0.05)
+        raw_target = max(close + 5.5 * atr, close + risk_dist * 2.6, close * 1.18)
+        target_price = min(close * 1.38, raw_target)
+    elif strategy_mode == "tv_modern":
         modern_ok = (
             tv_result.confluence_score >= 65
             and tv_result.supertrend_direction == 1
@@ -367,11 +496,19 @@ def find_candidate(
         ml_info = predict_symbol_ml("US", frame, rr_ratio=rr, entry_price=close)
         sepa = ml_info.get("minervini_sepa") or {}
         if sepa:
+            sepa_passed_count = max(sepa_passed_count, int(sepa.get("passed", 0)))
             sepa_score = f"{sepa.get('passed', 0)}/{sepa.get('total', 8)}"
         ml_win_prob = ml_info.get("win_prob_pct")
         kelly_weight_pct = (ml_info.get("kelly_sizing") or {}).get("recommended_weight_pct")
     except Exception:
         pass
+    tags_list = list(tv_result.active_tags[:3])
+    if strategy_mode == "swing_mid_long":
+        tags_list = [f"SEPA {sepa_score or f'{sepa_passed_count}/8'}"]
+        if rs_vs_spy_pct is not None:
+            tags_list.append(f"RS {rs_vs_spy_pct:+.1f}%")
+        if tv_result.active_tags:
+            tags_list.append(tv_result.active_tags[0])
     return {
         "ticker": ticker,
         "name": name,
@@ -382,10 +519,13 @@ def find_candidate(
         "target_price": round(target_price, 4),
         "dollar_volume": float(close * float(today["volume"])),
         "tv_score": tv_result.confluence_score,
-        "tv_tags": ", ".join(tv_result.active_tags[:3]),
+        "tv_tags": ", ".join(tags_list[:3]),
         "sepa_score": sepa_score,
+        "sepa_passed": sepa_passed_count,
+        "rs_vs_spy_pct": rs_vs_spy_pct,
         "ml_win_prob": ml_win_prob,
         "kelly_weight_pct": kelly_weight_pct,
+        "mode": strategy_mode,
     }
 
 
@@ -394,6 +534,7 @@ def scan_candidates(
     daily_frames: dict[str, pd.DataFrame],
     spy_is_bullish: bool,
     strategy_mode: str = "classic",
+    spy_frame: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     candidates: list[dict[str, Any]] = []
     for item in universe:
@@ -407,10 +548,21 @@ def scan_candidates(
             frame=frame,
             spy_is_bullish=spy_is_bullish,
             strategy_mode=strategy_mode,
+            spy_frame=spy_frame,
         )
         if candidate is not None:
             candidates.append(candidate)
-    if strategy_mode == "tv_modern":
+    if strategy_mode == "swing_mid_long":
+        candidates.sort(
+            key=lambda row: (
+                int(row.get("sepa_passed", 0)),
+                float(row.get("rs_vs_spy_pct") or 0.0),
+                int(row.get("tv_score", 0)),
+                row["dollar_volume"],
+            ),
+            reverse=True,
+        )
+    elif strategy_mode == "tv_modern":
         candidates.sort(
             key=lambda row: (row.get("tv_score", 0), row["dollar_volume"]),
             reverse=True,
@@ -490,6 +642,7 @@ def update_account(
     daily_frames: dict[str, pd.DataFrame] | None = None,
     broker_executor: Any | None = None,
     enable_signal_exit: bool = False,
+    exit_style: str = "chart",
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -531,7 +684,16 @@ def update_account(
                     fill_price = (
                         prices["open"] if prices["open"] < stop_price else stop_price
                     )
-                    closed_info = _close_position(account, ticker, position, date_key, fill_price, "손절")
+                    is_profit_stop = fill_price >= float(position["buy_price"]) * 1.003
+                    closed_info = _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        fill_price,
+                        "목표익절" if is_profit_stop else "손절",
+                        detail_reason="중장기 트레일링 수익확정" if is_profit_stop else None,
+                    )
                 elif prices["high"] >= target_price:
                     fill_price = (
                         prices["open"] if prices["open"] > target_price else target_price
@@ -542,9 +704,17 @@ def update_account(
                 else:
                     sig_exit, sig_reason = (False, "")
                     if enable_signal_exit and daily_frames and ticker in daily_frames:
-                        from live_executor import evaluate_chart_sell_signal
+                        if exit_style == "mid_long":
+                            ml_exit, ml_reason, new_stop = evaluate_us_mid_long_exit(
+                                position, prices, parsed_date, daily_frames[ticker]
+                            )
+                            if new_stop is not None:
+                                position["stop_price"] = new_stop
+                            sig_exit, sig_reason = ml_exit, ml_reason
+                        else:
+                            from live_executor import evaluate_chart_sell_signal
 
-                        sig_exit, sig_reason = evaluate_chart_sell_signal(daily_frames[ticker])
+                            sig_exit, sig_reason = evaluate_chart_sell_signal(daily_frames[ticker])
                     if sig_exit:
                         closed_info = _close_position(
                             account,
@@ -578,9 +748,16 @@ def update_account(
                     position["current_price"] = round(prices["close"], 4)
 
         if not candidates.empty:
-            ordered = candidates.sort_values(
-                "dollar_volume", ascending=False, kind="stable"
-            )
+            if "sepa_passed" in candidates.columns and "rs_vs_spy_pct" in candidates.columns:
+                ordered = candidates.sort_values(
+                    ["sepa_passed", "rs_vs_spy_pct", "dollar_volume"],
+                    ascending=False,
+                    kind="stable",
+                )
+            else:
+                ordered = candidates.sort_values(
+                    "dollar_volume", ascending=False, kind="stable"
+                )
             for _, candidate in ordered.iterrows():
                 if len(account["holdings"]) >= MAX_HOLDINGS:
                     break
@@ -736,9 +913,16 @@ def run_daily_update(
     from concurrent.futures import ThreadPoolExecutor
 
     provider = api or USMarketDataAPI()
+    fetch_period = "1y" if (api is None and strategy_mode == "swing_mid_long") else "6mo"
+
+    def _get_ohlcv(sym: str) -> pd.DataFrame:
+        if api is None:
+            return provider.get_daily_ohlcv(sym, period=fetch_period)
+        return provider.get_daily_ohlcv(sym)
+
     now_ny = as_of or datetime.now(NY_TZ)
     spy_history = closed_us_daily_candles(
-        provider.get_daily_ohlcv(SPY_TICKER),
+        _get_ohlcv(SPY_TICKER),
         as_of=now_ny,
     )
     if spy_history.empty:
@@ -756,14 +940,18 @@ def run_daily_update(
         return account
 
     universe = provider.get_universe()
-    spy_is_bullish = _market_bullish(spy_history)
+    spy_is_bullish = (
+        _market_bullish_mid_long(spy_history)
+        if strategy_mode == "swing_mid_long"
+        else _market_bullish(spy_history)
+    )
     frames: dict[str, pd.DataFrame] = {}
     bars: dict[str, dict[str, Any]] = {}
 
     def _fetch_one(ticker: str) -> tuple[str, pd.DataFrame | None]:
         try:
             frame = closed_us_daily_candles(
-                provider.get_daily_ohlcv(ticker),
+                _get_ohlcv(ticker),
                 as_of=now_ny,
             )
             return ticker, frame
@@ -781,7 +969,7 @@ def run_daily_update(
     for ticker in account["holdings"]:
         if ticker not in bars:
             held_frame = closed_us_daily_candles(
-                provider.get_daily_ohlcv(ticker),
+                _get_ohlcv(ticker),
                 as_of=now_ny,
             )
             if held_frame.empty or held_frame.index[-1].date() != trade_day:
@@ -792,7 +980,11 @@ def run_daily_update(
             bars[ticker] = held_frame.iloc[-1].to_dict()
 
     candidates = scan_candidates(
-        universe, frames, spy_is_bullish, strategy_mode=strategy_mode
+        universe,
+        frames,
+        spy_is_bullish,
+        strategy_mode=strategy_mode,
+        spy_frame=spy_history,
     )
     from live_executor import execute_signal_order
 
@@ -804,5 +996,6 @@ def run_daily_update(
         force_rescan=force_rescan,
         daily_frames=frames,
         broker_executor=execute_signal_order if api is None else None,
-        enable_signal_exit=(strategy_mode == "tv_modern"),
+        enable_signal_exit=(strategy_mode in {"tv_modern", "swing_mid_long"}),
+        exit_style="mid_long" if strategy_mode == "swing_mid_long" else "chart",
     )

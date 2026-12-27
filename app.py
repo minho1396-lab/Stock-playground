@@ -1787,6 +1787,8 @@ def _render_paper_dashboard(
     reset_runner: Any,
     supports_tv_mode: bool = False,
     supports_scalp_mode: bool = False,
+    supports_mid_long_mode: bool = False,
+    bot_position_badge: str = "",
     live_quotes_provider: Any | None = None,
     clear_live_quotes: Any | None = None,
 ) -> None:
@@ -1857,7 +1859,11 @@ def _render_paper_dashboard(
     cash_ratio = float(account["cash"]) / equity * 100.0 if equity else 0.0
 
     mode_state_key = f"bot_strategy_mode_{account_id}"
-    default_mode = "scalp" if supports_scalp_mode else ("tv_modern" if supports_tv_mode else "classic")
+    default_mode = (
+        "scalp"
+        if supports_scalp_mode
+        else ("swing_mid_long" if supports_mid_long_mode else ("tv_modern" if supports_tv_mode else "swing_3d"))
+    )
     selected_mode = st.session_state.get(mode_state_key, default_mode)
 
     # Show persisted feedback from previous update click (never lost on st.rerun!)
@@ -1892,6 +1898,8 @@ def _render_paper_dashboard(
         last_bar_disp = str(account.get("last_scalp_bar") or "").replace("T", " ")[:16]
         scalp_lbl = f"⚡ 15분봉 초단타 스캘핑 · {last_bar_disp}" if last_bar_disp else "⚡ 15분봉 초단타 스캘핑 (24/7 자동)"
         scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(scalp_lbl)}</span>'
+    elif bot_position_badge:
+        scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(bot_position_badge)}</span>'
 
     # Intuitive top bar: Bot info on left, immediate primary + live refresh buttons on right
     head_left, head_mid, head_right = st.columns([3.0, 0.95, 1.05], vertical_alignment="center")
@@ -1945,10 +1953,10 @@ def _render_paper_dashboard(
                     else f"{title} 최신 확정 데이터 및 전략 스캔 반영 중..."
                 )
                 with st.spinner(spin_msg):
-                    if supports_tv_mode or supports_scalp_mode:
+                    if supports_tv_mode or supports_scalp_mode or supports_mid_long_mode:
                         updated = update_runner(strategy_mode=selected_mode, force_rescan=True)
                     else:
-                        updated = update_runner()
+                        updated = update_runner(strategy_mode="swing_3d")
                 if clear_live_quotes is not None:
                     clear_live_quotes()
                 new_date = updated.get("last_updated_date")
@@ -2320,11 +2328,13 @@ def _render_paper_dashboard(
             st.dataframe(bo_df, width="stretch", hide_index=True)
 
     with tab_settings:
-        if supports_tv_mode or supports_scalp_mode:
+        if supports_tv_mode or supports_scalp_mode or supports_mid_long_mode:
             st.markdown('<div class="sub-label">매매 전략 모드</div>', unsafe_allow_html=True)
             mode_options: dict[str, str] = {}
             if supports_scalp_mode:
-                mode_options["scalp"] = "⚡ 15분봉 초단타 스캘핑 (EMA9/21 · VWAP · RSI7 · 트레일링/4h 시간청산)"
+                mode_options["scalp"] = "⚡ 15분봉 초단타 스캘핑 (Freqtrade/NFI · 호가스프레드 · 1H+15m · ADX/StochF · 4단계 트레일링)"
+            if supports_mid_long_mode:
+                mode_options["swing_mid_long"] = "📈 중장기 포지션 스윙 (2~8주 · Minervini SEPA · SPY RS · 50일선 Chandelier 트레일링)"
             mode_options["tv_modern"] = "트레이딩뷰 멀티전략 (SMC · Squeeze · SuperTrend · VWAP)"
             mode_options["classic"] = "클래식 눌림목 스윙 (MA20/60 · RSI · 거래량)"
             picked = st.segmented_control(
@@ -2339,11 +2349,22 @@ def _render_paper_dashboard(
                 st.session_state[mode_state_key] = picked
             if supports_scalp_mode:
                 st.caption(
-                    "코인 봇 기본값은 15분봉 초단타 스캘핑이며 AWS에서 24시간 매 15분마다 자동 실행됩니다. "
-                    "(타이트 손절 -0.8~-2.2% · 단기 익절 +1.3~+3.8% · +0.9% 도달 시 본절 트레일링 · 최대 4시간 시간청산)"
+                    "🪙 코인 봇 포지션: 15분봉 초단타 스캘핑 (24/7 15분 자동) · 호가스프레드 ≤0.25% · 1H 상위추세 + ADX/StochF · "
+                    "4단계 트레일링(+0.8% 본절 → +1.4% → +2.2% → +3.0%) · 4시간 시간청산 · 일일 횟수 무제한"
+                )
+            elif supports_mid_long_mode:
+                st.caption(
+                    "🇺🇸 미국주식 봇 포지션: 2~8주 중장기 포지션 스윙 · Minervini SEPA 5/8+ & SPY 상대강도(RS) 주도주 선별 · "
+                    "손절 -5~9.5% / 목표 +18~38% · +8% 본절 · +15% 50일선 Chandelier 트레일링 · 50일선 2연속 이탈 시 청산"
                 )
             else:
                 st.caption("선택한 전략은 상단 '지금 업데이트' 버튼 실행 시 즉시 적용됩니다.")
+        else:
+            st.markdown('<div class="sub-label">매매 전략 포지션</div>', unsafe_allow_html=True)
+            st.caption(
+                "🇰🇷 한국주식 봇 포지션: 한국장 특성 맞춤 단기스윙 (2~5거래일) · 외인·기관 쌍끌이 수급 + 3일 스윙 점수 우선 · "
+                "+3.0% 도달 시 본절+세금 방어 · +5.5% 트레일링 · 5일선 이탈 방어 · 5거래일 횡보 시 시간청산"
+            )
 
         st.markdown('<div class="sub-label" style="margin-top:14px;">가상계좌 초기화</div>', unsafe_allow_html=True)
         confirm_key = f"confirm_reset_{account_id}"
@@ -5101,9 +5122,9 @@ def _render_streamlit_app() -> None:
 
     st.markdown(
         '<div class="bot-cards-grid">'
-        + _sleek_bot_card("🇰🇷 한국주식 봇", "Korea", "@KRX · KIS", "#60A5FA", kr_summary)
-        + _sleek_bot_card("🇺🇸 미국주식 봇", "United States", "@US · NASDAQ", "#E8C67A", us_summary)
-        + _sleek_bot_card("🪙 코인 봇", "Crypto Scalp", "@UPBIT · 15M 24H", "#10B981", coin_summary)
+        + _sleek_bot_card("🇰🇷 한국주식 봇", "Korea Short Swing", "@KRX · 2~5일 단기스윙", "#60A5FA", kr_summary)
+        + _sleek_bot_card("🇺🇸 미국주식 봇", "US Mid-Long Swing", "@US · 2~8주 중장기스윙", "#E8C67A", us_summary)
+        + _sleek_bot_card("🪙 코인 봇", "Crypto Scalp", "@UPBIT · 15분 초단타", "#10B981", coin_summary)
         + "</div>",
         unsafe_allow_html=True,
     )
@@ -5239,7 +5260,7 @@ def _render_streamlit_app() -> None:
             st,
             account_id="krx",
             title="🇰🇷 한국주식 봇",
-            subtitle="코스피·코스닥 외인/기관 수급 기반 가상투자 포트폴리오",
+            subtitle="한국장 특성 맞춤 단기스윙 (2~5거래일 · 외인·기관 쌍끌이 수급 + 본절·5일 방어)",
             accent_color="#3182F6",
             start_date_label="2026.12.12",
             chart_exchange="KRX",
@@ -5248,6 +5269,7 @@ def _render_streamlit_app() -> None:
             account_loader=load_account,
             update_runner=run_daily_update,
             reset_runner=reset_account,
+            bot_position_badge="⚡ 한국장 단기스윙 (2~5일)",
             live_quotes_provider=_cached_live_bot_prices,
             clear_live_quotes=_cached_live_bot_prices.clear,
         )
@@ -5257,7 +5279,7 @@ def _render_streamlit_app() -> None:
             st,
             account_id="us",
             title="🇺🇸 미국주식 봇",
-            subtitle="미국 대표 30대 우량주 가상투자 포트폴리오 (USD 기준)",
+            subtitle="미국 대표 30대 주도주 중장기 포지션 스윙 (2~8주 · Minervini SEPA · SPY RS · 50일선 트레일링)",
             accent_color="#D4AF63",
             start_date_label="2026.12.12",
             chart_exchange="US",
@@ -5267,6 +5289,8 @@ def _render_streamlit_app() -> None:
             update_runner=run_us_daily_update,
             reset_runner=reset_us_account,
             supports_tv_mode=True,
+            supports_mid_long_mode=True,
+            bot_position_badge="📈 중장기 포지션 스윙 (2~8주)",
             live_quotes_provider=_cached_live_bot_prices,
             clear_live_quotes=_cached_live_bot_prices.clear,
         )
@@ -5276,7 +5300,7 @@ def _render_streamlit_app() -> None:
             st,
             account_id="upbit",
             title="🪙 코인 봇",
-            subtitle="업비트 거래대금 상위 25종목 · 15분봉 초단타 스캘핑 포트폴리오",
+            subtitle="업비트 거래대금 상위 25종목 · Freqtrade/NFI 기반 15분봉 초단타 스캘핑 (호가스프레드 · 1H+15m · 4단계 트레일링)",
             accent_color="#00C48C",
             start_date_label="2026.12.12",
             chart_exchange="UPBIT",

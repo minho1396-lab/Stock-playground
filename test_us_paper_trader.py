@@ -147,3 +147,64 @@ def test_run_daily_update_end_to_end(tmp_path):
     assert account["last_updated_date"] == "20261218"
     assert "NVDA" in account["holdings"]
     assert len(account["history"]) == 1
+
+
+def test_us_mid_long_swing_sepa_rs_and_50sma_chandelier_exit():
+    from datetime import date
+    from us_paper_trader import evaluate_us_mid_long_exit, find_candidate
+
+    # Steady 260-day Stage-2 uptrend outperforming SPY (Minervini SEPA + RS leader)
+    dates = pd.bdate_range("2025-12-01", periods=260)
+    stock_c = np.linspace(100.0, 175.0, 260)
+    stock_c[-6:-1] = [171.0, 169.5, 168.0, 169.0, 171.5]
+    stock_c[-1] = 174.0
+    stock_df = pd.DataFrame(
+        {
+            "open": stock_c * 0.994,
+            "high": stock_c * 1.008,
+            "low": stock_c * 0.991,
+            "close": stock_c,
+            "volume": np.full(260, 2_000_000.0),
+        },
+        index=dates,
+    )
+    spy_c = np.linspace(500.0, 560.0, 260)
+    spy_df = pd.DataFrame(
+        {
+            "open": spy_c * 0.998,
+            "high": spy_c * 1.003,
+            "low": spy_c * 0.996,
+            "close": spy_c,
+            "volume": np.full(260, 50_000_000.0),
+        },
+        index=dates,
+    )
+
+    cand = find_candidate(
+        "NVDA", "엔비디아", stock_df, True, strategy_mode="swing_mid_long", spy_frame=spy_df
+    )
+    assert cand is not None
+    assert cand["mode"] == "swing_mid_long"
+    assert cand["sepa_passed"] >= 5
+    assert cand["rs_vs_spy_pct"] > 0
+    # Wide mid/long-term brackets: SL 5~9.5%, TP 18~38%
+    sl_pct = (1.0 - cand["stop_price"] / cand["current_price"]) * 100.0
+    tp_pct = (cand["target_price"] / cand["current_price"] - 1.0) * 100.0
+    assert 4.9 <= sl_pct <= 9.6
+    assert 17.9 <= tp_pct <= 38.1
+
+    # Chandelier + 50SMA trailing ratchets stop above +8% when position is up +18%
+    pos = {"buy_price": 145.0, "stop_price": 135.0, "buy_date": "20261001"}
+    ex1, _, trail_stop = evaluate_us_mid_long_exit(
+        pos, {"open": 171.0, "high": 174.5, "low": 170.0, "close": 174.0}, date(2026, 12, 18), stock_df
+    )
+    assert ex1 is False and trail_stop is not None and trail_stop >= 145.0 * 1.08
+
+    # 2 consecutive closes below 50-day SMA triggers structural trend exit
+    broken_df = stock_df.copy()
+    broken_df.iloc[-2:, broken_df.columns.get_loc("close")] = 140.0
+    broken_df.iloc[-2:, broken_df.columns.get_loc("low")] = 139.0
+    ex2, reason2, _ = evaluate_us_mid_long_exit(
+        pos, {"open": 141.0, "high": 142.0, "low": 139.0, "close": 140.0}, date(2026, 12, 18), broken_df
+    )
+    assert ex2 is True and "50일선" in reason2

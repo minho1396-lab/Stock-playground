@@ -271,9 +271,33 @@ class UpbitPublicAPI:
         self,
         ticker: str,
         minutes: int = 15,
-        count: int = 120,
+        count: int = 160,
     ) -> pd.DataFrame:
         return self._get_ohlcv(ticker, interval=f"minute{int(minutes)}", count=count)
+
+    def get_orderbook_spreads(self, tickers: list[str]) -> dict[str, float]:
+        """Fetch live bid-ask spread (%) in one batch call to avoid scalping thin orderbooks."""
+        if not tickers:
+            return {}
+        spreads: dict[str, float] = {}
+        try:
+            rows = self._get_json("orderbook", {"markets": ",".join(tickers[:30])})
+            if not isinstance(rows, list):
+                return {}
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                mkt = str(item.get("market") or "").upper()
+                units = item.get("orderbook_units") or []
+                if not mkt or not units or not isinstance(units[0], dict):
+                    continue
+                ask = float(units[0].get("ask_price") or 0.0)
+                bid = float(units[0].get("bid_price") or 0.0)
+                if ask > 0 and bid > 0 and ask >= bid:
+                    spreads[mkt] = round((ask - bid) / bid * 100.0, 4)
+        except Exception as exc:
+            LOGGER.debug("업비트 호가 스프레드 조회 생략: %s", exc)
+        return spreads
 
     def _get_ohlcv(self, ticker: str, *, interval: str, count: int = 120) -> pd.DataFrame:
         candle_client = self.candle_client
@@ -389,7 +413,7 @@ def _scalp_btc_regime_ok(btc_intraday: pd.DataFrame) -> bool:
 
 
 def _add_scalp_indicators(frame: pd.DataFrame) -> pd.DataFrame:
-    """Fast intraday indicators for 15-minute ultra-short-term crypto scalping."""
+    """Fast intraday indicators for 15m crypto scalping (Freqtrade Scalp.py + NFI inspired)."""
     required = ("open", "high", "low", "close", "volume")
     missing = [col for col in required if col not in frame.columns]
     if missing:
@@ -404,6 +428,7 @@ def _add_scalp_indicators(frame: pd.DataFrame) -> pd.DataFrame:
 
     df["ema9"] = c.ewm(span=9, adjust=False, min_periods=9).mean()
     df["ema21"] = c.ewm(span=21, adjust=False, min_periods=21).mean()
+    df["ema_low5"] = l.ewm(span=5, adjust=False, min_periods=5).mean()
     tp = (h + l + c) / 3.0
     v_sum = v.rolling(20, min_periods=10).sum().replace(0.0, np.nan)
     df["vwap20"] = ((tp * v).rolling(20, min_periods=10).sum() / v_sum).fillna(df["ema21"])
@@ -417,6 +442,14 @@ def _add_scalp_indicators(frame: pd.DataFrame) -> pd.DataFrame:
     rsi7 = rsi7.mask((al7 == 0) & (ag7 > 0), 100.0).mask((al7 == 0) & (ag7 == 0), 50.0)
     df["rsi7"] = rsi7
 
+    # Stochastic Fast (5, 3) — from GitHub freqtrade-strategies/berlinguyinca/Scalp.py
+    low5 = l.rolling(5, min_periods=5).min()
+    high5 = h.rolling(5, min_periods=5).max()
+    denom5 = (high5 - low5).replace(0.0, np.nan)
+    stoch_k = (((c - low5) / denom5) * 100.0).fillna(50.0).clip(0.0, 100.0)
+    df["stoch_k"] = stoch_k
+    df["stoch_d"] = stoch_k.rolling(3, min_periods=3).mean().fillna(stoch_k)
+
     bb_mid = c.rolling(20, min_periods=15).mean()
     bb_std = c.rolling(20, min_periods=15).std()
     df["bb_mid"] = bb_mid
@@ -426,14 +459,48 @@ def _add_scalp_indicators(frame: pd.DataFrame) -> pd.DataFrame:
     df["vol_ma20_prev"] = v.shift(1).rolling(20, min_periods=12).mean()
     prev_c = c.shift(1)
     tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-    df["atr14"] = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    atr14 = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    df["atr14"] = atr14
+
+    # Wilder ADX(14) — avoids dead fee-draining chop (Scalp.py / NFI standard)
+    up_move = h.diff()
+    down_move = -l.diff()
+    pos_dm = up_move.where((up_move > down_move) & (up_move > 0.0), 0.0)
+    neg_dm = down_move.where((down_move > up_move) & (down_move > 0.0), 0.0)
+    atr_safe = atr14.replace(0.0, np.nan)
+    pos_di = 100.0 * pos_dm.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean() / atr_safe
+    neg_di = 100.0 * neg_dm.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean() / atr_safe
+    di_sum = (pos_di + neg_di).replace(0.0, np.nan)
+    dx = 100.0 * (pos_di - neg_di).abs() / di_sum
+    df["adx14"] = dx.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().fillna(20.0)
     return df
+
+
+def _check_1h_mtf_bias(frame_15m: pd.DataFrame) -> tuple[bool, str]:
+    """Derive 1-hour higher-timeframe trend bias directly from 15m candles (zero extra HTTP calls)."""
+    if not isinstance(frame_15m.index, pd.DatetimeIndex) or len(frame_15m) < 60:
+        return True, "1H 중립"
+    try:
+        c1h = pd.to_numeric(frame_15m["close"], errors="coerce").resample("1h").last().dropna()
+        if len(c1h) < 15:
+            return True, "1H 중립"
+        ema9 = float(c1h.ewm(span=9, adjust=False).mean().iloc[-1])
+        ema21 = float(c1h.ewm(span=21, adjust=False).mean().iloc[-1])
+        last_c = float(c1h.iloc[-1])
+        if last_c >= ema21 and ema9 >= ema21 * 0.997:
+            return True, "1H 상승정렬"
+        if last_c >= ema21 * 0.992:
+            return True, "1H 지지권"
+        return False, "1H 약세역행"
+    except Exception:
+        return True, "1H 중립"
 
 
 SCALP_BAR_MINUTES = 15
 SCALP_MAX_HOLD_BARS = 16  # 16 * 15m = 4 hours max hold time-stop
 SCALP_COOLDOWN_MINUTES = 30
 SCALP_MAX_ENTRIES_PER_CYCLE = MAX_HOLDINGS
+SCALP_MAX_SPREAD_PCT = 0.25  # Reject illiquid coins with wide bid-ask spread > 0.25%
 STABLECOIN_TICKERS: frozenset[str] = frozenset(
     {"KRW-USDT", "KRW-USDC", "KRW-USDS", "KRW-DAI", "KRW-TUSD", "KRW-FDUSD", "KRW-PYUSD"}
 )
@@ -446,9 +513,12 @@ def find_scalp_candidate(
     btc_regime_ok: bool,
     turnover_24h: float = 0.0,
     min_score: int = 62,
+    spread_pct: float | None = None,
 ) -> dict[str, Any] | None:
-    """Evaluate a 15m crypto chart for an ultra-short-term scalping entry."""
+    """Evaluate a 15m crypto chart for an ultra-short-term scalping entry (Freqtrade/NFI upgraded)."""
     if not btc_regime_ok or len(frame) < 40 or str(ticker).upper() in STABLECOIN_TICKERS:
+        return None
+    if spread_pct is not None and spread_pct > SCALP_MAX_SPREAD_PCT:
         return None
     df = _add_scalp_indicators(frame)
     cur = df.iloc[-1]
@@ -479,6 +549,11 @@ def find_scalp_candidate(
     vwap20 = float(cur["vwap20"])
     rsi7 = float(cur["rsi7"])
     prev_rsi7 = float(prev["rsi7"])
+    adx14 = float(cur["adx14"]) if np.isfinite(cur["adx14"]) else 20.0
+    stoch_k = float(cur["stoch_k"]) if np.isfinite(cur["stoch_k"]) else 50.0
+    stoch_d = float(cur["stoch_d"]) if np.isfinite(cur["stoch_d"]) else 50.0
+    prev_k = float(prev["stoch_k"]) if np.isfinite(prev["stoch_k"]) else stoch_k
+    prev_d = float(prev["stoch_d"]) if np.isfinite(prev["stoch_d"]) else stoch_d
     bb_lower = float(cur["bb_lower"]) if np.isfinite(cur["bb_lower"]) else close * 0.98
     bar_range = max(high_p - low_p, 1e-9)
     close_pos = (close - low_p) / bar_range
@@ -490,51 +565,75 @@ def find_scalp_candidate(
     if rsi7 > 76.0:
         return None
 
+    mtf_ok, mtf_label = _check_1h_mtf_bias(frame)
+    # Against a 1H downtrend, only allow sharp oversold snapbacks (NFI counter-trend guard)
+    is_oversold_snap = bool(prev_rsi7 <= 35.0 and rsi7 > prev_rsi7 + 2.0)
+    if not mtf_ok and not is_oversold_snap:
+        return None
+
     score = 0
     tags: list[str] = []
 
-    # 1. Micro-trend EMA9/21 & VWAP alignment (30 pts)
+    # 1. Micro-trend EMA9/21, VWAP & 1H MTF alignment (28 pts)
     if ema9 > ema21 and close >= ema9:
-        score += 20
+        score += 14
         tags.append("EMA9>21 돌파")
     elif close > ema9 and float(prev["close"]) <= float(prev["ema9"]):
-        score += 18
+        score += 12
         tags.append("EMA9 단기전환")
     elif close >= ema21:
-        score += 10
+        score += 7
     if close >= vwap20 * 0.998:
-        score += 10
+        score += 8
         tags.append("VWAP 안착")
+    if mtf_ok:
+        score += 6
+        if mtf_label == "1H 상승정렬":
+            tags.append("1H 정배열")
 
-    # 2. Fast RSI(7) momentum or oversold snapback (25 pts)
-    if prev_rsi7 <= 35.0 and rsi7 > prev_rsi7 + 2.0:
-        score += 25
+    # 2. Fast RSI(7) + Stochastic Fast K/D momentum (26 pts — Scalp.py inspired)
+    if is_oversold_snap:
+        score += 18
         tags.append(f"RSI7 과매도반등({rsi7:.0f})")
     elif 42.0 <= rsi7 <= 68.0 and rsi7 > prev_rsi7:
-        score += 20
+        score += 15
         tags.append(f"RSI7 모멘텀({rsi7:.0f})")
     elif rsi7 > prev_rsi7:
-        score += 10
+        score += 8
+    if prev_k <= prev_d and stoch_k > stoch_d and stoch_k <= 82.0:
+        score += 8
+        tags.append("StochF 골든")
+    elif stoch_k > stoch_d and 25.0 <= stoch_k <= 82.0:
+        score += 5
 
-    # 3. Volume surge RVOL (25 pts — vital for fast crypto scalp liquidity)
+    # 3. Volume surge RVOL & ADX trend energy (28 pts)
     if rvol >= 1.8:
-        score += 25
+        score += 18
         tags.append(f"거래량폭발 {rvol:.1f}x")
     elif rvol >= 1.35:
-        score += 18
+        score += 13
         tags.append(f"수급유입 {rvol:.1f}x")
-    elif rvol >= 1.05:
+    elif rvol >= 1.15:
         score += 8
+    if adx14 >= 22.0:
+        score += 10
+        tags.append(f"ADX {adx14:.0f}")
+    elif adx14 >= 16.0:
+        score += 6
+    elif adx14 < 12.0:
+        score = max(0, score - 6)  # Penalize flat fee-bleeding chop
 
-    # 4. Candle body / Bollinger bounce quality (20 pts)
+    # 4. Candle body / Bollinger bounce & tight spread quality (18 pts)
     if close_pos >= 0.72:
-        score += 12
+        score += 10
         tags.append("강한양봉마감")
     elif close_pos >= 0.55:
-        score += 7
+        score += 6
     if float(prev["low"]) <= bb_lower * 1.004 or (close > float(prev["high"])):
         score += 8
         tags.append("단기돌파/밴드반등")
+    if spread_pct is not None and spread_pct <= 0.08:
+        tags.append(f"스프레드 {spread_pct:.2f}%")
 
     if score < min_score or rvol < 1.15:
         return None
@@ -561,6 +660,9 @@ def find_scalp_candidate(
         "tv_score": int(min(100, score)),
         "tv_tags": ", ".join(tags[:3]) or "15m 스캘핑",
         "scalp_rvol": round(rvol, 2),
+        "spread_pct": spread_pct,
+        "mtf_bias": mtf_label,
+        "adx14": round(adx14, 1),
         "mode": "scalp",
     }
 
@@ -573,7 +675,7 @@ def evaluate_scalp_exit(
     max_hold_bars: int = SCALP_MAX_HOLD_BARS,
     bar_minutes: int = SCALP_BAR_MINUTES,
 ) -> tuple[bool, str, float | None]:
-    """Check scalping trailing stop ratchet, momentum exit, and 4-hour time-stop.
+    """Check Freqtrade/NFI 4-stage trailing stop ratchet, momentum exit, and 4h time-stop.
 
     Returns (should_exit, reason_text, updated_stop_price).
     """
@@ -590,14 +692,21 @@ def evaluate_scalp_exit(
 
     pnl_pct = (close / buy_p - 1.0) * 100.0
     peak_pct = (high_p / buy_p - 1.0) * 100.0
+    best_pct = max(pnl_pct, peak_pct)
 
-    # Trailing stop ratchet: protect winning scalps immediately
+    # Freqtrade / NostalgiaForInfinity 4-stage custom_stoploss ladder
     new_stop = stop_p
-    if peak_pct >= 1.5 or pnl_pct >= 1.5:
-        trail_cand = close * 0.993
-        new_stop = max(new_stop, buy_p * 1.004, trail_cand)
-    elif peak_pct >= 0.9 or pnl_pct >= 0.9:
-        # Move stop to breakeven + round-trip Upbit fees (+0.2%)
+    if best_pct >= 3.0:
+        # Stage 4: Lock >= +2.2% profit and trail tightly at -0.5%
+        new_stop = max(new_stop, buy_p * 1.022, close * 0.995)
+    elif best_pct >= 2.2:
+        # Stage 3: Lock >= +1.5% profit and trail at -0.55%
+        new_stop = max(new_stop, buy_p * 1.015, close * 0.9945)
+    elif best_pct >= 1.4:
+        # Stage 2: Lock >= +0.75% profit and trail at -0.6%
+        new_stop = max(new_stop, buy_p * 1.0075, close * 0.994)
+    elif best_pct >= 0.8:
+        # Stage 1: Move stop to breakeven + round-trip Upbit fees (+0.20%)
         new_stop = max(new_stop, buy_p * 1.002)
     updated_stop = new_stop if new_stop > stop_p * 1.0001 else None
 
@@ -1113,8 +1222,10 @@ def scan_scalp_candidates(
     intraday_frames: dict[str, pd.DataFrame],
     btc_regime_ok: bool,
     min_score: int = 62,
+    spreads: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     candidates: list[dict[str, Any]] = []
+    spread_map = spreads or {}
     for market in markets:
         ticker = str(market["ticker"])
         frame = intraday_frames.get(ticker)
@@ -1127,6 +1238,7 @@ def scan_scalp_candidates(
             btc_regime_ok=btc_regime_ok,
             turnover_24h=float(market.get("turnover_24h", 0)),
             min_score=min_score,
+            spread_pct=spread_map.get(ticker.upper()),
         )
         if res is not None:
             candidates.append(res)
@@ -1433,7 +1545,7 @@ def run_scalp_update(
         now = now.astimezone(KST)
 
     btc_intraday = closed_minute_candles(
-        exchange.get_minute_ohlcv(KRW_BTC, minutes=bar_minutes, count=90),
+        exchange.get_minute_ohlcv(KRW_BTC, minutes=bar_minutes, count=160),
         minutes=bar_minutes,
         as_of=now,
     )
@@ -1450,6 +1562,9 @@ def run_scalp_update(
         return account
 
     markets = exchange.get_top_markets(limit=25)
+    spreads: dict[str, float] = {}
+    if hasattr(exchange, "get_orderbook_spreads"):
+        spreads = exchange.get_orderbook_spreads([str(m["ticker"]) for m in markets])
     btc_ok = _scalp_btc_regime_ok(btc_intraday)
     frames: dict[str, pd.DataFrame] = {KRW_BTC: btc_intraday}
     bars: dict[str, dict[str, Any]] = {KRW_BTC: btc_intraday.iloc[-1].to_dict()}
@@ -1467,7 +1582,7 @@ def run_scalp_update(
             continue
         try:
             frame = closed_minute_candles(
-                exchange.get_minute_ohlcv(ticker, minutes=bar_minutes, count=90),
+                exchange.get_minute_ohlcv(ticker, minutes=bar_minutes, count=160),
                 minutes=bar_minutes,
                 as_of=now,
             )
@@ -1479,7 +1594,7 @@ def run_scalp_update(
         frames[ticker] = frame
         bars[ticker] = frame.iloc[-1].to_dict()
 
-    candidates = scan_scalp_candidates(markets, frames, btc_ok)
+    candidates = scan_scalp_candidates(markets, frames, btc_ok, spreads=spreads)
     from live_executor import execute_signal_order
 
     return update_scalp_account(

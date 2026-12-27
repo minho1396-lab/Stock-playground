@@ -168,3 +168,32 @@ def test_only_five_top_foreign_flow_candidates_are_bought(tmp_path):
         "000005",
         "000006",
     }
+
+
+def test_kr_short_swing_breakeven_trailing_timestop_and_double_buy_rank():
+    from datetime import date
+    from paper_trader import _rank_kr_short_swing_candidates, evaluate_kr_short_swing_exit
+
+    # 1. +3.5% gain ratchets stop above buy price (+0.5% tax/fee buffer)
+    pos = {"buy_price": 100_000.0, "stop_price": 96_000.0, "buy_date": "20261220"}
+    ex, _, new_stop = evaluate_kr_short_swing_exit(
+        pos, {"시가": 102_000.0, "고가": 104_000.0, "저가": 101_000.0, "종가": 103_500.0}, date(2026, 12, 22)
+    )
+    assert ex is False and new_stop is not None and new_stop >= 100_500.0
+
+    # 2. 7 calendar days (~5 KRX trading days) stagnant (<+1.5%) fires short-swing time-stop
+    ex_t, r_t, _ = evaluate_kr_short_swing_exit(
+        pos, {"시가": 100_500.0, "고가": 101_000.0, "저가": 99_500.0, "종가": 100_500.0}, date(2026, 12, 28)
+    )
+    assert ex_t is True and "시간청산" in r_t
+
+    # 3. Double-buy (외인>0 & 기관>0 쌍끌이) ranks ahead of single-sided flow with same 3-day score
+    ranked = _rank_kr_short_swing_candidates(
+        pd.DataFrame(
+            [
+                {"티커": "000001", "3일 점수": 72, "외인(억)": 50, "기관(억)": -30},
+                {"티커": "000002", "3일 점수": 72, "외인(억)": 40, "기관(억)": 35},
+            ]
+        )
+    )
+    assert ranked.iloc[0]["티커"] == "000002"
