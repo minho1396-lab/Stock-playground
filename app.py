@@ -3988,53 +3988,94 @@ def _render_streamlit_app() -> None:
         .ret-down { background: rgba(244, 63, 94, 0.13); color: #FB7185; border: 1px solid rgba(244, 63, 94, 0.25); }
         .ret-flat { background: rgba(255, 255, 255, 0.06); color: rgba(255, 255, 255, 0.65); border: 1px solid var(--line); }
 
-        /* ELDO Stage Grid/Focus Pill Tab Rail */
-        [data-testid="stTabs"] [role="tablist"],
-        [data-baseweb="tab-list"] {
+        /* Primary 7-Tab Main Navigation Bar — High-Visibility Brushed Champagne Gold */
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] {
             gap: 6px !important;
-            padding: 5px 6px !important;
-            background: rgba(5, 5, 7, 0.88) !important;
-            backdrop-filter: blur(14px) !important;
-            border: 1px solid var(--line) !important;
-            border-radius: 999px !important;
-            margin-bottom: 16px !important;
-            box-shadow: 0 12px 38px rgba(0, 0, 0, 0.75) !important;
+            padding: 6px 8px !important;
+            background: linear-gradient(135deg, #F5E1B0 0%, #E5C274 50%, #CFA44E 100%) !important;
+            background-color: #E5C274 !important;
+            border: 1px solid rgba(252, 234, 192, 0.92) !important;
+            border-radius: 16px !important;
+            margin-bottom: 18px !important;
+            box-shadow: 0 10px 34px rgba(232, 198, 122, 0.26), 0 18px 46px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.58) !important;
         }
-        [data-testid="stTabs"] button[role="tab"],
-        [data-baseweb="tab"] {
-            height: 36px !important;
-            padding: 0 16px !important;
-            border-radius: 999px !important;
-            color: var(--text-sub) !important;
-            font-size: .8rem !important;
-            font-weight: 600 !important;
-            letter-spacing: .01em !important;
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"] {
+            flex: 1 1 auto !important;
+            justify-content: center !important;
+            height: 44px !important;
+            padding: 0 14px !important;
+            border-radius: 11px !important;
             background: transparent !important;
+            background-color: transparent !important;
             border: 1px solid transparent !important;
+            color: #16120B !important;
             transition: all .18s ease !important;
         }
-        [data-testid="stTabs"] button[role="tab"]:hover,
-        [data-baseweb="tab"]:hover {
-            color: #FFFFFF !important;
-            border-color: rgba(232, 198, 122, 0.30) !important;
-            background: rgba(232, 198, 122, 0.06) !important;
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"] p,
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"] span {
+            color: #16120B !important;
+            font-size: .88rem !important;
+            font-weight: 750 !important;
+            letter-spacing: -.01em !important;
         }
-        [data-testid="stTabs"] button[role="tab"][aria-selected="true"],
-        [data-baseweb="tab"][aria-selected="true"] {
-            color: #000000 !important;
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"]:hover {
+            background: rgba(0, 0, 0, 0.12) !important;
+            background-color: rgba(0, 0, 0, 0.12) !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"][aria-selected="true"] {
+            background: linear-gradient(145deg, #16151B 0%, #050507 100%) !important;
+            background-color: #050507 !important;
+            border: 1px solid rgba(252, 234, 192, 0.45) !important;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.58) !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"][aria-selected="true"] p,
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"][aria-selected="true"] span {
+            color: #FCEAC0 !important;
+            font-weight: 800 !important;
+        }
+        /* Nested Sub-Tabs inside tab panels stay dark obsidian */
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] {
+            background: rgba(5, 5, 7, 0.88) !important;
+            background-color: rgba(5, 5, 7, 0.88) !important;
+            border: 1px solid rgba(255, 255, 255, 0.10) !important;
+            border-radius: 999px !important;
+            padding: 4px 6px !important;
+            box-shadow: none !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"] {
+            flex: 0 1 auto !important;
+            height: 36px !important;
+            border-radius: 999px !important;
+            background: transparent !important;
+            background-color: transparent !important;
+            border: 1px solid transparent !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"] p,
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"] span {
+            color: rgba(255, 255, 255, 0.68) !important;
+            font-size: .8rem !important;
+            font-weight: 600 !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"]:hover {
+            background: rgba(232, 198, 122, 0.08) !important;
+            background-color: rgba(232, 198, 122, 0.08) !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"][aria-selected="true"] {
             background: linear-gradient(135deg, #FCEAC0 0%, #E8C67A 100%) !important;
-            border-color: transparent !important;
-            box-shadow: 0 0 24px rgba(232, 198, 122, 0.32) !important;
-            font-weight: 750 !important;
+            background-color: #E8C67A !important;
+            border: 1px solid transparent !important;
+            box-shadow: 0 0 18px rgba(232, 198, 122, 0.25) !important;
         }
-        [data-testid="stTabs"] button[role="tab"][aria-selected="true"] p,
-        [data-baseweb="tab"][aria-selected="true"] p {
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"][aria-selected="true"] p,
+        div[data-testid="stMainBlockContainer"] div[role="tabpanel"] div[data-testid="stTabs"] div[role="tablist"] button[role="tab"][aria-selected="true"] span {
             color: #000000 !important;
             font-weight: 750 !important;
         }
-        [data-baseweb="tab-highlight"],
-        [data-baseweb="tab-border"] {
+        div[data-testid="stTabs"] [data-baseweb="tab-highlight"],
+        div[data-testid="stTabs"] [data-baseweb="tab-border"] {
             display: none !important;
+            height: 0 !important;
+            background: transparent !important;
         }
 
         /* Superchart Studio Header & Watchlist Dock */
