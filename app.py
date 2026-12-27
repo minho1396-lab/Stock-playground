@@ -15,7 +15,12 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from plotly.subplots import make_subplots
 
-from ai_decider import evaluate_trade_candidate_sync, should_execute
+from ai_decider import (
+    DEEP_GEMINI_MODEL,
+    evaluate_trade_candidate_sync,
+    resolve_gemini_model,
+    should_execute,
+)
 from broker_adapters import (
     KISBrokerAdapter,
     OrderGuard,
@@ -57,6 +62,8 @@ from live_market_tracker import (
 from market_briefing import MarketBriefing, fetch_market_briefing
 from models import OrderResult, WebhookEvent
 from quant_ml_engine import (
+    ALL_MODEL_FEATURES,
+    HAS_LIGHTGBM,
     QuantMLConfig,
     VERIFIED_QUANT_SOURCES,
     load_saved_ml_report,
@@ -3060,23 +3067,24 @@ def _build_ml_importance_chart(importances: list[dict[str, Any]]) -> go.Figure:
 def _render_ai_center_tab(st: Any) -> None:
     ai_enabled = env_bool("AI_ENABLED")
     has_gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
-    gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    gemini_model = resolve_gemini_model()
     guard_cfg = RiskGuardConfig.from_environment()
     upbit_adapter = UpbitBrokerAdapter(guard=OrderGuard(guard_cfg))
     kis_adapter = KISBrokerAdapter(guard=OrderGuard(guard_cfg))
 
     saved_reports = {m: load_saved_ml_report(m) for m in ("US", "KRX", "UPBIT")}
     trained_markets_cnt = sum(1 for r in saved_reports.values() if r is not None)
+    lgbm_badge = "LIGHTGBM + MACRO 42F" if HAS_LIGHTGBM else "SKLEARN + MACRO 42F"
 
     st.markdown(
-        """
+        f"""
         <div class="bot-banner" style="border-left: 3px solid #D4AF63;">
           <div class="bot-banner-top">
-            <span class="section-kicker" style="margin:0;">AFML PURGED-CV ML · QLIB ALPHA30 · MINERVINI SEPA · BROKER ADAPTERS</span>
+            <span class="section-kicker" style="margin:0;">AFML PURGED-CV · QLIB {lgbm_badge} · {html.escape(gemini_model.upper())} MULTI-AGENT</span>
             <span class="pill-chip">VERIFIED QUANT STANDARDS · RISK GUARD ACTIVE</span>
           </div>
           <h3>검증된 퀀트 AI 학습 스튜디오 &amp; 브로커 API(업비트·한국투자증권) 통합 센터</h3>
-          <p>검증된 오픈소스·기관 표준(Marcos López de Prado AFML, Microsoft Qlib Alpha158, FreqAI, Minervini SEPA, Connors RSI-2) 기반으로 시장별 ML 모델을 누수 없이 학습·검증하고 매매 심사에 실시간 결합합니다.</p>
+          <p>검증된 오픈소스·기관 표준(Marcos López de Prado AFML, Microsoft Qlib LightGBM + 거시 42팩터, FreqAI, TradingAgents 3역할 합의)으로 시장별 ML 모델을 누수 없이 학습·검증하고 매매 심사에 실시간 결합합니다.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -3086,7 +3094,7 @@ def _render_ai_center_tab(st: Any) -> None:
     if ai_enabled and has_gemini_key:
         ai_stat, ai_sub = "Gemini + ML 가동", f"{gemini_model} · 학습 {trained_markets_cnt}/3 시장"
     elif trained_markets_cnt > 0:
-        ai_stat, ai_sub = "학습 ML AI 가동", f"quant-ml-v3 · {trained_markets_cnt}/3 시장 학습 완료"
+        ai_stat, ai_sub = "학습 ML AI 가동", f"quant-ml-v3 ({len(ALL_MODEL_FEATURES)}F) · {trained_markets_cnt}/3 시장"
     elif has_gemini_key:
         ai_stat, ai_sub = "Gemini 키 연결", gemini_model
     else:
@@ -3148,8 +3156,10 @@ def _render_ai_center_tab(st: Any) -> None:
     active_report = saved_reports.get(ml_market)
     with ml_head_r:
         if active_report is not None:
+            eng_ver = active_report.get("engine_version") or "quant-ml"
+            f_cnt = active_report.get("feature_count") or 36
             st.caption(
-                f"✅ 학습 모델 가동 중 · 최종 학습 **{active_report.get('trained_at')}** · "
+                f"✅ `{eng_ver}` ({f_cnt}팩터) · 최종 학습 **{active_report.get('trained_at')}** · "
                 f"기간 `{active_report.get('date_range')}` · 종목 {active_report.get('symbols_count')}개"
             )
         else:
@@ -3352,6 +3362,12 @@ def _render_ai_center_tab(st: Any) -> None:
         with p3:
             sim_target = st.number_input("목표가", min_value=0.0, step=1.0, key="ai_sim_target")
 
+        sim_deep = st.checkbox(
+            f"🧠 심층 프로 합의 모드 ({DEEP_GEMINI_MODEL} · 기본값: {gemini_model})",
+            value=False,
+            key="ai_sim_deep_mode",
+        )
+
         if st.button("🧠 AI 구조화 심사 실행", type="primary", width="stretch", key="run_ai_sim"):
             raw_sym = sim_symbol.strip()
             resolved = _resolve_symbol_query(raw_sym)
@@ -3365,7 +3381,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     mkt_code = "US"
             display_name = resolved["name"] if resolved else raw_sym
             code_val = resolved["code"] if resolved else raw_sym
-            with st.spinner(f"{display_name} 학습 ML + 검증 기준 구조화 AI 심사 중..."):
+            with st.spinner(f"{display_name} 학습 ML + TradingAgents 3역할 합의 심사 중..."):
                 live_df = None
                 if resolved is not None:
                     try:
@@ -3384,6 +3400,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     ohlcv=live_df,
                     allow_local_fallback=True,
                     budget=float(sim_budget) if sim_budget > 0 else None,
+                    deep_analysis=bool(sim_deep),
                 )
             st.session_state["ai_last_decision"] = decision
 
@@ -3428,6 +3445,23 @@ def _render_ai_center_tab(st: Any) -> None:
                 if chk:
                     st.dataframe(
                         pd.DataFrame(chk).rename(columns={"item": "심사 항목", "status": "판정", "points": "배점/지표", "detail": "실시간 분석 근거"}),
+                        width="stretch",
+                        hide_index=True,
+                    )
+                agents_d = det.get("agent_consensus") or []
+                if agents_d:
+                    st.caption(f"🤖 TradingAgents 3역할 합의 ({det.get('gemini_model', gemini_model)})")
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "에이전트 역할": a["role"],
+                                    "의견": "✅ 찬성" if a["verdict"] == "APPROVE" else ("⛔ 반대" if a["verdict"] == "REJECT" else "⚠️ 주의"),
+                                    "핵심 근거": a["note"],
+                                }
+                                for a in agents_d
+                            ]
+                        ),
                         width="stretch",
                         hide_index=True,
                     )

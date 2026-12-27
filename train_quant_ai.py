@@ -39,12 +39,14 @@ def main(argv: list[str] | None = None) -> int:
     ok_count = 0
     for market in args.markets:
         try:
-            print(f"\n=== [{market}] Qlib Alpha30 + Triple-Barrier + Purged Walk-Forward CV 학습 시작 ===")
+            print(f"\n=== [{market}] Qlib Alpha30 + Macro 42팩터 + LightGBM + Purged Walk-Forward CV 학습 시작 ===")
             report = train_market_model_live(market, config=cfg, period=args.period, save_dir=DEFAULT_MODEL_DIR)
             m = report["metrics"]
+            lgbm_tag = "LightGBM ON" if report.get("lgbm_enabled") else "LightGBM OFF"
             print(
-                f"완료 [{report['market']}] 종목 {report['symbols_count']}개 · 샘플 {report['total_samples']:,}건 "
-                f"(누수차단 Purged {report['total_purged_samples']:,}건)\n"
+                f"완료 [{report['market']} · {report.get('engine_version')} · {lgbm_tag}] "
+                f"종목 {report['symbols_count']}개 · 피처 {report.get('feature_count', 36)}개 · "
+                f"샘플 {report['total_samples']:,}건 (누수차단 Purged {report['total_purged_samples']:,}건)\n"
                 f"  OOS ROC-AUC: {m['oos_roc_auc']:.4f} | Brier: {m['oos_brier_score']:.4f}\n"
                 f"  OOS 승률: 기본 {m['oos_base_win_rate']:.1f}% -> AI 필터 {m['oos_ai_win_rate']:.1f}% "
                 f"({m['oos_win_rate_lift']:+.1f}%p) | PF {m['oos_base_pf']:.2f} -> {m['oos_ai_pf']:.2f}"

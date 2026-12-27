@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
+import inspect
 import json
 import logging
 import math
@@ -39,6 +40,14 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+
+try:
+    from lightgbm import LGBMClassifier
+
+    HAS_LIGHTGBM = True
+except Exception:
+    LGBMClassifier = None  # type: ignore[assignment]
+    HAS_LIGHTGBM = False
 
 from tv_strategies import _wilder_atr, _wilder_rsi, normalize_ohlcv_frame
 
@@ -60,24 +69,24 @@ VERIFIED_QUANT_SOURCES: tuple[dict[str, str], ...] = (
     },
     {
         "id": "qlib",
-        "name": "Microsoft Qlib (Alpha158)",
+        "name": "Microsoft Qlib (Alpha158 · LightGBM)",
         "repo": "microsoft/qlib",
         "url": "https://github.com/microsoft/qlib",
-        "applied": "가격 스케일 무관 30개 정상성 알파 팩터 (KBAR·ROC·MA·STD·RSV·CORR)",
+        "applied": "30개 정상성 알파 팩터 + 6개 CSRank + 6개 거시·레짐 팩터(총 42) + LightGBM 앙상블",
     },
     {
         "id": "freqai",
         "name": "Freqtrade / FreqAI",
         "repo": "freqtrade/freqtrade",
         "url": "https://github.com/freqtrade/freqtrade",
-        "applied": "적응형 GBDT 재학습 + Dissimilarity Index(DI) 시장 이상치(OOD) 경보",
+        "applied": "주간 자동 GBDT/LightGBM 재학습 + Dissimilarity Index(DI) 시장 이상치(OOD) 경보",
     },
     {
         "id": "sepa_rsi2",
-        "name": "Minervini SEPA · Connors RSI(2)",
-        "repo": "US Investing Championship · Short Term Trading Strategies",
+        "name": "Minervini SEPA · TradingAgents",
+        "repo": "TauricResearch/TradingAgents · Connors RSI(2)",
         "url": "https://github.com/TauricResearch/TradingAgents",
-        "applied": "SEPA 8항목 추세 템플릿 · Connors RSI(2) 눌림목 · Half-Kelly & 변동성 타겟 비중",
+        "applied": "SEPA 8항목 · RSI(2) · Half-Kelly 비중 + Gemini 3.5 멀티에이전트(기술·리스크·거시) 합의",
     },
 )
 
@@ -185,10 +194,25 @@ REGIME_FEATURE_CATALOG: tuple[tuple[str, str, str], ...] = (
     ("mkt_roc_20", "REGIME", "시장 평균 20일 추세 수익률"),
 )
 
+# Group 8: Cross-Asset & Macro Regime Factors (strictly causal, zero lookahead)
+MACRO_FEATURE_CATALOG: tuple[tuple[str, str, str], ...] = (
+    ("macro_bench_roc_20", "MACRO", "벤치마크 20일 추세 (SPY/KOSPI/BTC)"),
+    ("macro_bench_ma20_ratio", "MACRO", "벤치마크 20일선 이격률"),
+    ("macro_rel_strength_20", "MACRO", "벤치마크 대비 20일 초과수익 (Alpha)"),
+    ("macro_beta_corr_20", "MACRO", "벤치마크 20일 동조화 상관계수"),
+    ("macro_global_roc_20", "MACRO", "글로벌 위험선호·로테이션 20일 추세"),
+    ("macro_stress_z", "MACRO", "시장 스트레스·환율·변동성 Z-Score"),
+)
+
 FEATURE_NAMES: tuple[str, ...] = tuple(item[0] for item in QLIB_FEATURE_CATALOG)
-ALL_MODEL_FEATURES: tuple[str, ...] = FEATURE_NAMES + tuple(item[0] for item in REGIME_FEATURE_CATALOG)
+ALL_MODEL_FEATURES: tuple[str, ...] = (
+    FEATURE_NAMES
+    + tuple(item[0] for item in REGIME_FEATURE_CATALOG)
+    + tuple(item[0] for item in MACRO_FEATURE_CATALOG)
+)
 FEATURE_META: dict[str, tuple[str, str]] = {
-    name: (group, label) for name, group, label in (QLIB_FEATURE_CATALOG + REGIME_FEATURE_CATALOG)
+    name: (group, label)
+    for name, group, label in (QLIB_FEATURE_CATALOG + REGIME_FEATURE_CATALOG + MACRO_FEATURE_CATALOG)
 }
 
 
@@ -201,8 +225,9 @@ class QuantMLConfig:
     n_folds: int = 4
     embargo_days: int = 3
     min_train_fraction: float = 0.45
-    rf_weight: float = 0.45
-    hgb_weight: float = 0.25
+    lgbm_weight: float = 0.35
+    rf_weight: float = 0.30
+    hgb_weight: float = 0.15
     decision_threshold: float = 0.52
     meta_labeling_only: bool = True
     random_state: int = 42
@@ -662,8 +687,20 @@ def purged_walk_forward_panel_splits(
     return splits
 
 
-def _build_ensemble_models(random_state: int = 42) -> tuple[Any, Any, Any]:
-    """AFML Ch. 6 Bagging + Regularized GBDT + L2 Logistic ensemble."""
+def _make_logistic_regression(random_state: int = 42, c_value: float = 0.08) -> LogisticRegression:
+    """Build L2 LogisticRegression without scikit-learn 1.10+ C deprecation warnings."""
+    params = inspect.signature(LogisticRegression.__init__).parameters
+    if "alpha" in params:
+        return LogisticRegression(
+            alpha=round(1.0 / max(c_value, 1e-6), 6),
+            max_iter=500,
+            random_state=random_state,
+        )
+    return LogisticRegression(C=c_value, max_iter=500, random_state=random_state)
+
+
+def _build_ensemble_models(random_state: int = 42) -> tuple[Any, Any, Any, Any]:
+    """AFML Ch. 6 Bagging + Microsoft Qlib LightGBM + Regularized HGB + L2 Logistic ensemble."""
     rf = Pipeline(
         steps=[
             ("imputer", SimpleImputer(strategy="median")),
@@ -681,6 +718,24 @@ def _build_ensemble_models(random_state: int = 42) -> tuple[Any, Any, Any]:
             ),
         ]
     )
+    lgbm: Any = None
+    if HAS_LIGHTGBM and LGBMClassifier is not None:
+        lgbm = LGBMClassifier(
+            n_estimators=140,
+            max_depth=3,
+            num_leaves=7,
+            learning_rate=0.03,
+            min_child_samples=45,
+            subsample=0.75,
+            subsample_freq=1,
+            colsample_bytree=0.70,
+            reg_alpha=1.5,
+            reg_lambda=8.0,
+            class_weight="balanced",
+            random_state=random_state,
+            n_jobs=1,
+            verbose=-1,
+        )
     hgb = HistGradientBoostingClassifier(
         max_iter=80,
         max_depth=2,
@@ -694,27 +749,187 @@ def _build_ensemble_models(random_state: int = 42) -> tuple[Any, Any, Any]:
         steps=[
             ("imputer", SimpleImputer(strategy="median")),
             ("scaler", StandardScaler()),
-            ("clf", LogisticRegression(C=0.08, max_iter=500, random_state=random_state)),
+            ("clf", _make_logistic_regression(random_state=random_state, c_value=0.08)),
         ]
     )
-    return rf, hgb, lr
+    return rf, lgbm, hgb, lr
 
 
 def _predict_blend(
     rf: Any,
+    lgbm: Any,
     hgb: Any,
     lr: Any,
     X: np.ndarray,
     *,
-    rf_weight: float = 0.45,
-    hgb_weight: float = 0.25,
+    lgbm_weight: float = 0.35,
+    rf_weight: float = 0.30,
+    hgb_weight: float = 0.15,
 ) -> np.ndarray:
-    lr_weight = max(0.0, 1.0 - rf_weight - hgb_weight)
     p_rf = rf.predict_proba(X)[:, 1]
     p_hgb = hgb.predict_proba(X)[:, 1]
     p_lr = lr.predict_proba(X)[:, 1]
-    blended = rf_weight * p_rf + hgb_weight * p_hgb + lr_weight * p_lr
+    if lgbm is not None:
+        p_lgbm = lgbm.predict_proba(X)[:, 1]
+        lr_weight = max(0.0, 1.0 - lgbm_weight - rf_weight - hgb_weight)
+        blended = lgbm_weight * p_lgbm + rf_weight * p_rf + hgb_weight * p_hgb + lr_weight * p_lr
+    else:
+        total_w = max(rf_weight + hgb_weight + max(0.0, 1.0 - lgbm_weight - rf_weight - hgb_weight), 1e-9)
+        lr_base = max(0.0, 1.0 - lgbm_weight - rf_weight - hgb_weight)
+        blended = (rf_weight * p_rf + hgb_weight * p_hgb + lr_base * p_lr) / total_w
     return np.clip(blended, 0.05, 0.95)
+
+
+def _rolling_zscore(series: pd.Series, window: int = 60, min_periods: int = 20) -> pd.Series:
+    mean = series.rolling(window, min_periods=min_periods).mean()
+    std = series.rolling(window, min_periods=min_periods).std().replace(0.0, np.nan)
+    return ((series - mean) / std).replace([np.inf, -np.inf], np.nan).clip(-3.0, 3.0)
+
+
+def _normalize_date_index(frame: pd.DataFrame) -> pd.DataFrame:
+    df = normalize_ohlcv_frame(frame)
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_convert(KST).tz_localize(None)
+    df = df.copy()
+    df.index = idx.normalize()
+    return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def build_macro_regime_table(
+    market: str,
+    macro_frames: dict[str, pd.DataFrame] | None = None,
+    *,
+    fallback_frames: dict[str, pd.DataFrame] | None = None,
+) -> pd.DataFrame:
+    """Build strictly causal daily macro & cross-asset regime indicators for a market.
+
+    - US: SPY benchmark, QQQ-SPY growth spread, ^VIX 60d stress Z-score
+    - KRX: ^KS11 (KOSPI) benchmark, lagged SPY 20d return (1-bar shifted: zero lookahead),
+           USD/KRW (KRW=X) 20d FX-stress Z-score
+    - UPBIT: KRW-BTC benchmark, ETH-BTC rotation spread, BTC 20d realized vol Z-score
+    """
+    mkt = _normalize_market_key(market)
+    mf = macro_frames or {}
+
+    bench_df = mf.get("bench")
+    if bench_df is None and fallback_frames:
+        # Build equal-weighted proxy benchmark cleanly when offline/unit-testing
+        close_cols = []
+        for sym, raw_df in fallback_frames.items():
+            if raw_df is not None and len(raw_df) >= 30:
+                ndf = _normalize_date_index(raw_df)
+                s = ndf["close"].astype(float)
+                if len(s) > 0 and s.iloc[0] > 0:
+                    close_cols.append((s / s.iloc[0]).rename(sym))
+        if close_cols:
+            proxy_c = pd.concat(close_cols, axis=1).mean(axis=1).dropna()
+            bench_df = pd.DataFrame(
+                {"open": proxy_c, "high": proxy_c, "low": proxy_c, "close": proxy_c, "volume": 1.0},
+                index=proxy_c.index,
+            )
+
+    if bench_df is None or len(bench_df) < 25:
+        return pd.DataFrame(
+            columns=[
+                "bench_ret_1d",
+                "macro_bench_roc_20",
+                "macro_bench_ma20_ratio",
+                "macro_global_roc_20",
+                "macro_stress_z",
+            ]
+        )
+
+    b_df = _normalize_date_index(bench_df)
+    b_c = b_df["close"].astype(float)
+    b_ret1 = b_c.pct_change()
+    b_roc20 = b_c.pct_change(20)
+    b_ma20 = b_c.rolling(20, min_periods=10).mean().replace(0.0, np.nan)
+    b_ma20_ratio = (b_c / b_ma20) - 1.0
+
+    global_roc20 = pd.Series(0.0, index=b_df.index, dtype=float)
+    g_raw = mf.get("global")
+    if g_raw is not None and len(g_raw) >= 25:
+        g_df = _normalize_date_index(g_raw)
+        g_roc = g_df["close"].astype(float).pct_change(20)
+        if mkt == "KRX":
+            # Strictly lag US SPY by 1 trading bar when mapping onto KRX calendar dates
+            g_roc = g_roc.shift(1)
+            global_roc20 = g_roc.reindex(b_df.index, method="ffill").fillna(0.0)
+        else:
+            g_aligned = g_roc.reindex(b_df.index, method="ffill")
+            global_roc20 = (g_aligned - b_roc20).fillna(0.0)
+
+    stress_z = pd.Series(0.0, index=b_df.index, dtype=float)
+    s_raw = mf.get("stress")
+    if mkt == "UPBIT":
+        btc_vol20 = b_ret1.rolling(20, min_periods=10).std()
+        stress_z = _rolling_zscore(btc_vol20, window=60, min_periods=20).fillna(0.0)
+    elif s_raw is not None and len(s_raw) >= 25:
+        s_df = _normalize_date_index(s_raw)
+        s_c = s_df["close"].astype(float)
+        if mkt == "KRX":
+            # Rising USD/KRW 20d change = FX stress / foreign outflow headwind
+            fx_chg20 = s_c.pct_change(20)
+            stress_z = _rolling_zscore(fx_chg20, window=60, min_periods=20).reindex(b_df.index, method="ffill").fillna(0.0)
+        else:
+            # US ^VIX 60d stress Z-score
+            stress_z = _rolling_zscore(s_c, window=60, min_periods=20).reindex(b_df.index, method="ffill").fillna(0.0)
+
+    table = pd.DataFrame(
+        {
+            "bench_ret_1d": b_ret1,
+            "macro_bench_roc_20": b_roc20.clip(-0.8, 0.8),
+            "macro_bench_ma20_ratio": b_ma20_ratio.clip(-0.5, 0.5),
+            "macro_global_roc_20": global_roc20.clip(-0.8, 0.8),
+            "macro_stress_z": stress_z.clip(-3.0, 3.0),
+        },
+        index=b_df.index,
+    )
+    return table.replace([np.inf, -np.inf], np.nan)
+
+
+def _attach_macro_features_to_symbol(
+    raw_df: pd.DataFrame,
+    feats: pd.DataFrame,
+    macro_table: pd.DataFrame,
+) -> pd.DataFrame:
+    """Attach strictly causal macro/benchmark features aligned to a single symbol's dates."""
+    out = feats.copy()
+    if macro_table is None or macro_table.empty:
+        for col in (
+            "macro_bench_roc_20",
+            "macro_bench_ma20_ratio",
+            "macro_rel_strength_20",
+            "macro_beta_corr_20",
+            "macro_global_roc_20",
+            "macro_stress_z",
+        ):
+            out[col] = 0.0
+        return out
+
+    ndf = _normalize_date_index(raw_df)
+    aligned_dates = ndf.index
+    sym_ret_1d = ndf["close"].astype(float).pct_change()
+    m_aligned = macro_table.reindex(aligned_dates, method="ffill")
+
+    bench_roc_20 = m_aligned["macro_bench_roc_20"].to_numpy(dtype=float)
+    bench_ma20 = m_aligned["macro_bench_ma20_ratio"].to_numpy(dtype=float)
+    global_roc_20 = m_aligned["macro_global_roc_20"].to_numpy(dtype=float)
+    stress_z = m_aligned["macro_stress_z"].to_numpy(dtype=float)
+    bench_ret_s = pd.Series(m_aligned["bench_ret_1d"].to_numpy(dtype=float), index=aligned_dates)
+    beta_corr = sym_ret_1d.rolling(20, min_periods=10).corr(bench_ret_s).fillna(0.0).clip(-1.0, 1.0).to_numpy(dtype=float)
+
+    sym_roc_20 = out["roc_20"].to_numpy(dtype=float)
+    rel_strength = np.clip(sym_roc_20 - np.where(np.isfinite(bench_roc_20), bench_roc_20, 0.0), -0.8, 0.8)
+
+    out["macro_bench_roc_20"] = np.where(np.isfinite(bench_roc_20), bench_roc_20, 0.0)
+    out["macro_bench_ma20_ratio"] = np.where(np.isfinite(bench_ma20), bench_ma20, 0.0)
+    out["macro_rel_strength_20"] = np.where(np.isfinite(rel_strength), rel_strength, 0.0)
+    out["macro_beta_corr_20"] = np.where(np.isfinite(beta_corr), beta_corr, 0.0)
+    out["macro_global_roc_20"] = np.where(np.isfinite(global_roc_20), global_roc_20, 0.0)
+    out["macro_stress_z"] = np.where(np.isfinite(stress_z), stress_z, 0.0)
+    return out
 
 
 def _compute_sample_uniqueness_weights(event_dates: pd.Series) -> np.ndarray:
@@ -751,18 +966,29 @@ def _compute_oos_feature_importance(
     X_oos: np.ndarray,
     y_oos: np.ndarray,
     rf_final: Any,
+    lgbm_final: Any,
     hgb_final: Any,
     lr_final: Any,
     *,
-    rf_weight: float = 0.45,
-    hgb_weight: float = 0.25,
+    lgbm_weight: float = 0.35,
+    rf_weight: float = 0.30,
+    hgb_weight: float = 0.15,
     random_state: int = 42,
 ) -> list[dict[str, Any]]:
     """Compute feature importance via permutation AUC drop + signed direction."""
     if len(y_oos) < 30 or len(np.unique(y_oos)) < 2:
         return []
     rng = np.random.default_rng(random_state)
-    base_probs = _predict_blend(rf_final, hgb_final, lr_final, X_oos, rf_weight=rf_weight, hgb_weight=hgb_weight)
+    base_probs = _predict_blend(
+        rf_final,
+        lgbm_final,
+        hgb_final,
+        lr_final,
+        X_oos,
+        lgbm_weight=lgbm_weight,
+        rf_weight=rf_weight,
+        hgb_weight=hgb_weight,
+    )
     base_auc = float(roc_auc_score(y_oos, base_probs))
     rows: list[dict[str, Any]] = []
     for col_i, feat_name in enumerate(ALL_MODEL_FEATURES):
@@ -773,7 +999,16 @@ def _compute_oos_feature_importance(
             perm_auc = float(
                 roc_auc_score(
                     y_oos,
-                    _predict_blend(rf_final, hgb_final, lr_final, X_perm, rf_weight=rf_weight, hgb_weight=hgb_weight),
+                    _predict_blend(
+                        rf_final,
+                        lgbm_final,
+                        hgb_final,
+                        lr_final,
+                        X_perm,
+                        lgbm_weight=lgbm_weight,
+                        rf_weight=rf_weight,
+                        hgb_weight=hgb_weight,
+                    ),
                 )
             )
             drops.append(max(0.0, base_auc - perm_auc))
@@ -809,10 +1044,16 @@ def train_panel_quant_ml_model(
     *,
     config: QuantMLConfig | None = None,
     save_dir: Path | None = DEFAULT_MODEL_DIR,
+    macro_frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
-    """Train & Purged-CV validate an institutional Qlib+AFML ensemble for one market."""
+    """Train & Purged-CV validate an institutional Qlib+LightGBM+Macro+AFML ensemble."""
     cfg = config or QuantMLConfig()
     mkt = _normalize_market_key(market)
+    macro_table = build_macro_regime_table(
+        mkt,
+        macro_frames=macro_frames,
+        fallback_frames=frames_by_symbol,
+    )
 
     panel_parts: list[pd.DataFrame] = []
     used_symbols: list[str] = []
@@ -822,6 +1063,7 @@ def train_panel_quant_ml_model(
             continue
         try:
             feats = extract_qlib_alpha_features(raw_df)
+            feats = _attach_macro_features_to_symbol(raw_df, feats, macro_table)
             labels = generate_triple_barrier_labels(
                 raw_df,
                 pt_atr_mult=cfg.pt_atr_mult,
@@ -849,7 +1091,7 @@ def train_panel_quant_ml_model(
     full_panel = pd.concat(panel_parts, ignore_index=True)
     full_panel = _add_panel_cross_sectional_features(full_panel)
 
-    # Save latest market cross-sectional reference distributions for live single-symbol inference
+    # Save latest market cross-sectional & macro reference snapshot for live inference
     recent_dates = sorted(full_panel["event_date"].unique())[-20:]
     recent_slice = full_panel[full_panel["event_date"].isin(recent_dates)]
     cs_reference = {
@@ -859,6 +1101,13 @@ def train_panel_quant_ml_model(
         "rsi2_sorted": np.sort(recent_slice["rsi2_norm"].dropna().to_numpy(dtype=float)).tolist(),
         "latest_mkt_breadth_ma20": float(recent_slice["mkt_breadth_ma20"].iloc[-1]) if not recent_slice.empty else 0.5,
         "latest_mkt_roc_20": float(recent_slice["mkt_roc_20"].iloc[-1]) if not recent_slice.empty else 0.0,
+    }
+    macro_reference = {
+        "macro_bench_roc_20": float(recent_slice["macro_bench_roc_20"].iloc[-1]) if not recent_slice.empty else 0.0,
+        "macro_bench_ma20_ratio": float(recent_slice["macro_bench_ma20_ratio"].iloc[-1]) if not recent_slice.empty else 0.0,
+        "macro_global_roc_20": float(recent_slice["macro_global_roc_20"].iloc[-1]) if not recent_slice.empty else 0.0,
+        "macro_stress_z": float(recent_slice["macro_stress_z"].iloc[-1]) if not recent_slice.empty else 0.0,
+        "macro_beta_corr_20": float(recent_slice["macro_beta_corr_20"].median()) if not recent_slice.empty else 0.5,
     }
 
     # AFML Ch. 3 Two-Stage Meta-Labeling: keep structured primary swing setups
@@ -904,13 +1153,22 @@ def train_panel_quant_ml_model(
         if len(np.unique(y_tr)) < 2 or len(np.unique(y_va)) < 2:
             continue
 
-        rf, hgb, lr = _build_ensemble_models(cfg.random_state + sp["fold"])
+        rf, lgbm, hgb, lr = _build_ensemble_models(cfg.random_state + sp["fold"])
         w_tr = w_all[tr_idx]
         rf.fit(X_all[tr_idx], y_tr, clf__sample_weight=w_tr)
+        if lgbm is not None:
+            lgbm.fit(X_all[tr_idx], y_tr, sample_weight=w_tr)
         hgb.fit(X_all[tr_idx], y_tr, sample_weight=w_tr)
         lr.fit(X_all[tr_idx], y_tr, clf__sample_weight=w_tr)
         va_probs = _predict_blend(
-            rf, hgb, lr, X_all[va_idx], rf_weight=cfg.rf_weight, hgb_weight=cfg.hgb_weight
+            rf,
+            lgbm,
+            hgb,
+            lr,
+            X_all[va_idx],
+            lgbm_weight=cfg.lgbm_weight,
+            rf_weight=cfg.rf_weight,
+            hgb_weight=cfg.hgb_weight,
         )
         oos_probs[va_idx] = va_probs
 
@@ -969,8 +1227,10 @@ def train_panel_quant_ml_model(
     base_expectancy = round(float(r_oos.mean()) * 100.0, 2)
 
     # Fit final production ensemble on full clean panel with AFML Ch. 4 sample weights
-    rf_final, hgb_final, lr_final = _build_ensemble_models(cfg.random_state)
+    rf_final, lgbm_final, hgb_final, lr_final = _build_ensemble_models(cfg.random_state)
     rf_final.fit(X_all, y_all, clf__sample_weight=w_all)
+    if lgbm_final is not None:
+        lgbm_final.fit(X_all, y_all, sample_weight=w_all)
     hgb_final.fit(X_all, y_all, sample_weight=w_all)
     lr_final.fit(X_all, y_all, clf__sample_weight=w_all)
 
@@ -984,8 +1244,10 @@ def train_panel_quant_ml_model(
         X_all[oos_mask],
         y_oos,
         rf_final,
+        lgbm_final,
         hgb_final,
         lr_final,
+        lgbm_weight=cfg.lgbm_weight,
         rf_weight=cfg.rf_weight,
         hgb_weight=cfg.hgb_weight,
         random_state=cfg.random_state,
@@ -996,7 +1258,9 @@ def train_panel_quant_ml_model(
 
     report: dict[str, Any] = {
         "market": mkt,
-        "engine_version": "quant-ml-afml-qlib-v2",
+        "engine_version": "quant-ml-afml-qlib-lgbm-v3" if lgbm_final is not None else "quant-ml-afml-qlib-v3",
+        "lgbm_enabled": bool(lgbm_final is not None),
+        "feature_count": len(ALL_MODEL_FEATURES),
         "trained_at": trained_at,
         "symbols_count": len(used_symbols),
         "symbols": used_symbols,
@@ -1031,8 +1295,10 @@ def train_panel_quant_ml_model(
             "market": mkt,
             "feature_names": list(ALL_MODEL_FEATURES),
             "rf": rf_final,
+            "lgbm": lgbm_final,
             "hgb": hgb_final,
             "lr": lr_final,
+            "lgbm_weight": cfg.lgbm_weight,
             "rf_weight": cfg.rf_weight,
             "hgb_weight": cfg.hgb_weight,
             "threshold": float(cand_thresh),
@@ -1040,6 +1306,7 @@ def train_panel_quant_ml_model(
             "feat_stds": feat_stds,
             "feat_medians": feat_medians,
             "cs_reference": cs_reference,
+            "macro_reference": macro_reference,
             "report": report,
         }
         model_path = save_dir / f"model_{mkt}.joblib"
@@ -1186,6 +1453,60 @@ def fetch_training_universe_ohlcv(
     return frames
 
 
+def fetch_macro_frames(
+    market: str,
+    *,
+    period: str = "5y",
+    existing_frames: dict[str, pd.DataFrame] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Download market-specific macro & cross-asset regime benchmarks."""
+    mkt = _normalize_market_key(market)
+    existing = existing_frames or {}
+    out: dict[str, pd.DataFrame] = {}
+
+    if mkt == "UPBIT":
+        if "KRW-BTC" in existing:
+            out["bench"] = existing["KRW-BTC"]
+        else:
+            df = _fetch_upbit_daily_extended("KRW-BTC", target_bars=580)
+            if df is not None:
+                out["bench"] = df
+        if "KRW-ETH" in existing:
+            out["global"] = existing["KRW-ETH"]
+        else:
+            df = _fetch_upbit_daily_extended("KRW-ETH", target_bars=580)
+            if df is not None:
+                out["global"] = df
+        if "bench" in out:
+            out["stress"] = out["bench"]
+        return out
+
+    spec = (
+        {"bench": "SPY", "global": "QQQ", "stress": "^VIX"}
+        if mkt == "US"
+        else {"bench": "^KS11", "global": "SPY", "stress": "KRW=X"}
+    )
+    for role, sym in spec.items():
+        if sym in existing:
+            out[role] = existing[sym]
+            continue
+        df = _fetch_yahoo_chart_requests(sym, period=period)
+        if df is not None and len(df) >= 40:
+            out[role] = df
+    return out
+
+
+@lru_cache(maxsize=6)
+def _cached_live_macro_table(market: str, ttl_bucket: int) -> pd.DataFrame:
+    del ttl_bucket
+    try:
+        mframes = fetch_macro_frames(market, period="6mo")
+        return build_macro_regime_table(market, macro_frames=mframes)
+    except Exception as exc:
+        LOGGER.debug("실시간 거시 피처 조회 생략(%s): %s", market, exc)
+        return pd.DataFrame()
+
+
 def train_market_model_live(
     market: str,
     *,
@@ -1193,10 +1514,17 @@ def train_market_model_live(
     period: str = "5y",
     save_dir: Path = DEFAULT_MODEL_DIR,
 ) -> dict[str, Any]:
-    """End-to-end live download -> Qlib features -> Triple-Barrier -> Purged CV -> Save."""
+    """End-to-end live download -> Qlib+Macro features -> Triple-Barrier -> Purged CV -> Save."""
     mkt = _normalize_market_key(market)
     frames = fetch_training_universe_ohlcv(mkt, period=period)
-    return train_panel_quant_ml_model(mkt, frames, config=config, save_dir=save_dir)
+    macro_frames = fetch_macro_frames(mkt, period=period, existing_frames=frames)
+    return train_panel_quant_ml_model(
+        mkt,
+        frames,
+        config=config,
+        save_dir=save_dir,
+        macro_frames=macro_frames,
+    )
 
 
 @lru_cache(maxsize=8)
@@ -1281,6 +1609,7 @@ def predict_symbol_ml(
     feats = extract_qlib_alpha_features(df)
     last_row = feats.iloc[-1].to_dict()
     cs_ref = artifact.get("cs_reference") or {}
+    macro_ref = artifact.get("macro_reference") or {}
 
     def _pct_rank(val: float, sorted_ref: list[float], invert: bool = False) -> float:
         if not np.isfinite(val) or not sorted_ref:
@@ -1297,6 +1626,35 @@ def predict_symbol_ml(
     last_row["mkt_breadth_ma20"] = float(cs_ref.get("latest_mkt_breadth_ma20", 0.5))
     last_row["mkt_roc_20"] = float(cs_ref.get("latest_mkt_roc_20", 0.0))
 
+    # Attach live or saved macro regime indicators when the model uses macro features
+    if any(str(fn).startswith("macro_") for fn in artifact["feature_names"]):
+        live_macro = pd.DataFrame()
+        if Path(model_dir).resolve() == DEFAULT_MODEL_DIR.resolve():
+            ttl_bucket = int(time.time() // 900)
+            live_macro = _cached_live_macro_table(mkt, ttl_bucket)
+        if not live_macro.empty:
+            m_attached = _attach_macro_features_to_symbol(df, feats, live_macro)
+            for mcol in (
+                "macro_bench_roc_20",
+                "macro_bench_ma20_ratio",
+                "macro_rel_strength_20",
+                "macro_beta_corr_20",
+                "macro_global_roc_20",
+                "macro_stress_z",
+            ):
+                last_row[mcol] = float(m_attached[mcol].iloc[-1])
+        else:
+            b_roc = float(macro_ref.get("macro_bench_roc_20", 0.0))
+            s_roc = float(last_row.get("roc_20", 0.0))
+            if not np.isfinite(s_roc):
+                s_roc = 0.0
+            last_row["macro_bench_roc_20"] = b_roc
+            last_row["macro_bench_ma20_ratio"] = float(macro_ref.get("macro_bench_ma20_ratio", 0.0))
+            last_row["macro_rel_strength_20"] = float(np.clip(s_roc - b_roc, -0.8, 0.8))
+            last_row["macro_beta_corr_20"] = float(macro_ref.get("macro_beta_corr_20", 0.5))
+            last_row["macro_global_roc_20"] = float(macro_ref.get("macro_global_roc_20", 0.0))
+            last_row["macro_stress_z"] = float(macro_ref.get("macro_stress_z", 0.0))
+
     last_vec = np.array([float(last_row.get(fname, np.nan)) for fname in artifact["feature_names"]], dtype=float)
     medians = np.asarray(artifact["feat_medians"], dtype=float)
     means = np.asarray(artifact["feat_means"], dtype=float)
@@ -1308,11 +1666,13 @@ def predict_symbol_ml(
         win_prob = float(
             _predict_blend(
                 artifact["rf"],
+                artifact.get("lgbm"),
                 artifact["hgb"],
                 artifact["lr"],
                 X_row,
-                rf_weight=float(artifact.get("rf_weight", 0.45)),
-                hgb_weight=float(artifact.get("hgb_weight", 0.25)),
+                lgbm_weight=float(artifact.get("lgbm_weight", 0.35)),
+                rf_weight=float(artifact.get("rf_weight", 0.30 if artifact.get("lgbm") is not None else 0.45)),
+                hgb_weight=float(artifact.get("hgb_weight", 0.15 if artifact.get("lgbm") is not None else 0.25)),
             )[0]
         )
     else:

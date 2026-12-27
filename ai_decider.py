@@ -14,6 +14,71 @@ import httpx
 
 LOGGER = logging.getLogger(__name__)
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEEP_GEMINI_MODEL = "gemini-3-flash-preview"
+GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+)
+
+
+def _gemini_generate_url(model: str, api_key: str) -> str:
+    """Build Gemini Developer API generateContent URL (supports both AIza* and AQ.* keys)."""
+    del api_key
+    base = os.getenv(
+        "GEMINI_API_BASE_URL",
+        "https://generativelanguage.googleapis.com/v1beta/models",
+    ).strip().rstrip("/")
+    return f"{base}/{model}:generateContent"
+
+
+def resolve_gemini_model(*, deep_analysis: bool = False) -> str:
+    """Resolve the active Gemini model (defaults to latest 2026 Flash / Pro tiers)."""
+    if deep_analysis:
+        return os.getenv("GEMINI_DEEP_MODEL", DEEP_GEMINI_MODEL).strip() or DEEP_GEMINI_MODEL
+    return os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+
+def _candidate_gemini_models(primary_model: str) -> list[str]:
+    candidates = [primary_model]
+    for fallback in GEMINI_FALLBACK_MODELS:
+        if fallback not in candidates:
+            candidates.append(fallback)
+    return candidates
+
+
+def _parse_agent_consensus(raw_agents: Any) -> list[dict[str, str]]:
+    """Normalize optional TradingAgents-style 3-role consensus (technical/risk/macro)."""
+    role_meta = (
+        ("technical", "기술적 분석 에이전트"),
+        ("risk", "리스크 관리 에이전트"),
+        ("macro", "거시·수급 에이전트"),
+    )
+    out: list[dict[str, str]] = []
+    if isinstance(raw_agents, dict):
+        for key, label in role_meta:
+            val = raw_agents.get(key)
+            if isinstance(val, dict):
+                verdict = str(val.get("verdict", "CAUTION")).strip().upper()
+                if verdict not in {"APPROVE", "CAUTION", "REJECT"}:
+                    verdict = "CAUTION"
+                note = str(val.get("note", "")).strip()
+                out.append({"role": label, "key": key, "verdict": verdict, "note": note or verdict})
+            elif isinstance(val, str) and val.strip():
+                out.append({"role": label, "key": key, "verdict": "CAUTION", "note": val.strip()})
+    elif isinstance(raw_agents, list):
+        for idx, item in enumerate(raw_agents[:3]):
+            if isinstance(item, dict):
+                verdict = str(item.get("verdict", "CAUTION")).strip().upper()
+                if verdict not in {"APPROVE", "CAUTION", "REJECT"}:
+                    verdict = "CAUTION"
+                role_lbl = str(item.get("role") or role_meta[idx][1])
+                note = str(item.get("note", "")).strip()
+                out.append({"role": role_lbl, "key": role_meta[idx][0], "verdict": verdict, "note": note or verdict})
+    return out
+
 
 @dataclass(frozen=True)
 class AIDecision:
@@ -51,7 +116,7 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
 
 async def should_execute(action: str, symbol: str, price: float | None) -> tuple[bool, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    primary_model = resolve_gemini_model()
 
     if not api_key:
         return False, "AI is enabled but GEMINI_API_KEY is not configured"
@@ -62,28 +127,43 @@ async def should_execute(action: str, symbol: str, price: float | None) -> tuple
         "Reject if any required information is missing or uncertain. "
         f"Signal action={action}; symbol={symbol}; current price={price or 'unknown'}."
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
+    last_exc: Exception | None = None
+    cand_models = _candidate_gemini_models(primary_model)
     async with httpx.AsyncClient(timeout=15.0) as client:
-        response = await client.post(
-            url,
-            headers={"x-goog-api-key": api_key},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0, "maxOutputTokens": 64},
-            },
-        )
-        response.raise_for_status()
-        candidates = response.json().get("candidates", [])
-        if not candidates:
-            return False, "Gemini returned no candidate"
-        parts = candidates[0].get("content", {}).get("parts", [])
-        content = " ".join(
-            part["text"] for part in parts if isinstance(part.get("text"), str)
-        ).strip().upper()
-        if content not in {"APPROVE", "REJECT"}:
-            return False, "Gemini returned an invalid decision"
-        return content == "APPROVE", f"Gemini returned {content}"
+        for idx, candidate_model in enumerate(cand_models):
+            url = _gemini_generate_url(candidate_model, api_key)
+            try:
+                response = await client.post(
+                    url,
+                    headers={"x-goog-api-key": api_key},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0, "maxOutputTokens": 64},
+                    },
+                )
+                status_code = getattr(response, "status_code", 200)
+                if status_code in {400, 404, 429, 503} and idx < len(cand_models) - 1:
+                    LOGGER.warning("Gemini 모델 %s 사용 불가(HTTP %s) — 폴백 시도", candidate_model, status_code)
+                    continue
+                response.raise_for_status()
+                candidates = response.json().get("candidates", [])
+                if not candidates:
+                    return False, "Gemini returned no candidate"
+                parts = candidates[0].get("content", {}).get("parts", [])
+                content = " ".join(
+                    part["text"] for part in parts if isinstance(part.get("text"), str)
+                ).strip().upper()
+                if content not in {"APPROVE", "REJECT"}:
+                    return False, "Gemini returned an invalid decision"
+                return content == "APPROVE", f"Gemini returned {content}"
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if idx == len(cand_models) - 1:
+                    raise
+    if last_exc is not None:
+        raise last_exc
+    return False, "Gemini returned no candidate"
 
 
 def evaluate_quant_ai_structured(
@@ -438,9 +518,10 @@ async def evaluate_trade_candidate(
     allow_local_fallback: bool = False,
     budget: float | None = None,
     model_dir: Any | None = None,
+    deep_analysis: bool = False,
 ) -> AIDecision:
-    """Ask Gemini (or built-in Quant-AI/ML fallback when requested) to score & approve/reject a trade."""
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    """Ask Gemini (with TradingAgents 3-role consensus & automatic model fallback) or Quant-ML."""
+    model = resolve_gemini_model(deep_analysis=deep_analysis)
     if not force and not is_ai_enabled():
         return AIDecision(
             approved=True,
@@ -491,88 +572,136 @@ async def evaluate_trade_candidate(
         kelly_d = d.get("kelly_sizing") or {}
         quant_ctx = (
             f"quant_ai={d['score']}/100, ml_win_prob={d.get('ml_win_prob_pct')}%, "
+            f"ml_oos_auc={d.get('ml_oos_auc')}, freqai_di={d.get('freqai_di')}, "
             f"sepa={sepa_d.get('passed')}/{sepa_d.get('total')}, half_kelly_weight={kelly_d.get('recommended_weight_pct')}%, "
             f"rsi14={d.get('rsi14')}, macd={d.get('macd_state')}, "
             f"supertrend={d.get('supertrend')}, swing_3d={d.get('swing_3d_score')}; {quant_ctx}"
         )
 
     prompt = (
-        "You are a strict quantitative risk-control filter for a short-term swing trading bot. "
-        "Evaluate the trade setup and respond ONLY with a valid JSON object matching: "
-        '{"decision":"APPROVE" or "REJECT","score":integer 0-100,"reason":"concise Korean reason under 45 chars"}. '
+        "You are a 3-agent quantitative investment committee (inspired by TradingAgents) reviewing a swing trade setup: "
+        "(1) technical: chart trend, RSI/MACD/SuperTrend/SEPA alignment; "
+        "(2) risk: risk/reward >= 1.2:1, ATR stop sanity, Half-Kelly sizing, FreqAI OOD anomaly; "
+        "(3) macro: market regime, cross-asset tailwind, investor flow. "
+        "Synthesize all 3 opinions as Portfolio Manager and respond ONLY with valid JSON: "
+        '{"decision":"APPROVE" or "REJECT","score":integer 0-100,"reason":"concise Korean summary under 45 chars",'
+        '"agents":{"technical":{"verdict":"APPROVE|CAUTION|REJECT","note":"short Korean under 28 chars"},'
+        '"risk":{"verdict":"APPROVE|CAUTION|REJECT","note":"short Korean under 28 chars"},'
+        '"macro":{"verdict":"APPROVE|CAUTION|REJECT","note":"short Korean under 28 chars"}}}. '
         "Reject if risk/reward is poor (<1.2:1), price/levels look invalid, or setup quality is weak. "
         f"market={market}; action={action}; symbol={symbol}; name={name}; "
         f"price={price}; stop={stop_price}; target={target_price}; risk_reward={rr_text}; "
         f"quant_score={tv_score}; context={quant_ctx}."
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
+    candidate_models = _candidate_gemini_models(model)
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            gen_cfg: dict[str, Any] = {
-                "temperature": 0.1,
-                "maxOutputTokens": 512,
-                "responseMimeType": "application/json",
-            }
-            if "2.5" in model:
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-            response = await client.post(
-                url,
-                headers={"x-goog-api-key": api_key},
-                json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
-            )
-            if getattr(response, "status_code", 200) == 400 and "thinkingConfig" in gen_cfg:
-                gen_cfg.pop("thinkingConfig", None)
-                response = await client.post(
-                    url,
-                    headers={"x-goog-api-key": api_key},
-                    json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
-                )
-            response.raise_for_status()
-            candidates = response.json().get("candidates", [])
-            if not candidates:
-                return AIDecision(False, 0, "Gemini 응답 후보 없음", model)
-            parts = candidates[0].get("content", {}).get("parts", [])
-            raw_text = " ".join(
-                part["text"] for part in parts if isinstance(part.get("text"), str)
-            ).strip()
-            parsed = _extract_json_object(raw_text)
-            decision_str = str(parsed.get("decision", "")).strip().upper()
-            score_val = int(round(float(parsed.get("score", 0))))
-            score_val = max(0, min(100, score_val))
-            reason_str = str(parsed.get("reason", "")).strip() or f"Gemini {decision_str}"
-            if decision_str not in {"APPROVE", "REJECT"}:
-                return AIDecision(False, 0, "Gemini 판단 형식 오류(안전 거절)", model)
-            approved = decision_str == "APPROVE" and score_val >= min_score
-            if decision_str == "APPROVE" and score_val < min_score:
-                reason_str = f"점수 미달({score_val}<{min_score}): {reason_str}"
-            merged_details = dict(quant_decision.details) if (quant_decision and quant_decision.details) else {}
-            merged_details.update(
+        used_model = model
+        response = None
+        async with httpx.AsyncClient(timeout=18.0) as client:
+            for idx, cand_model in enumerate(candidate_models):
+                used_model = cand_model
+                url = _gemini_generate_url(cand_model, api_key)
+                gen_cfg: dict[str, Any] = {
+                    "temperature": 0.1,
+                    "maxOutputTokens": 768,
+                    "responseMimeType": "application/json",
+                }
+                if "2.5" in cand_model:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                elif cand_model in {"gemini-3-flash-preview", "gemini-3.8-flash"}:
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+                try:
+                    resp = await client.post(
+                        url,
+                        headers={"x-goog-api-key": api_key},
+                        json={"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
+                    )
+                except httpx.HTTPError as http_exc:
+                    if idx < len(candidate_models) - 1:
+                        LOGGER.warning("Gemini 모델 %s 통신 지연/오류(%s) — 다음 모델로 폴백합니다.", cand_model, type(http_exc).__name__)
+                        continue
+                    raise
+                status_code = getattr(resp, "status_code", 200)
+                if status_code == 400 and "thinkingConfig" in gen_cfg:
+                    gen_cfg.pop("thinkingConfig", None)
+                    resp = await client.post(
+                        url,
+                        headers={"x-goog-api-key": api_key},
+                        json={"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
+                    )
+                    status_code = getattr(resp, "status_code", 200)
+                if status_code in {400, 404, 429, 503} and idx < len(candidate_models) - 1:
+                    LOGGER.warning("Gemini 모델 %s 응답 HTTP %s — 다음 모델로 폴백합니다.", cand_model, status_code)
+                    continue
+                response = resp
+                break
+
+        if response is None:
+            return AIDecision(False, 0, "Gemini 응답 없음", used_model)
+        response.raise_for_status()
+        candidates = response.json().get("candidates", [])
+        if not candidates:
+            return AIDecision(False, 0, "Gemini 응답 후보 없음", used_model)
+        parts = candidates[0].get("content", {}).get("parts", [])
+        raw_text = " ".join(
+            part["text"] for part in parts if isinstance(part.get("text"), str)
+        ).strip()
+        parsed = _extract_json_object(raw_text)
+        decision_str = str(parsed.get("decision", "")).strip().upper()
+        score_val = int(round(float(parsed.get("score", 0))))
+        score_val = max(0, min(100, score_val))
+        reason_str = str(parsed.get("reason", "")).strip() or f"Gemini {decision_str}"
+        if decision_str not in {"APPROVE", "REJECT"}:
+            return AIDecision(False, 0, "Gemini 판단 형식 오류(안전 거절)", used_model)
+        approved = decision_str == "APPROVE" and score_val >= min_score
+        if decision_str == "APPROVE" and score_val < min_score:
+            reason_str = f"점수 미달({score_val}<{min_score}): {reason_str}"
+        agent_consensus = _parse_agent_consensus(parsed.get("agents"))
+        merged_details = dict(quant_decision.details) if (quant_decision and quant_decision.details) else {}
+        if agent_consensus:
+            merged_details["agent_consensus"] = agent_consensus
+            approve_cnt = sum(1 for a in agent_consensus if a["verdict"] == "APPROVE")
+            reject_cnt = sum(1 for a in agent_consensus if a["verdict"] == "REJECT")
+            cons_status = "✅ 통과" if approve_cnt >= 2 and reject_cnt == 0 else ("⛔ 거절" if reject_cnt >= 2 else "⚠️ 주의")
+            cons_summary = " / ".join(f"{a['role'].split()[0]}:{a['verdict']}" for a in agent_consensus)
+            chk = list(merged_details.get("checklist") or [])
+            chk.append(
                 {
-                    "engine": f"{model} (Gemini LLM + 실시간 퀀트)",
-                    "decision": "APPROVE" if approved else "REJECT",
-                    "score": score_val,
-                    "summary": reason_str,
+                    "item": f"멀티에이전트 합의 ({used_model})",
+                    "status": cons_status,
+                    "points": f"{approve_cnt}/{len(agent_consensus)} 찬성",
+                    "detail": cons_summary,
                 }
             )
-            return AIDecision(
-                approved=approved,
-                score=score_val,
-                reason=reason_str,
-                model=model,
-                skipped=False,
-                details=merged_details,
-            )
+            merged_details["checklist"] = chk
+        merged_details.update(
+            {
+                "engine": f"{used_model} (TradingAgents 3역할 합의 + 퀀트 ML)",
+                "gemini_model": used_model,
+                "decision": "APPROVE" if approved else "REJECT",
+                "score": score_val,
+                "summary": reason_str,
+            }
+        )
+        return AIDecision(
+            approved=approved,
+            score=score_val,
+            reason=reason_str,
+            model=used_model,
+            skipped=False,
+            details=merged_details,
+        )
     except Exception as exc:
         LOGGER.warning("Gemini 매매 후보 심사 실패(%s): %s", symbol, exc)
         if allow_local_fallback and quant_decision is not None:
             fallback_details = dict(quant_decision.details or {})
-            fallback_details["gemini_note"] = f"Gemini 호출 오류({type(exc).__name__})로 자체 퀀트 AI로 대체 심사"
+            fallback_details["gemini_note"] = f"Gemini({model}) 호출 오류({type(exc).__name__})로 자체 퀀트 AI로 대체 심사"
             return AIDecision(
                 approved=quant_decision.approved,
                 score=quant_decision.score,
                 reason=f"{quant_decision.reason} (자체 퀀트 AI 대체)",
-                model="quant-ai-v2",
+                model=quant_decision.model,
                 skipped=False,
                 details=fallback_details,
             )

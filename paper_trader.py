@@ -200,6 +200,7 @@ def update_account(
     broker_executor: Any | None = None,
     enable_signal_exit: bool = False,
     held_frames: dict[str, pd.DataFrame] | None = None,
+    candidate_frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Apply one close's exits, entries, and equity snapshot exactly once."""
     if isinstance(trade_date, datetime):
@@ -327,6 +328,11 @@ def update_account(
                 }
                 if ai_evaluator is None:
                     ai_kwargs["allow_local_fallback"] = True
+                    cand_ohlcv = (candidate_frames or {}).get(ticker)
+                    if cand_ohlcv is None and held_frames:
+                        cand_ohlcv = held_frames.get(ticker)
+                    if cand_ohlcv is not None:
+                        ai_kwargs["ohlcv"] = cand_ohlcv
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
                 if not ai_check.skipped:
                     account.setdefault("ai_decisions", []).append(
@@ -414,12 +420,94 @@ def update_account(
         return account
 
 
+class _KRPublicFallbackAPI:
+    """Public Yahoo/Naver OHLCV adapter used automatically if KRX login fails."""
+
+    def __init__(self, fetcher: Any | None = None) -> None:
+        self._fetcher = fetcher
+        self.frames: dict[str, pd.DataFrame] = {}
+
+    def _load_frame(self, ticker: str) -> pd.DataFrame:
+        code = str(ticker).zfill(6)
+        if code in self.frames:
+            return self.frames[code]
+        fetch_fn = self._fetcher
+        if fetch_fn is None:
+            from live_market_tracker import fetch_live_ohlcv
+
+            fetch_fn = fetch_live_ohlcv
+        last_exc: Exception | None = None
+        for suffix in (".KS", ".KQ"):
+            try:
+                frame = fetch_fn(f"{code}{suffix}", "일봉")
+                if frame is not None and not frame.empty:
+                    self.frames[code] = frame
+                    return frame
+            except Exception as exc:
+                last_exc = exc
+        raise RuntimeError(f"{code} 공용 일봉 데이터를 찾지 못했습니다: {last_exc}")
+
+    def latest_trade_date(self) -> str:
+        frame = self._load_frame("005930")
+        idx = pd.DatetimeIndex(frame.index)
+        return idx[-1].strftime("%Y%m%d")
+
+    def get_market_ohlcv(self, start_day: str, end_day: str, ticker: str) -> pd.DataFrame:
+        del start_day
+        frame = self._load_frame(ticker)
+        df = frame.copy()
+        idx = pd.DatetimeIndex(df.index)
+        if idx.tz is not None:
+            idx = idx.tz_convert(ZoneInfo("Asia/Seoul")).tz_localize(None)
+        df.index = idx.normalize()
+        target_ts = pd.Timestamp(datetime.strptime(end_day, "%Y%m%d"))
+        eligible = df[df.index <= target_ts]
+        if eligible.empty:
+            eligible = df.tail(1)
+        row = eligible.iloc[[-1]]
+        return pd.DataFrame(
+            {
+                "시가": row["open"].to_numpy(dtype=float),
+                "고가": row["high"].to_numpy(dtype=float),
+                "저가": row["low"].to_numpy(dtype=float),
+                "종가": row["close"].to_numpy(dtype=float),
+            },
+            index=row.index,
+        )
+
+
+def _adapt_fast_candidates_for_paper_bot(fast_df: pd.DataFrame) -> pd.DataFrame:
+    """Adapt kr_fast_scanner output columns into paper_trader.update_account() schema."""
+    if fast_df is None or fast_df.empty:
+        return pd.DataFrame()
+    df = fast_df.copy()
+    rename_map = {
+        "추천손절": "추천손절(-2ATR)",
+        "3일목표가": "1차익절(+3ATR)",
+        "3일 외인(억)": "외인(억)",
+        "3일 기관(억)": "기관(억)",
+    }
+    for src, dst in rename_map.items():
+        if src in df.columns and dst not in df.columns:
+            df[dst] = df[src]
+    if "RSI14" not in df.columns:
+        df["RSI14"] = df["RSI(2)"] if "RSI(2)" in df.columns else 50.0
+    if "외인(억)" not in df.columns:
+        df["외인(억)"] = 0.0
+    if "기관(억)" not in df.columns:
+        df["기관(억)"] = 0.0
+    return df
+
+
 def run_daily_update(
     trade_date: str | None = None,
     data_path: str | Path = DEFAULT_DATA_PATH,
     strategy_mode: str = "swing_3d",
 ) -> dict[str, Any]:
-    """Load local KRX credentials, scan candidates, and apply the daily update."""
+    """Load local KRX credentials, scan candidates, and apply the daily update.
+
+    Automatically falls back to public Yahoo/Naver fast 3-day scanner if KRX login fails.
+    """
     from dataclasses import replace
     from dotenv import load_dotenv
 
@@ -430,11 +518,30 @@ def run_daily_update(
         get_recent_business_day,
         run_scanner,
     )
+    from live_executor import execute_signal_order
+    from live_market_tracker import fetch_live_ohlcv
 
-    load_dotenv(Path(__file__).with_name(".env"), override=True)
-    _require_krx_credentials()
-    api = _get_stock_api()
-    effective_date = trade_date or get_recent_business_day(api)
+    load_dotenv(Path(__file__).with_name(".env"), override=False)
+
+    api: Any = None
+    effective_date: str | None = None
+    candidates = pd.DataFrame()
+    use_public_fallback = False
+
+    try:
+        _require_krx_credentials()
+        api = _get_stock_api()
+        effective_date = trade_date or get_recent_business_day(api)
+    except Exception as exc:
+        LOGGER.warning("KRX 로그인/세션 실패(%s) — 공용 실시간 스캐너(kr_fast_scanner) 폴백으로 전환합니다.", exc)
+        use_public_fallback = True
+
+    if use_public_fallback:
+        fallback_api = _KRPublicFallbackAPI()
+        api = fallback_api
+        effective_date = trade_date or fallback_api.latest_trade_date()
+
+    assert effective_date is not None
     parsed_date = datetime.strptime(effective_date, "%Y%m%d").date()
     if parsed_date <= START_DATE:
         LOGGER.info(
@@ -446,26 +553,60 @@ def run_daily_update(
     if account["last_updated_date"] == effective_date:
         LOGGER.info("가상계좌 %s 업데이트가 이미 완료되어 스캔을 생략합니다.", effective_date)
         return account
-    scan_cfg = replace(
-        ScannerConfig.from_environment(),
-        strategy_mode=strategy_mode,
-        request_delay_seconds=0.0,
-    )
-    candidates = run_scanner(
-        scan_cfg,
-        end_date=effective_date,
-        send_alert=False,
-    )
-    from live_executor import execute_signal_order
-    from live_market_tracker import fetch_live_ohlcv
+
+    if not use_public_fallback:
+        try:
+            scan_cfg = replace(
+                ScannerConfig.from_environment(),
+                strategy_mode=strategy_mode,
+                request_delay_seconds=0.0,
+            )
+            candidates = run_scanner(
+                scan_cfg,
+                end_date=effective_date,
+                send_alert=False,
+            )
+        except Exception as exc:
+            LOGGER.warning("KRX 스캐너 실행 실패(%s) — 공용 실시간 스캐너 폴백으로 전환합니다.", exc)
+            use_public_fallback = True
+            api = _KRPublicFallbackAPI()
+
+    if use_public_fallback:
+        from kr_fast_scanner import KRFast3DayConfig, run_kr_fast_3day_scanner
+
+        fast_df = run_kr_fast_3day_scanner(
+            KRFast3DayConfig(min_score=55, min_rvol=0.5)
+        )
+        candidates = _adapt_fast_candidates_for_paper_bot(fast_df)
 
     held_frames: dict[str, pd.DataFrame] = {}
     if strategy_mode in {"swing_3d", "tv_modern"}:
         for held_ticker in account.get("holdings", {}):
-            try:
-                held_frames[held_ticker] = fetch_live_ohlcv(f"{str(held_ticker).zfill(6)}.KS", "일봉")
-            except Exception:
+            code = str(held_ticker).zfill(6)
+            if isinstance(api, _KRPublicFallbackAPI) and code in api.frames:
+                held_frames[held_ticker] = api.frames[code]
                 continue
+            for suffix in (".KS", ".KQ"):
+                try:
+                    held_frames[held_ticker] = fetch_live_ohlcv(f"{code}{suffix}", "일봉")
+                    break
+                except Exception:
+                    continue
+
+    candidate_frames: dict[str, pd.DataFrame] = {}
+    if not candidates.empty and "티커" in candidates.columns:
+        for raw_t in list(candidates["티커"].astype(str).head(8)):
+            code = raw_t.zfill(6)
+            if isinstance(api, _KRPublicFallbackAPI) and code in api.frames:
+                candidate_frames[code] = api.frames[code]
+                continue
+            for suffix in (".KS", ".KQ"):
+                try:
+                    candidate_frames[code] = fetch_live_ohlcv(f"{code}{suffix}", "일봉")
+                    break
+                except Exception:
+                    continue
+
     return update_account(
         effective_date,
         candidates,
@@ -474,4 +615,5 @@ def run_daily_update(
         broker_executor=execute_signal_order,
         enable_signal_exit=(strategy_mode in {"swing_3d", "tv_modern"}),
         held_frames=held_frames,
+        candidate_frames=candidate_frames,
     )

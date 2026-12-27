@@ -274,3 +274,37 @@ def test_screeners_and_bots_expose_verified_sepa_ml_and_kelly(monkeypatch, tmp_p
         assert acct["holdings"]["NVDA"]["sepa_score"] == "7/8"
         assert acct["holdings"]["NVDA"]["ml_win_prob"] == 56.5
 
+
+def test_macro_regime_table_krx_shifts_spy_and_42_features_train_cleanly(tmp_path):
+    import warnings
+    from quant_ml_engine import ALL_MODEL_FEATURES, build_macro_regime_table
+
+    assert len(ALL_MODEL_FEATURES) == 42
+
+    bench = _make_synthetic_ohlcv(seed=201, n=220, drift=0.0005, vol=0.012)
+    spy = _make_synthetic_ohlcv(seed=202, n=220, drift=0.0008, vol=0.011)
+    fx = _make_synthetic_ohlcv(seed=203, n=220, drift=0.0001, vol=0.005)
+    tbl1 = build_macro_regime_table("KRX", {"bench": bench, "global": spy, "stress": fx})
+    assert {"macro_bench_roc_20", "macro_bench_ma20_ratio", "macro_global_roc_20", "macro_stress_z"}.issubset(tbl1.columns)
+
+    # Causality check: changing SPY on the very last bar must NOT alter KRX macro_global_roc_20 on the last bar (1-bar shifted!)
+    spy_bumped = spy.copy()
+    spy_bumped.iloc[-1, spy_bumped.columns.get_loc("close")] *= 5.0
+    tbl2 = build_macro_regime_table("KRX", {"bench": bench, "global": spy_bumped, "stress": fx})
+    assert tbl1["macro_global_roc_20"].iloc[-1] == tbl2["macro_global_roc_20"].iloc[-1]
+
+    frames = {f"KR{i}": _make_synthetic_ohlcv(seed=300 + i, n=240, drift=0.0007) for i in range(5)}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", FutureWarning)
+        rep = train_panel_quant_ml_model(
+            "KRX",
+            frames,
+            config=QuantMLConfig(n_folds=3, max_holding_bars=5),
+            save_dir=tmp_path,
+            macro_frames={"bench": bench, "global": spy, "stress": fx},
+        )
+    lr_c_warnings = [w for w in caught if "'C' was deprecated" in str(w.message)]
+    assert not lr_c_warnings
+    assert rep["feature_count"] == 42
+    assert "v3" in rep["engine_version"]
+

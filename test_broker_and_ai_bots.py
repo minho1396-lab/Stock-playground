@@ -265,3 +265,115 @@ def test_kis_live_paper_vts_order_calls_official_endpoints():
     assert res.dry_run is False
     assert res.order_id == "00012345"
     assert calls[1][1]["tr_id"] == "VTTC0802U"
+
+
+def test_gemini_latest_models_vertex_express_routing_fallback_and_multi_agent(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_DEEP_MODEL", raising=False)
+    assert ai_decider.resolve_gemini_model() == "gemini-3.5-flash-lite"
+    assert ai_decider.resolve_gemini_model(deep_analysis=True) == "gemini-3-flash-preview"
+
+    # Both AQ.* and AIza* keys route cleanly to Gemini Developer API (configurable via GEMINI_API_BASE_URL)
+    assert "generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent" in ai_decider._gemini_generate_url(
+        "gemini-3.5-flash-lite", "AQ.example-key"
+    )
+    assert "generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent" in ai_decider._gemini_generate_url(
+        "gemini-3.5-flash-lite", "AIzaExampleKey"
+    )
+
+    # First model returns 404 -> falls back automatically to gemini-3-flash-preview and parses 3-role consensus
+    seen_urls: list[str] = []
+
+    class _FallbackResp:
+        def __init__(self, status_code: int, text: str = ""):
+            self.status_code = status_code
+            self._text = text
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": self._text}]}}]}
+
+    class _FallbackClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, url, headers, json):
+            seen_urls.append(url)
+            if "gemini-3.5-flash-lite" in url:
+                return _FallbackResp(404)
+            return _FallbackResp(
+                200,
+                '{"decision":"APPROVE","score":86,"reason":"3역할 합의 통과",'
+                '"agents":{"technical":{"verdict":"APPROVE","note":"추세 정배열"},'
+                '"risk":{"verdict":"APPROVE","note":"손익비 2.1 양호"},'
+                '"macro":{"verdict":"CAUTION","note":"환율 경계"}}}',
+            )
+
+    monkeypatch.setenv("AI_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.test-express-key")
+    monkeypatch.setattr(ai_decider.httpx, "AsyncClient", lambda **kwargs: _FallbackClient())
+
+    dec = asyncio.run(
+        ai_decider.evaluate_trade_candidate(
+            market="US",
+            action="BUY",
+            symbol="NVDA",
+            name="엔비디아",
+            price=140.0,
+            stop_price=133.0,
+            target_price=155.0,
+        )
+    )
+    assert dec.approved is True
+    assert dec.model == "gemini-3-flash-preview"
+    assert len(seen_urls) == 2
+    assert "generativelanguage.googleapis.com" in seen_urls[0]
+    assert dec.details is not None
+    assert len(dec.details["agent_consensus"]) == 3
+    assert dec.details["agent_consensus"][0]["verdict"] == "APPROVE"
+
+
+def test_kr_public_fallback_api_and_fast_candidate_adapter():
+    import numpy as np
+    from paper_trader import _KRPublicFallbackAPI, _adapt_fast_candidates_for_paper_bot
+
+    dates = pd.bdate_range("2026-12-10", periods=10)
+    sample = pd.DataFrame(
+        {
+            "open": np.linspace(70000, 79000, 10),
+            "high": np.linspace(71000, 80000, 10),
+            "low": np.linspace(69000, 78000, 10),
+            "close": np.linspace(70500, 79500, 10),
+            "volume": np.full(10, 1_000_000.0),
+        },
+        index=dates,
+    )
+    api = _KRPublicFallbackAPI(fetcher=lambda sym, tf: sample)
+    assert api.latest_trade_date() == dates[-1].strftime("%Y%m%d")
+    day_df = api.get_market_ohlcv("20261215", "20261215", "005930")
+    assert list(day_df.columns) == ["시가", "고가", "저가", "종가"]
+    assert float(day_df["종가"].iloc[-1]) > 0
+
+    adapted = _adapt_fast_candidates_for_paper_bot(
+        pd.DataFrame(
+            [
+                {
+                    "티커": "005930",
+                    "종목명": "삼성전자",
+                    "현재가": 79500,
+                    "추천손절": 75000,
+                    "3일목표가": 86000,
+                    "3일 외인(억)": 150.0,
+                    "3일 기관(억)": 90.0,
+                    "RSI(2)": 22.5,
+                }
+            ]
+        )
+    )
+    assert {"추천손절(-2ATR)", "1차익절(+3ATR)", "외인(억)", "기관(억)", "RSI14"}.issubset(adapted.columns)

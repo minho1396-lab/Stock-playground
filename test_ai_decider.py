@@ -30,7 +30,8 @@ class FakeAsyncClient:
         return None
 
     async def post(self, url, headers, json):
-        assert url.endswith("/models/gemini-2.5-flash:generateContent")
+        expected_model = self.kwargs.get("expected_model", "gemini-3.5-flash-lite")
+        assert url.endswith(f"/models/{expected_model}:generateContent")
         assert headers["x-goog-api-key"] == "test-key"
         assert json["contents"][0]["parts"][0]["text"]
         return self.response
@@ -42,7 +43,9 @@ def test_gemini_approval(monkeypatch):
     monkeypatch.setattr(
         ai_decider.httpx,
         "AsyncClient",
-        lambda **kwargs: FakeAsyncClient(FakeResponse("APPROVE"), **kwargs),
+        lambda **kwargs: FakeAsyncClient(
+            FakeResponse("APPROVE"), expected_model="gemini-2.5-flash", **kwargs
+        ),
     )
 
     approved, reason = asyncio.run(
@@ -55,10 +58,13 @@ def test_gemini_approval(monkeypatch):
 
 def test_unexpected_gemini_response_fails_closed(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.setattr(
         ai_decider.httpx,
         "AsyncClient",
-        lambda **kwargs: FakeAsyncClient(FakeResponse("Maybe"), **kwargs),
+        lambda **kwargs: FakeAsyncClient(
+            FakeResponse("Maybe"), expected_model="gemini-3.5-flash-lite", **kwargs
+        ),
     )
 
     approved, reason = asyncio.run(
