@@ -211,3 +211,60 @@ def test_build_bot_holdings_watchlist_maps_all_three_bots():
     assert wl["🪙 코인"][0]["tv"] == "UPBIT:PIEVERSEKRW"
     assert wl["🪙 코인"][0]["data"] == "KRW-PIEVERSE"
     assert wl["🪙 코인"][0]["is_holding"] is True
+
+
+def test_security_headers_and_disabled_api_docs():
+    docs_resp = client.get("/docs")
+    assert docs_resp.status_code == 404
+    openapi_resp = client.get("/openapi.json")
+    assert openapi_resp.status_code == 404
+    assert docs_resp.headers.get("x-content-type-options") == "nosniff"
+    assert docs_resp.headers.get("x-frame-options") == "DENY"
+    assert docs_resp.headers.get("referrer-policy") == "no-referrer"
+    assert docs_resp.headers.get("cache-control") == "no-store"
+
+
+def test_webhook_respects_kill_switch(monkeypatch):
+    monkeypatch.setenv("TRADING_KILL_SWITCH", "true")
+    response = client.post(
+        "/webhook/tradingview",
+        json={
+            "secret": "test-secret-for-webhook-tests-123456789",
+            "action": "BUY",
+            "symbol": "TSLA",
+            "price": 250,
+            "event_id": "kill-switch-test-1",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["accepted"] is False
+    assert "Kill switch" in response.json()["reason"]
+
+
+def test_error_sanitizer_and_security_posture():
+    from pathlib import Path
+    from app import _constant_time_equals, _evaluate_security_posture, _sanitize_error_message
+
+    assert _constant_time_equals("abc123", "abc123") is True
+    assert _constant_time_equals("abc123", "abc124") is False
+
+    raw = "HTTP 401 Bearer eyJhbGciOiJIUzI1NiJ9.abcdef with AQ.Ab8RN6JxdVfFTQDN054fQJnZ and appsecret=mySecret999"
+    cleaned = _sanitize_error_message(raw)
+    assert "eyJhbGci" not in cleaned
+    assert "AQ.Ab8RN6" not in cleaned
+    assert "mySecret999" not in cleaned
+    assert "[REDACTED_TOKEN]" in cleaned
+    assert "[REDACTED_GEMINI_KEY]" in cleaned
+
+    posture = _evaluate_security_posture()
+    assert len(posture) == 6
+    assert all({"보안 항목", "상태", "권장 조치"}.issubset(row.keys()) for row in posture)
+
+    cfg = (Path(__file__).with_name(".streamlit") / "config.toml").read_text(encoding="utf-8")
+    assert "enableXsrfProtection = true" in cfg
+    assert "showErrorDetails = false" in cfg
+
+    gi = Path(__file__).with_name(".gitignore").read_text(encoding="utf-8")
+    for sensitive in (".env", "data/us_paper.json", "data/upbit_realtime_status.json", "data/upbit_regime_cache.json"):
+        assert sensitive in gi
+

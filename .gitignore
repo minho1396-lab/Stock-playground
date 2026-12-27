@@ -7,10 +7,17 @@ __pycache__/
 *.pem
 data/minhobot_paper.json
 data/minhobot_paper.json.lock
+data/us_paper.json
+data/us_paper.json.lock
 data/upbit_paper.json
 data/upbit_paper.json.lock
+data/upbit_realtime_status.json
+data/upbit_realtime_status.json.lock
+data/upbit_regime_cache.json
+data/upbit_regime_cache.json.lock
 data/broker_order_ledger.json
 data/broker_order_ledger.json.lock
 data/gemini_quota_ledger.json
 data/gemini_quota_ledger.json.lock
+data/*.tmp
 data/quant_models/

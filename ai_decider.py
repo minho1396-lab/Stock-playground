@@ -1250,3 +1250,381 @@ def evaluate_trade_candidate_sync(**kwargs: Any) -> AIDecision:
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(lambda: asyncio.run(evaluate_trade_candidate(**kwargs))).result()
+
+
+# ---------------------------------------------------------------------------
+# Crypto Real-Time Scalping: Dual Gemini AI Filter Mode
+#   - "regime_cache" (default, speed-first): 15-30m background market regime cache (0ms entry delay)
+#   - "per_trade": per-entry Gemini final audit (1-1.5s before buy)
+# ---------------------------------------------------------------------------
+SCALP_AI_MODE_REGIME_CACHE = "regime_cache"
+SCALP_AI_MODE_PER_TRADE = "per_trade"
+VALID_SCALP_AI_MODES = frozenset({SCALP_AI_MODE_REGIME_CACHE, SCALP_AI_MODE_PER_TRADE})
+DEFAULT_REGIME_CACHE_PATH = Path(__file__).resolve().parent / "data" / "upbit_regime_cache.json"
+
+
+def resolve_scalp_ai_mode(override: str | None = None) -> str:
+    """Resolve crypto scalping AI filter mode ('regime_cache' default or 'per_trade')."""
+    raw = (override if override is not None else os.getenv("UPBIT_SCALP_AI_MODE", SCALP_AI_MODE_REGIME_CACHE)).strip().lower()
+    if raw in {"per_trade", "per-trade", "trade", "2", "strict"}:
+        return SCALP_AI_MODE_PER_TRADE
+    return SCALP_AI_MODE_REGIME_CACHE
+
+
+def resolve_regime_cache_minutes(override: int | None = None) -> int:
+    """Resolve background Gemini regime cache TTL in minutes (clamped 15..30m by default)."""
+    if override is not None:
+        return max(1, min(60, int(override)))
+    return max(15, min(30, _env_int("UPBIT_REGIME_CACHE_MINUTES", 20, minimum=15)))
+
+
+def _resolve_regime_cache_path(cache_path: str | Path | None = None) -> Path | None:
+    if cache_path is not None:
+        return Path(cache_path)
+    env_p = os.getenv("UPBIT_REGIME_CACHE_PATH", "").strip()
+    if env_p:
+        return Path(env_p)
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return None
+    return DEFAULT_REGIME_CACHE_PATH
+
+
+def load_cached_crypto_regime(
+    cache_path: str | Path | None = None,
+    *,
+    now_ts: float | None = None,
+    allow_expired: bool = False,
+) -> dict[str, Any] | None:
+    """Load persisted Upbit Gemini market regime verdict from disk."""
+    path = _resolve_regime_cache_path(cache_path)
+    if path is None or not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+    except (OSError, json.JSONDecodeError):
+        return None
+    now_epoch = time.time() if now_ts is None else float(now_ts)
+    expires_at = float(data.get("expires_at") or 0.0)
+    if not allow_expired and expires_at <= now_epoch:
+        return None
+    return data
+
+
+def _save_crypto_regime_cache(path: Path | None, payload: dict[str, Any]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            json.dump(payload, tf, ensure_ascii=False, indent=2)
+            tf.write("\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        LOGGER.debug("업비트 장세 캐시 저장 실패: %s", exc)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _local_crypto_regime_fallback(
+    *,
+    btc_change_15m_pct: float,
+    btc_rsi7: float,
+    btc_above_ema20: bool,
+    breadth_bullish_pct: float,
+    avg_spread_pct: float,
+    btc_regime_ok: bool,
+    note: str = "",
+) -> dict[str, Any]:
+    """Deterministic crypto market regime calculation when Gemini is skipped or unavailable."""
+    score = 55
+    if btc_regime_ok:
+        score += 12
+    else:
+        score -= 28
+    if btc_above_ema20:
+        score += 8
+    else:
+        score -= 8
+    if btc_change_15m_pct <= -1.8:
+        score -= 22
+    elif btc_change_15m_pct >= 0.4:
+        score += 8
+    if breadth_bullish_pct >= 55.0:
+        score += 10
+    elif breadth_bullish_pct <= 25.0:
+        score -= 12
+    if avg_spread_pct > 0.22:
+        score -= 8
+    if btc_rsi7 < 30.0:
+        score -= 10
+    score = max(0, min(100, int(round(score))))
+    approved = bool(btc_regime_ok and score >= 48 and btc_change_15m_pct > -2.0)
+    if not approved:
+        regime = "RISK_OFF"
+        reason = f"BTC 급락·약세 장세(점수 {score}) · 신규 매수 보류"
+    elif score >= 68:
+        regime = "BULL"
+        reason = f"BTC 상승·수급 양호(점수 {score}) · 스캘핑 매수 허용"
+    else:
+        regime = "NEUTRAL"
+        reason = f"중립·선별 장세(점수 {score}) · 스캘핑 매수 허용"
+    if note:
+        reason = f"{reason} ({note})"
+    return {
+        "approved": approved,
+        "regime": regime,
+        "score": score,
+        "reason": reason,
+        "model": "local-regime-v1",
+        "source": "local",
+    }
+
+
+async def evaluate_crypto_regime(
+    *,
+    btc_price: float,
+    btc_change_15m_pct: float = 0.0,
+    btc_rsi7: float = 50.0,
+    btc_above_ema20: bool = True,
+    breadth_bullish_pct: float = 50.0,
+    avg_spread_pct: float = 0.08,
+    btc_regime_ok: bool = True,
+    ttl_minutes: int | None = None,
+    force_refresh: bool = False,
+    cache_path: str | Path | None = None,
+    quota_ledger_path: str | Path | None = None,
+) -> AIDecision:
+    """Evaluate overall Upbit crypto scalping regime with Gemini once every 15-30m (cached on disk)."""
+    ttl_min = resolve_regime_cache_minutes(ttl_minutes)
+    c_path = _resolve_regime_cache_path(cache_path)
+    now_epoch = time.time()
+    now_iso = datetime.now(KST_TZ).isoformat(timespec="seconds")
+
+    if not force_refresh:
+        cached = load_cached_crypto_regime(c_path, now_ts=now_epoch)
+        if cached is not None:
+            return AIDecision(
+                approved=bool(cached.get("approved", True)),
+                score=int(cached.get("score", 60)),
+                reason=str(cached.get("reason") or "장세 캐시 재사용"),
+                model=str(cached.get("model") or resolve_gemini_model()),
+                skipped=False,
+                details={**cached, "cache_hit": True},
+            )
+
+    local_fb = _local_crypto_regime_fallback(
+        btc_change_15m_pct=btc_change_15m_pct,
+        btc_rsi7=btc_rsi7,
+        btc_above_ema20=btc_above_ema20,
+        breadth_bullish_pct=breadth_bullish_pct,
+        avg_spread_pct=avg_spread_pct,
+        btc_regime_ok=btc_regime_ok,
+    )
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = resolve_gemini_model(deep_analysis=False)
+    if not is_ai_enabled() or not api_key:
+        payload = {
+            **local_fb,
+            "updated_at": now_iso,
+            "expires_at": now_epoch + ttl_min * 60,
+            "ttl_minutes": ttl_min,
+            "btc_price": round(float(btc_price), 2),
+            "btc_change_15m_pct": round(float(btc_change_15m_pct), 3),
+            "breadth_bullish_pct": round(float(breadth_bullish_pct), 1),
+        }
+        _save_crypto_regime_cache(c_path, payload)
+        return AIDecision(
+            approved=payload["approved"],
+            score=payload["score"],
+            reason=payload["reason"],
+            model=payload["model"],
+            skipped=False,
+            details={**payload, "cache_hit": False},
+        )
+
+    q_cfg = GeminiQuotaConfig.from_environment()
+    q_path = _resolve_quota_ledger_path(quota_ledger_path)
+    allowed, wait_sec, block_reason = _quota_try_acquire(
+        q_path, q_cfg, caller_source="BOT", model=model
+    )
+    if not allowed:
+        fb = _local_crypto_regime_fallback(
+            btc_change_15m_pct=btc_change_15m_pct,
+            btc_rsi7=btc_rsi7,
+            btc_above_ema20=btc_above_ema20,
+            breadth_bullish_pct=breadth_bullish_pct,
+            avg_spread_pct=avg_spread_pct,
+            btc_regime_ok=btc_regime_ok,
+            note=block_reason,
+        )
+        payload = {
+            **fb,
+            "updated_at": now_iso,
+            "expires_at": now_epoch + min(ttl_min, 15) * 60,
+            "ttl_minutes": min(ttl_min, 15),
+            "btc_price": round(float(btc_price), 2),
+            "btc_change_15m_pct": round(float(btc_change_15m_pct), 3),
+            "breadth_bullish_pct": round(float(breadth_bullish_pct), 1),
+        }
+        _save_crypto_regime_cache(c_path, payload)
+        return AIDecision(
+            approved=payload["approved"],
+            score=payload["score"],
+            reason=payload["reason"],
+            model=payload["model"],
+            skipped=False,
+            details={**payload, "cache_hit": False},
+        )
+    if wait_sec > 0:
+        await asyncio.sleep(min(wait_sec, 6.0))
+
+    prompt = (
+        "You are a quantitative crypto risk manager deciding whether short-term Upbit KRW scalping "
+        "should ALLOW new long entries or PAUSE (RISK_OFF) for the next 20 minutes. "
+        "Respond ONLY with valid JSON: "
+        '{"decision":"APPROVE" or "REJECT","regime":"BULL" or "NEUTRAL" or "RISK_OFF",'
+        '"score":integer 0-100,"reason":"concise Korean summary under 42 chars"}. '
+        "Choose REJECT / RISK_OFF only when BTC is actively dumping, market breadth is collapsing, or spreads are dangerously wide; "
+        "otherwise APPROVE (BULL or NEUTRAL) so fast scalping entries can run without delay. "
+        f"btc_krw={btc_price:.0f}; btc_15m_change_pct={btc_change_15m_pct:+.2f}%; "
+        f"btc_rsi7={btc_rsi7:.1f}; btc_above_ema20={btc_above_ema20}; "
+        f"btc_local_guard_ok={btc_regime_ok}; top20_bullish_breadth_pct={breadth_bullish_pct:.1f}%; "
+        f"avg_orderbook_spread_pct={avg_spread_pct:.3f}%."
+    )
+
+    candidate_models = _candidate_gemini_models(model, free_tier_mode=q_cfg.free_tier_mode)
+    try:
+        used_model = model
+        response = None
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for idx, cand_model in enumerate(candidate_models):
+                used_model = cand_model
+                url = _gemini_generate_url(cand_model, api_key)
+                gen_cfg: dict[str, Any] = {
+                    "temperature": 0.1,
+                    "maxOutputTokens": 256,
+                    "responseMimeType": "application/json",
+                }
+                try:
+                    resp = await client.post(
+                        url,
+                        headers={"x-goog-api-key": api_key},
+                        json={"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen_cfg},
+                    )
+                except httpx.HTTPError:
+                    if idx < len(candidate_models) - 1:
+                        continue
+                    raise
+                status_code = getattr(resp, "status_code", 200)
+                if status_code == 429:
+                    body_txt = str(getattr(resp, "text", "") or "").lower()
+                    _quota_record_rate_limit(
+                        q_path,
+                        is_daily_exhausted=("perday" in body_txt or "daily" in body_txt),
+                    )
+                if status_code in {400, 404, 429, 503} and idx < len(candidate_models) - 1:
+                    continue
+                response = resp
+                break
+
+        if response is None:
+            raise RuntimeError("Gemini 장세 응답 없음")
+        response.raise_for_status()
+        cands = response.json().get("candidates", [])
+        parts = cands[0].get("content", {}).get("parts", []) if cands else []
+        raw_text = " ".join(p["text"] for p in parts if isinstance(p.get("text"), str)).strip()
+        parsed = _extract_json_object(raw_text)
+        dec_str = str(parsed.get("decision", "")).strip().upper()
+        regime_str = str(parsed.get("regime", "NEUTRAL")).strip().upper()
+        if regime_str not in {"BULL", "NEUTRAL", "RISK_OFF"}:
+            regime_str = "RISK_OFF" if dec_str == "REJECT" else "NEUTRAL"
+        score_val = max(0, min(100, int(round(float(parsed.get("score", 60))))))
+        reason_str = str(parsed.get("reason", "")).strip() or f"Gemini 장세 {regime_str}"
+        approved = bool(dec_str == "APPROVE" and regime_str != "RISK_OFF" and btc_regime_ok)
+        if not btc_regime_ok:
+            approved = False
+            regime_str = "RISK_OFF"
+            reason_str = f"BTC 급락 안전차단 · {reason_str}"
+        payload = {
+            "approved": approved,
+            "regime": regime_str,
+            "score": score_val,
+            "reason": reason_str,
+            "model": used_model,
+            "source": "gemini",
+            "updated_at": now_iso,
+            "expires_at": now_epoch + ttl_min * 60,
+            "ttl_minutes": ttl_min,
+            "btc_price": round(float(btc_price), 2),
+            "btc_change_15m_pct": round(float(btc_change_15m_pct), 3),
+            "breadth_bullish_pct": round(float(breadth_bullish_pct), 1),
+        }
+        _save_crypto_regime_cache(c_path, payload)
+        return AIDecision(
+            approved=approved,
+            score=score_val,
+            reason=reason_str,
+            model=used_model,
+            skipped=False,
+            details={**payload, "cache_hit": False},
+        )
+    except Exception as exc:
+        LOGGER.warning("Gemini 코인 장세 필터 호출 실패(로컬 폴백 적용): %s", exc)
+        fb = _local_crypto_regime_fallback(
+            btc_change_15m_pct=btc_change_15m_pct,
+            btc_rsi7=btc_rsi7,
+            btc_above_ema20=btc_above_ema20,
+            breadth_bullish_pct=breadth_bullish_pct,
+            avg_spread_pct=avg_spread_pct,
+            btc_regime_ok=btc_regime_ok,
+            note=f"로컬 대체({type(exc).__name__})",
+        )
+        payload = {
+            **fb,
+            "updated_at": now_iso,
+            "expires_at": now_epoch + min(ttl_min, 10) * 60,
+            "ttl_minutes": min(ttl_min, 10),
+            "btc_price": round(float(btc_price), 2),
+            "btc_change_15m_pct": round(float(btc_change_15m_pct), 3),
+            "breadth_bullish_pct": round(float(breadth_bullish_pct), 1),
+        }
+        _save_crypto_regime_cache(c_path, payload)
+        return AIDecision(
+            approved=payload["approved"],
+            score=payload["score"],
+            reason=payload["reason"],
+            model=payload["model"],
+            skipped=False,
+            details={**payload, "cache_hit": False},
+        )
+
+
+def evaluate_crypto_regime_sync(**kwargs: Any) -> AIDecision:
+    """Synchronous wrapper for evaluate_crypto_regime."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(evaluate_crypto_regime(**kwargs))
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(evaluate_crypto_regime(**kwargs))).result()

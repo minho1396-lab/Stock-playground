@@ -38,8 +38,9 @@ if ($hasGeminiKey) {
     if (-not $updated) {
         $lines += "AI_ENABLED=true"
     }
-    Set-Content -LiteralPath $envPath -Value $lines -Encoding UTF8
-    Write-Output "[OK] GEMINI_API_KEY 감지 -> AI_ENABLED=true 자동 활성화"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($envPath, $lines, $utf8NoBom)
+    Write-Output "[OK] GEMINI_API_KEY 감지 -> AI_ENABLED=true 자동 활성화 (UTF-8 BOM 제거)"
 }
 
 Write-Output "암호화 SSH(SCP)로 AWS Lightsail에 .env 안전 전송 중 (GitHub 미경유)..."
@@ -50,8 +51,12 @@ if ($LASTEXITCODE -ne 0) {
 
 $remoteCmd = @'
 set -euo pipefail
+sed -i '1s/^\xEF\xBB\xBF//' "$HOME/Stock-playground/.env"
 chmod 600 "$HOME/Stock-playground/.env"
 sudo systemctl restart minho-playground
+if systemctl list-unit-files | grep -q '^minho-upbit-scalper\.service'; then
+    sudo systemctl restart minho-upbit-scalper
+fi
 for attempt in $(seq 1 20); do
     if curl --fail --silent --max-time 2 http://127.0.0.1:8501/_stcore/health > /dev/null; then
         break

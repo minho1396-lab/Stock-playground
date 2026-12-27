@@ -1,8 +1,11 @@
 import asyncio
+import hmac
 import html
 import json
 import logging
 import os
+import re
+import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -12,7 +15,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from plotly.subplots import make_subplots
 
 from ai_decider import (
@@ -89,6 +92,12 @@ from upbit_paper_trader import (
     load_account as load_upbit_account,
     reset_account as reset_upbit_account,
     run_daily_update as run_upbit_daily_update,
+)
+from upbit_realtime_scalper import (
+    get_effective_scalp_ai_mode,
+    load_realtime_status,
+    run_hybrid_once_sync,
+    set_scalp_ai_mode,
 )
 from us_paper_trader import (
     INITIAL_CAPITAL as US_INITIAL_CAPITAL,
@@ -459,19 +468,119 @@ def _build_tv_heatmap_html(height: int = 480) -> str:
 </html>"""
 
 
+_SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"AQ\.[A-Za-z0-9_.\-]{10,}"), "[REDACTED_GEMINI_KEY]"),
+    (re.compile(r"AIza[A-Za-z0-9_\-]{16,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9_.\-+/=]{12,}"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)((?:appkey|appsecret|secret|api[_-]?key|x-goog-api-key|token|password)\s*[:=]\s*)([^\s,;\"'&]+)"), r"\1[REDACTED]"),
+)
+
+
+def _constant_time_equals(candidate: str, expected: str) -> bool:
+    """Compare secrets/passwords in constant time to mitigate timing attacks."""
+    return hmac.compare_digest(
+        str(candidate or "").encode("utf-8"),
+        str(expected or "").encode("utf-8"),
+    )
+
+
+def _sanitize_error_message(exc: Exception | str) -> str:
+    """Strip any accidentally echoed API keys, tokens, or secrets from UI error text."""
+    text = str(exc or "").strip()
+    for pattern, replacement in _SECRET_REDACT_PATTERNS:
+        text = pattern.sub(replacement, text)
+    if len(text) > 260:
+        text = text[:257] + "..."
+    return text
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _evaluate_security_posture() -> list[dict[str, str]]:
+    """Return a live structured security checklist for the dashboard & webhook API."""
+    exec_st = get_execution_status()
+    has_login_pw = len(os.getenv("APP_ACCESS_PASSWORD", "").strip()) >= 8
+    has_admin_pin = len(os.getenv("APP_ADMIN_PIN", "").strip()) >= 4
+    wh_secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    wh_strong = len(wh_secret) >= 32 and wh_secret != "change-this-secret"
+    docs_disabled = not env_bool("ENABLE_API_DOCS", False)
+    cfg_toml = Path(__file__).with_name(".streamlit") / "config.toml"
+    xsrf_ok = cfg_toml.exists() and "enableXsrfProtection = true" in cfg_toml.read_text(encoding="utf-8", errors="ignore")
+    gitignore_p = Path(__file__).with_name(".gitignore")
+    gi_txt = gitignore_p.read_text(encoding="utf-8", errors="ignore") if gitignore_p.exists() else ""
+    env_ignored = ".env" in gi_txt and "data/us_paper.json" in gi_txt
+
+    return [
+        {
+            "보안 항목": "대시보드 접속 비밀번호 (APP_ACCESS_PASSWORD)",
+            "상태": "✅ 잠금 ON" if has_login_pw else "⚠️ 미설정 (공개 접속)",
+            "권장 조치": "8자 이상 비밀번호 적용됨" if has_login_pw else ".env에 APP_ACCESS_PASSWORD 설정 권장 (외부 무단접속 차단)",
+        },
+        {
+            "보안 항목": "민감 작업 관리자 PIN (APP_ADMIN_PIN)",
+            "상태": "✅ 보호 ON" if has_admin_pin else "ℹ️ 선택 미설정",
+            "권장 조치": "계좌초기화·킬스위치·실주문 PIN 보호 활성" if has_admin_pin else "실주문 전환 전 .env에 APP_ADMIN_PIN(4자+) 추가 권장",
+        },
+        {
+            "보안 항목": "TradingView 웹훅 인증 (HMAC 상수시간 + 킬스위치)",
+            "상태": "✅ 강함 (32자+)" if wh_strong else "⚠️ 약함/미설정",
+            "권장 조치": "상수시간 검증 및 킬스위치 연동 활성" if wh_strong else "웹훅 사용 시 32자 이상 랜덤 WEBHOOK_SECRET 설정 필요",
+        },
+        {
+            "보안 항목": "FastAPI 문서 차단 & 보안 헤더",
+            "상태": "✅ 차단됨" if docs_disabled else "⚠️ /docs 노출",
+            "권장 조치": "/docs·/openapi.json 비활성 + nosniff/DENY 헤더 적용" if docs_disabled else "운영환경에서는 ENABLE_API_DOCS=false 권장",
+        },
+        {
+            "보안 항목": "실주문 리스크 가드 & 킬스위치",
+            "상태": "🚨 킬스위치 정지" if exec_st["kill_switch"] else ("🟡 LIVE ON" if exec_st["live_trading"] else "✅ DRY RUN 안전"),
+            "권장 조치": f"1회 한도 ₩{exec_st['max_order_krw']:,.0f} / ${exec_st['max_order_usd']:,.0f}",
+        },
+        {
+            "보안 항목": "Streamlit XSRF 보호 · 에러 상세 숨김 · Git 제외",
+            "상태": "✅ 적용됨" if (xsrf_ok and env_ignored) else "⚠️ 일부 미적용",
+            "권장 조치": "XSRF/CORS 활성, 트레이스백 숨김, .env·계좌 JSON Git 제외 완료",
+        },
+    ]
+
+
+def _is_admin_unlocked(st: Any) -> bool:
+    """Return True if APP_ADMIN_PIN is unset or already unlocked in this browser session."""
+    pin = os.getenv("APP_ADMIN_PIN", "").strip()
+    if not pin:
+        return True
+    return bool(st.session_state.get("mv_admin_unlocked", False))
+
+
 def _create_fastapi_app() -> FastAPI:
-    return FastAPI(title="TradingView webhook trading bot")
+    enable_docs = env_bool("ENABLE_API_DOCS", False)
+    api = FastAPI(
+        title="TradingView webhook trading bot",
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
+
+    @api.middleware("http")
+    async def _security_headers_middleware(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    return api
 
 
 app = _create_fastapi_app()
 
 processed_events: dict[str, datetime] = {}
 order_count = 0
+order_count_date = date.today().isoformat()
 lock = asyncio.Lock()
-
-
-def env_bool(name: str, default: bool = False) -> bool:
-    return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def event_key(event: WebhookEvent) -> str:
@@ -531,15 +640,26 @@ def _fetch_cnn_fear_and_greed() -> tuple[float, str, str]:
 
 @app.post("/webhook/tradingview", response_model=OrderResult)
 async def tradingview_webhook(event: WebhookEvent) -> OrderResult:
-    global order_count
+    global order_count, order_count_date
 
     expected_secret = os.getenv("WEBHOOK_SECRET", "").strip()
     if len(expected_secret) < 32 or expected_secret == "change-this-secret":
         raise HTTPException(status_code=503, detail="Set a strong WEBHOOK_SECRET before use")
-    if event.secret != expected_secret:
+    if not _constant_time_equals(event.secret, expected_secret):
         raise HTTPException(status_code=401, detail="Invalid webhook secret")
 
+    if env_bool("TRADING_KILL_SWITCH", False) or get_execution_status().get("kill_switch", False):
+        return OrderResult(
+            accepted=False,
+            dry_run=not env_bool("LIVE_TRADING"),
+            reason="Kill switch is active; webhook orders are blocked",
+        )
+
     async with lock:
+        today_iso = date.today().isoformat()
+        if order_count_date != today_iso:
+            order_count = 0
+            order_count_date = today_iso
         key = event_key(event)
         if key in processed_events:
             return OrderResult(
@@ -1894,10 +2014,31 @@ def _render_paper_dashboard(
         broker_pill = '<span class="soft-pill">🔒 브로커 DRY RUN · 시그널 매도 ON</span>'
 
     scalp_pill = ""
+    rt_status: dict[str, Any] = {}
+    eff_scalp_ai_mode = "regime_cache"
     if supports_scalp_mode:
-        last_bar_disp = str(account.get("last_scalp_bar") or "").replace("T", " ")[:16]
-        scalp_lbl = f"⚡ 15분봉 초단타 스캘핑 · {last_bar_disp}" if last_bar_disp else "⚡ 15분봉 초단타 스캘핑 (24/7 자동)"
-        scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(scalp_lbl)}</span>'
+        rt_status = load_realtime_status()
+        eff_scalp_ai_mode = get_effective_scalp_ai_mode()
+        if rt_status.get("is_live"):
+            ws_tag = "WS 연결" if rt_status.get("ws_connected") else "재연결 중"
+            watched_cnt = int(rt_status.get("watched_count") or 0)
+            scalp_lbl = f"🟢 1초 실시간 데몬 ON ({ws_tag} · {watched_cnt}종목)"
+            scalp_pill = f'<span class="soft-pill" style="color:#10B981;border-color:rgba(16,185,129,0.45);">{html.escape(scalp_lbl)}</span>'
+        else:
+            last_bar_disp = str(account.get("last_scalp_bar") or "").replace("T", " ")[:16]
+            scalp_lbl = f"⚡ 하이브리드 초단타 · {last_bar_disp}" if last_bar_disp else "⚡ 하이브리드 초단타 (1초 청산 · 1분봉+호가)"
+            scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(scalp_lbl)}</span>'
+        if eff_scalp_ai_mode == "per_trade":
+            ai_pill_txt = "🧠 AI 건별심사(1~1.5초)"
+        else:
+            reg = rt_status.get("regime") or {}
+            reg_code = str(reg.get("regime") or "").upper()
+            reg_score = reg.get("score")
+            if reg_code and reg_score is not None:
+                ai_pill_txt = f"🧠 AI 장세캐시(0ms) · {reg_code} {reg_score}점"
+            else:
+                ai_pill_txt = "🧠 AI 장세캐시(15~30분 · 0ms)"
+        scalp_pill += f'<span class="soft-pill" style="color:#93C5FD;border-color:rgba(147,197,253,0.4);">{html.escape(ai_pill_txt)}</span>'
         circuit_until = str(account.get("scalp_circuit_until") or "")
         if circuit_until:
             try:
@@ -1958,12 +2099,16 @@ def _render_paper_dashboard(
             prev_closed = len(trades)
             try:
                 spin_msg = (
-                    f"{title} 15분봉 초단타 스캘핑 스캔 · 트레일링/청산 반영 중..."
+                    f"{title} 하이브리드 1분봉·호가 스캘핑 스캔 및 실시간 청산 점검 중..."
                     if selected_mode == "scalp"
                     else f"{title} 최신 확정 데이터 및 전략 스캔 반영 중..."
                 )
+                hybrid_res: dict[str, Any] | None = None
                 with st.spinner(spin_msg):
-                    if supports_tv_mode or supports_scalp_mode or supports_mid_long_mode:
+                    if supports_scalp_mode and selected_mode == "scalp":
+                        hybrid_res = run_hybrid_once_sync(ai_mode=eff_scalp_ai_mode)
+                        updated = hybrid_res["account"]
+                    elif supports_tv_mode or supports_scalp_mode or supports_mid_long_mode:
                         updated = update_runner(strategy_mode=selected_mode, force_rescan=True)
                     else:
                         updated = update_runner(strategy_mode="swing_3d")
@@ -1974,11 +2119,13 @@ def _render_paper_dashboard(
                 new_count = len(updated.get("holdings", {}))
                 new_closed = len(updated.get("closed_trades", []))
                 if selected_mode == "scalp":
-                    bar_txt = str(new_scalp or new_date).replace("T", " ")[:16]
+                    bar_txt = str(new_scalp or new_date).replace("T", " ")[:19]
                     closed_diff = max(0, new_closed - prev_closed)
+                    ai_lbl = "장세캐시(0ms)" if eff_scalp_ai_mode == "regime_cache" else "건별심사"
+                    cand_cnt = int((hybrid_res or {}).get("candidates_found", 0))
                     st.session_state[feedback_key] = (
                         "success" if (new_count != prev_count or closed_diff > 0 or new_scalp != prev_scalp) else "info",
-                        f"⚡ {title} 15분봉 스캘핑 완료 ({bar_txt}) · 보유 {new_count}/5 · 이번 청산 {closed_diff}건",
+                        f"⚡ {title} 하이브리드 스캘핑 완료 ({bar_txt} · AI:{ai_lbl} · 후보 {cand_cnt}건) · 보유 {new_count}/5 · 이번 청산 {closed_diff}건",
                     )
                 elif new_count > prev_count:
                     st.session_state[feedback_key] = (
@@ -2003,7 +2150,7 @@ def _render_paper_dashboard(
                 st.rerun()
             except Exception as exc:
                 LOGGER.exception("수동 가상계좌 업데이트 실패")
-                st.error(f"가상계좌 업데이트에 실패했습니다: {exc}")
+                st.error(f"가상계좌 업데이트에 실패했습니다: {_sanitize_error_message(exc)}")
 
     kpis = st.columns(4, gap="small")
     kpis[0].metric(
@@ -2213,7 +2360,23 @@ def _render_paper_dashboard(
                 },
             )
         else:
-            st.caption("현재 보유 중인 종목이 없습니다.")
+            empty_hint = "우측 상단 '↻ 지금 업데이트'를 누르면 최신 시그널 조건을 즉시 스캔합니다."
+            if supports_scalp_mode:
+                if rt_status.get("is_live"):
+                    empty_hint = f"1초 실시간 WebSocket 데몬이 거래대금 상위 {int(rt_status.get('watched_count') or 20)}개 코인의 1분봉·호가 돌파를 감시 중입니다."
+                else:
+                    reg_cur = rt_status.get("regime") or {}
+                    if reg_cur and not reg_cur.get("approved", True):
+                        empty_hint = f"현재 Gemini 장세 캐시가 {reg_cur.get('regime', 'RISK_OFF')}({reg_cur.get('reason', '')})로 신규 진입을 안전 보류 중입니다."
+                    else:
+                        empty_hint = "조건(1분봉 추세 + 실시간 호가 매수우위 + 스프레드 ≤0.25%) 충족 시 자동 진입합니다. '↻ 지금 업데이트'로 즉시 스캔할 수 있습니다."
+            st.markdown(
+                f'<div class="empty-state-card">'
+                f'  <div class="empty-state-title">현재 보유 중인 종목이 없습니다</div>'
+                f'  <div class="empty-state-desc">{html.escape(empty_hint)}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
 
     with tab_logs:
         st.markdown('<div class="sub-label">완료된 거래 내역</div>', unsafe_allow_html=True)
@@ -2344,7 +2507,7 @@ def _render_paper_dashboard(
             st.markdown('<div class="sub-label">매매 전략 모드</div>', unsafe_allow_html=True)
             mode_options: dict[str, str] = {}
             if supports_scalp_mode:
-                mode_options["scalp"] = "⚡ 15분봉 초단타 스캘핑 (Freqtrade/NFI · 호가스프레드 · 1H+15m · ADX/StochF · 4단계 트레일링)"
+                mode_options["scalp"] = "⚡ 하이브리드 실시간 초단타 (1초 WebSocket 청산 · 1분봉+호가·체결강도 진입)"
             if supports_mid_long_mode:
                 mode_options["swing_mid_long"] = "📈 중장기 포지션 스윙 (2~8주 · Minervini SEPA · SPY RS · 50일선 Chandelier 트레일링)"
             mode_options["tv_modern"] = "트레이딩뷰 멀티전략 (SMC · Squeeze · SuperTrend · VWAP)"
@@ -2360,9 +2523,48 @@ def _render_paper_dashboard(
             if picked:
                 st.session_state[mode_state_key] = picked
             if supports_scalp_mode:
+                st.markdown('<div class="sub-label" style="margin-top:14px;">🧠 Gemini AI 필터 방식 (실시간 코인 봇)</div>', unsafe_allow_html=True)
+                ai_mode_options = {
+                    "regime_cache": "⚡ 1번: 장세 백그라운드 캐시 (15~30분 · 진입 지연 0ms · 추천)",
+                    "per_trade": "🎯 2번: 진입 직전 건별 최종 심사 (1~1.5초 후 매수)",
+                }
+                picked_ai = st.segmented_control(
+                    "Gemini AI 필터 방식",
+                    options=list(ai_mode_options.keys()),
+                    format_func=lambda k: ai_mode_options[k],
+                    default=eff_scalp_ai_mode,
+                    key=f"seg_scalp_ai_mode_{account_id}",
+                    label_visibility="collapsed",
+                )
+                if picked_ai and picked_ai != eff_scalp_ai_mode:
+                    if not _is_admin_unlocked(st):
+                        st.warning("🔒 관리자 PIN(APP_ADMIN_PIN) 잠금이 활성화되어 있습니다. 좌측 사이드바에서 PIN을 해제한 뒤 변경하세요.")
+                    else:
+                        try:
+                            set_scalp_ai_mode(picked_ai)
+                            st.session_state[feedback_key] = (
+                                "success",
+                                f"🧠 코인 봇 Gemini AI 필터 방식을 '{ai_mode_options[picked_ai]}'(으)로 전환했습니다. (실시간 데몬 즉시 반영)",
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"AI 필터 모드 저장 실패: {_sanitize_error_message(exc)}")
+
+                reg_info = rt_status.get("regime") or {}
+                daemon_txt = (
+                    f"🟢 실시간 WebSocket 데몬 가동 중 (감시 {rt_status.get('watched_count', 0)}종목 · 누적 틱 {int(rt_status.get('ticks_received', 0)):,}건 · 마지막 틱 {str(rt_status.get('last_tick_at') or '-')[:19].replace('T', ' ')})"
+                    if rt_status.get("is_live")
+                    else "⏸️ 실시간 WebSocket 데몬 대기 중 (로컬 테스트: `python run_upbit_realtime_bot.py` · AWS 배포 시 `minho-upbit-scalper.service` 자동 실행)"
+                )
+                reg_txt = (
+                    f" · 최근 장세 캐시: **{reg_info.get('regime', '-')}** ({reg_info.get('score', '-')}점 · {reg_info.get('reason', '')})"
+                    if reg_info
+                    else ""
+                )
+                st.caption(daemon_txt + reg_txt)
                 st.caption(
-                    "🪙 코인 봇 포지션: 15분봉 초단타 스캘핑 (24/7 15분 자동) · 호가스프레드 ≤0.25% · 1H 상위추세 + ADX/StochF · "
-                    "4단계 트레일링(+0.8%→+1.4%→+2.2%→+3.0%) · 극저변동성 수면(ATR<0.28%) · 연속 3회 손절 시 2시간 냉각기 · 일일 횟수 무제한"
+                    "🪙 코인 봇 포지션: 하이브리드 실시간 스캘핑 · 청산 1초 WebSocket 감시(4단계 트레일링 +0.8%→+1.4%→+2.2%→+3.0% · 90분 시간청산) · "
+                    "진입 1분봉+실시간 호가불균형·30초 체결강도 · 호가스프레드 ≤0.25% · 연속 3회 손절 시 2시간 냉각기 · 일일 횟수 무제한"
                 )
             elif supports_mid_long_mode:
                 st.caption(
@@ -2387,10 +2589,13 @@ def _render_paper_dashboard(
             f"기존 기록을 비우고 {capital_label}으로 초기화합니다",
             key=confirm_key,
         )
+        admin_ok = _is_admin_unlocked(st)
+        if not admin_ok:
+            st.caption("🔒 관리자 PIN 잠금 상태입니다. 계좌 초기화를 실행하려면 좌측 사이드바에서 PIN을 해제하세요.")
         if st.button(
             f"계좌 초기화 ({capital_label})",
             key=f"reset_paper_{account_id}",
-            disabled=not confirmed,
+            disabled=(not confirmed) or (not admin_ok),
         ):
             try:
                 reset_runner()
@@ -2402,7 +2607,7 @@ def _render_paper_dashboard(
                 st.rerun()
             except Exception as exc:
                 LOGGER.exception("가상계좌 초기화 실패")
-                st.error(f"가상계좌 초기화에 실패했습니다: {exc}")
+                st.error(f"가상계좌 초기화에 실패했습니다: {_sanitize_error_message(exc)}")
 
 
 def _build_tv_pro_chart(
@@ -3055,6 +3260,7 @@ def _render_superchart_terminal(
                             type="primary",
                             width="stretch",
                             key=f"exec_chart_sig_{active['code']}",
+                            disabled=not _is_admin_unlocked(st),
                         ):
                             order_sym = active["data"] if act_exch == "UPBIT" else active["code"]
                             rec = execute_signal_order(
@@ -3748,7 +3954,12 @@ def _render_ai_center_tab(st: Any) -> None:
             )
         with ks_col2:
             if exec_status["ui_kill_switch"]:
-                if st.button("🟢 킬스위치 해제 (주문 허용)", width="stretch", key="toggle_kill_off"):
+                if st.button(
+                    "🟢 킬스위치 해제 (주문 허용)",
+                    width="stretch",
+                    key="toggle_kill_off",
+                    disabled=not _is_admin_unlocked(st),
+                ):
                     set_ui_kill_switch(False)
                     st.rerun()
             else:
@@ -3763,6 +3974,9 @@ def _render_ai_center_tab(st: Any) -> None:
             {"항목": "④ 실계좌 자동주문 스위치 (LIVE_TRADING)", "상태": "🟢 LIVE ON" if exec_status["live_trading"] else "🔒 DRY RUN", "내용": f"1회 한도 ₩{exec_status['max_order_krw']:,.0f} / ${exec_status['max_order_usd']:,.0f}"},
         ]
         st.dataframe(pd.DataFrame(readiness_rows), width="stretch", hide_index=True)
+
+        with st.expander("🛡️ 실시간 보안 점검 현황 (Security Audit)", expanded=False):
+            st.dataframe(pd.DataFrame(_evaluate_security_posture()), width="stretch", hide_index=True)
 
         broker_pick = st.segmented_control(
             "브로커 선택",
@@ -3844,7 +4058,7 @@ def _render_ai_center_tab(st: Any) -> None:
                             bal = kis_adapter.get_kr_balance()
                             st.success(f"KIS {'모의투자' if kis_adapter.is_paper else '실전'} API 연결 성공! ({bal.get('msg1', 'OK')})")
                 except Exception as exc:
-                    st.error(f"브로커 연결 확인 실패: {exc}")
+                    st.error(f"브로커 연결 확인 실패: {_sanitize_error_message(exc)}")
 
         if exec_status["recent_orders"]:
             with st.expander(f"🧾 통합 브로커 주문 원장 ({len(exec_status['recent_orders'])}건)", expanded=False):
@@ -4088,14 +4302,14 @@ def _render_streamlit_app() -> None:
         }
         .eldo-hero {
             text-align: center;
-            padding: 6px 8px 18px;
+            padding: 2px 8px 12px;
             position: relative;
         }
         .eldo-hero-title {
             margin: 0 !important;
             font-family: var(--serif) !important;
             font-weight: 400 !important;
-            font-size: clamp(2.65rem, 5.0vw, 4.1rem) !important;
+            font-size: clamp(2.15rem, 4.0vw, 3.35rem) !important;
             line-height: 1.02 !important;
             letter-spacing: .07em !important;
             color: #FFFFFF !important;
@@ -4583,6 +4797,82 @@ def _render_streamlit_app() -> None:
             border-radius: 999px !important;
             font-size: .76rem !important;
             font-weight: 600 !important;
+            transition: background-color .16s ease, border-color .16s ease, color .16s ease !important;
+        }
+        [data-testid="stButtonGroup"] button[aria-pressed="true"],
+        [data-testid="stButtonGroup"] button[kind="segmented_controlActive"] {
+            background: #B59B69 !important;
+            border-color: #CCB584 !important;
+            color: #000000 !important;
+            font-weight: 750 !important;
+        }
+        [data-testid="stButtonGroup"] button[aria-pressed="true"] *,
+        [data-testid="stButtonGroup"] button[kind="segmented_controlActive"] * {
+            color: #000000 !important;
+        }
+        button:focus-visible,
+        [role="tab"]:focus-visible,
+        input:focus-visible {
+            outline: 2px solid #E8C67A !important;
+            outline-offset: 2px !important;
+        }
+        .empty-state-card {
+            padding: 18px 20px;
+            margin: 6px 0 12px;
+            border-radius: 16px;
+            background: rgba(5, 5, 7, 0.84);
+            border: 1px dashed rgba(232, 198, 122, 0.28);
+            text-align: center;
+        }
+        .empty-state-title {
+            color: rgba(255, 255, 255, 0.90);
+            font-size: .88rem;
+            font-weight: 650;
+            margin-bottom: 5px;
+        }
+        .empty-state-desc {
+            color: var(--text-sub);
+            font-size: .76rem;
+            line-height: 1.5;
+        }
+        .sidebar-health-card {
+            margin: 0.7rem 0 1rem;
+            padding: 12px 14px;
+            border: 1px solid rgba(232, 198, 122, 0.24);
+            border-radius: 14px;
+            background: rgba(5, 5, 7, 0.9);
+            font-size: .74rem;
+            line-height: 1.6;
+        }
+        .sidebar-health-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 2px 0;
+        }
+        .sidebar-health-row span { color: var(--text-muted); }
+        .sidebar-health-row strong { color: #FFFFFF; font-family: var(--mono); font-size: .72rem; }
+        .login-gate-card {
+            max-width: 440px;
+            margin: 6vh auto 0;
+            padding: 28px 28px 22px;
+            border-radius: 20px;
+            background: rgba(5, 5, 7, 0.92);
+            border: 1px solid rgba(232, 198, 122, 0.38);
+            box-shadow: 0 28px 90px rgba(0, 0, 0, 0.92), 0 0 44px rgba(232, 198, 122, 0.10);
+            text-align: center;
+        }
+        .login-gate-card h2 {
+            margin: 10px 0 6px !important;
+            font-family: var(--serif) !important;
+            font-size: 1.8rem !important;
+            color: #FFFFFF !important;
+        }
+        .login-gate-card p {
+            color: var(--text-sub);
+            font-size: .8rem;
+            margin: 0 0 14px;
         }
 
         /* ELDO Editorial Banners, Kickers & Signal Cards */
@@ -4920,6 +5210,21 @@ def _render_streamlit_app() -> None:
 
         @media (max-width: 1180px) {
             .tv-signal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
+                overflow-x: auto !important;
+                flex-wrap: nowrap !important;
+                scrollbar-width: none !important;
+                -webkit-overflow-scrolling: touch !important;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar {
+                display: none !important;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+            div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+                flex: 0 0 auto !important;
+                white-space: nowrap !important;
+                padding: 0 14px !important;
+            }
         }
         @media (max-width: 860px) {
             .bot-cards-grid { grid-template-columns: 1fr; }
@@ -4934,6 +5239,45 @@ def _render_streamlit_app() -> None:
         """,
         unsafe_allow_html=True,
     )
+
+    # Optional Dashboard Access Password Gate (activated when APP_ACCESS_PASSWORD is set in .env)
+    required_pw = os.getenv("APP_ACCESS_PASSWORD", "").strip()
+    if required_pw and not st.session_state.get("mv_authenticated", False):
+        lockout_until = float(st.session_state.get("mv_auth_lockout_until", 0.0))
+        now_ep = time.time()
+        st.markdown(
+            """
+            <div class="login-gate-card">
+              <span class="brand-icon" style="margin:0 auto;">M</span>
+              <h2>MINHOVIEW Security Gate</h2>
+              <p>대시보드 접근 비밀번호를 입력하세요. (5회 실패 시 60초 자동 잠금)</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        _, gate_mid, _ = st.columns([1.2, 1.3, 1.2])
+        with gate_mid:
+            if now_ep < lockout_until:
+                st.error(f"🔒 연속 로그인 실패로 {int(lockout_until - now_ep) + 1}초 후 다시 시도할 수 있습니다.")
+            else:
+                with st.form("mv_login_form", clear_on_submit=True):
+                    pw_input = st.text_input("접속 비밀번호", type="password", placeholder="APP_ACCESS_PASSWORD 입력")
+                    submitted = st.form_submit_button("🔓 로그인", type="primary", width="stretch")
+                if submitted:
+                    if _constant_time_equals(pw_input.strip(), required_pw):
+                        st.session_state["mv_authenticated"] = True
+                        st.session_state["mv_auth_fails"] = 0
+                        st.rerun()
+                    else:
+                        fails = int(st.session_state.get("mv_auth_fails", 0)) + 1
+                        st.session_state["mv_auth_fails"] = fails
+                        if fails >= 5:
+                            st.session_state["mv_auth_lockout_until"] = time.time() + 60.0
+                            st.session_state["mv_auth_fails"] = 0
+                            st.error("🔒 5회 연속 실패하여 60초간 로그인이 차단되었습니다.")
+                        else:
+                            st.error(f"비밀번호가 일치하지 않습니다. ({fails}/5)")
+        return
 
     @st.cache_data(ttl=900, show_spinner=False)
     def _cached_cnn_index() -> tuple[tuple[float, str, str] | None, str | None]:
@@ -4989,6 +5333,42 @@ def _render_streamlit_app() -> None:
             """,
             unsafe_allow_html=True,
         )
+        exec_sb = get_execution_status()
+        quota_sb = get_gemini_quota_status()
+        rt_sb = load_realtime_status()
+        sb_lock_txt = "🔒 비밀번호 ON" if os.getenv("APP_ACCESS_PASSWORD", "").strip() else "⚠️ 공개 접속"
+        sb_live_txt = "🚨 킬스위치" if exec_sb["kill_switch"] else ("🟢 LIVE ON" if exec_sb["live_trading"] else "🔒 DRY RUN")
+        sb_ws_txt = f"🟢 {rt_sb.get('watched_count', 0)}종목" if rt_sb.get("is_live") else "⏸️ 대기"
+        st.markdown(
+            f'<div class="sidebar-health-card">'
+            f'  <div class="sidebar-health-row"><span>실주문 모드</span><strong>{html.escape(sb_live_txt)}</strong></div>'
+            f'  <div class="sidebar-health-row"><span>코인 1초 데몬</span><strong>{html.escape(sb_ws_txt)}</strong></div>'
+            f'  <div class="sidebar-health-row"><span>Gemini 무료 한도</span><strong>{quota_sb["daily_remaining"]}/{quota_sb["daily_limit"]} 잔여</strong></div>'
+            f'  <div class="sidebar-health-row"><span>보안 상태</span><strong>{html.escape(sb_lock_txt)}</strong></div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+        admin_pin_env = os.getenv("APP_ADMIN_PIN", "").strip()
+        if admin_pin_env:
+            if _is_admin_unlocked(st):
+                if st.button("🔒 관리자 PIN 다시 잠금", width="stretch", key="sb_admin_lock_btn"):
+                    st.session_state["mv_admin_unlocked"] = False
+                    st.rerun()
+            else:
+                with st.form("sb_admin_pin_form", clear_on_submit=True):
+                    pin_in = st.text_input("관리자 PIN 해제", type="password", placeholder="APP_ADMIN_PIN")
+                    if st.form_submit_button("🔓 PIN 해제", width="stretch"):
+                        if _constant_time_equals(pin_in.strip(), admin_pin_env):
+                            st.session_state["mv_admin_unlocked"] = True
+                            st.rerun()
+                        else:
+                            st.error("관리자 PIN이 일치하지 않습니다.")
+        if required_pw:
+            if st.button("🚪 로그아웃", width="stretch", key="sb_logout_btn"):
+                st.session_state["mv_authenticated"] = False
+                st.session_state["mv_admin_unlocked"] = False
+                st.rerun()
+
         st.markdown("### KRX 스캐너 필터")
         if st.button("KRX 최근 영업일 확인", width="stretch"):
             try:
@@ -5048,6 +5428,21 @@ def _render_streamlit_app() -> None:
         cnn_meter_width = f"{cnn_score:.1f}%"
         cnn_cls = "tv-down" if rating_bucket == "fear" else ("tv-up" if rating_bucket == "greed" else "tv-flat")
 
+    top_exec_st = get_execution_status()
+    top_rt_st = load_realtime_status()
+    top_ai_mode = get_effective_scalp_ai_mode()
+    if top_exec_st["kill_switch"]:
+        safety_nav_pill = '<span class="sess-pill" style="color:#FB7185;border-color:rgba(244,63,94,0.45);"><span class="sess-dot-off" style="background:#F43F5E;"></span>킬스위치 ON</span>'
+    elif top_exec_st["live_trading"]:
+        safety_nav_pill = '<span class="sess-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.5);"><span class="sess-dot-on"></span>LIVE 실주문</span>'
+    else:
+        safety_nav_pill = '<span class="sess-pill"><span class="sess-dot-on" style="background:#94A3B8;box-shadow:none;"></span>DRY RUN 안전</span>'
+    sec_lock_pill = (
+        '<span class="sess-pill" style="color:#34D399;border-color:rgba(16,185,129,0.4);">🛡️ 잠금 ON</span>'
+        if (os.getenv("APP_ACCESS_PASSWORD", "").strip() or os.getenv("APP_ADMIN_PIN", "").strip())
+        else ""
+    )
+
     session_badges_html = "".join(
         f'<span class="sess-pill"><span class="{"sess-dot-on" if is_open else "sess-dot-off"}"></span>{html.escape(lbl)}</span>'
         for lbl, is_open in get_market_session_badges()
@@ -5063,7 +5458,7 @@ def _render_streamlit_app() -> None:
             </div>
           </div>
           <div class="nav-right">
-            {session_badges_html}
+            {session_badges_html}{safety_nav_pill}{sec_lock_pill}
             <span class="fng-pill">
               <span style="color:rgba(255,255,255,0.52);">공포·탐욕</span>
               <strong style="color:#FFFFFF;">{cnn_score_text}</strong>
@@ -5132,11 +5527,17 @@ def _render_streamlit_app() -> None:
             f"</div>"
         )
 
+    coin_ai_short = "장세캐시 0ms" if top_ai_mode == "regime_cache" else "건별심사"
+    coin_card_tag = (
+        f"@UPBIT · 1초 WS LIVE · {coin_ai_short}"
+        if top_rt_st.get("is_live")
+        else f"@UPBIT · 1초청산·1m · {coin_ai_short}"
+    )
     st.markdown(
         '<div class="bot-cards-grid">'
         + _sleek_bot_card("🇰🇷 한국주식 봇", "Korea Short Swing", "@KRX · 2~5일 단기스윙", "#60A5FA", kr_summary)
         + _sleek_bot_card("🇺🇸 미국주식 봇", "US Mid-Long Swing", "@US · 2~8주 중장기스윙", "#E8C67A", us_summary)
-        + _sleek_bot_card("🪙 코인 봇", "Crypto Scalp", "@UPBIT · 15분 초단타", "#10B981", coin_summary)
+        + _sleek_bot_card("🪙 코인 봇", "Hybrid Scalp", coin_card_tag, "#10B981", coin_summary)
         + "</div>",
         unsafe_allow_html=True,
     )
@@ -5312,7 +5713,7 @@ def _render_streamlit_app() -> None:
             st,
             account_id="upbit",
             title="🪙 코인 봇",
-            subtitle="업비트 거래대금 상위 25종목 · Freqtrade/NFI 기반 15분봉 초단타 스캘핑 (호가스프레드 · 1H+15m · 4단계 트레일링)",
+            subtitle="업비트 거래대금 상위 20종목 · 하이브리드 실시간 초단타 (1초 WebSocket 청산 · 1분봉+호가·체결강도 진입 · Gemini 장세캐시/건별심사 전환)",
             accent_color="#00C48C",
             start_date_label="2026.12.12",
             chart_exchange="UPBIT",

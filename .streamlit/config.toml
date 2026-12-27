@@ -5,3 +5,16 @@ backgroundColor = "#090C12"
 secondaryBackgroundColor = "#111622"
 textColor = "#F8FAFC"
 font = "sans serif"
+
+[server]
+headless = true
+enableCORS = true
+enableXsrfProtection = true
+maxUploadSize = 5
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = false
+toolbarMode = "minimal"
