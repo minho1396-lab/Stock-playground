@@ -191,3 +191,49 @@ def test_bots_forward_buy_and_sell_to_broker_executor(monkeypatch, tmp_path):
     assert "KRW-SOL" in coin_acct["holdings"]
     assert coin_acct["broker_orders"][-1]["broker"] == "UPBIT"
     assert coin_acct["broker_orders"][-1]["side"] == "BUY"
+
+
+def test_scalp_mode_bypasses_daily_5_order_cap_without_consuming_stock_quota(monkeypatch, tmp_path):
+    monkeypatch.setenv("LIVE_TRADING", "false")
+    monkeypatch.setenv("TRADING_KILL_SWITCH", "false")
+    monkeypatch.setenv("DAILY_MAX_ORDER_COUNT", "2")
+    monkeypatch.setenv("SCALP_UNLIMITED_DAILY_ORDERS", "true")
+    monkeypatch.setenv("MAX_ORDER_KRW", "200000")
+    ledger_path = tmp_path / "scalp_ledger.json"
+
+    # Execute 8 scalping orders (way past DAILY_MAX_ORDER_COUNT=2) — all must succeed!
+    for idx in range(8):
+        rec = execute_signal_order(
+            market="UPBIT",
+            symbol="KRW-SOL",
+            name="솔라나",
+            side="BUY" if idx % 2 == 0 else "SELL",
+            price=200_000.0,
+            quantity=0.5,
+            krw_amount=100_000.0 if idx % 2 == 0 else None,
+            source="UPBIT_SCALP_BOT",
+            idempotency_key=f"UPBIT:20261227_11{idx:02d}:KRW-SOL:{'BUY' if idx % 2 == 0 else 'SELL'}",
+            ledger_path=ledger_path,
+        )
+        assert rec["accepted"] is True
+
+    # Stock daily quota remains untouched (0/2 used), while scalp counter tracks 8!
+    st = get_execution_status(ledger_path=ledger_path)
+    assert st["scalp_orders_used"] == 8
+    assert st["daily_orders_used"] == 0
+
+    # Kill-switch STILL blocks scalping immediately!
+    set_ui_kill_switch(True, ledger_path=ledger_path)
+    blocked = execute_signal_order(
+        market="UPBIT",
+        symbol="KRW-SOL",
+        name="솔라나",
+        side="BUY",
+        price=200_000.0,
+        krw_amount=100_000.0,
+        source="UPBIT_SCALP_BOT",
+        idempotency_key="UPBIT:20261227_1200:KRW-SOL:BUY",
+        ledger_path=ledger_path,
+    )
+    assert blocked["accepted"] is False
+    assert "킬스위치" in blocked["message"]

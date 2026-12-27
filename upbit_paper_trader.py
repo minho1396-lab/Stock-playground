@@ -433,7 +433,7 @@ def _add_scalp_indicators(frame: pd.DataFrame) -> pd.DataFrame:
 SCALP_BAR_MINUTES = 15
 SCALP_MAX_HOLD_BARS = 16  # 16 * 15m = 4 hours max hold time-stop
 SCALP_COOLDOWN_MINUTES = 30
-SCALP_MAX_ENTRIES_PER_CYCLE = 2
+SCALP_MAX_ENTRIES_PER_CYCLE = MAX_HOLDINGS
 STABLECOIN_TICKERS: frozenset[str] = frozenset(
     {"KRW-USDT", "KRW-USDC", "KRW-USDS", "KRW-DAI", "KRW-TUSD", "KRW-FDUSD", "KRW-PYUSD"}
 )

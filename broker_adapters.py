@@ -52,6 +52,7 @@ class RiskGuardConfig:
     max_order_krw: float = 200_000.0
     max_order_usd: float = 200.0
     daily_max_orders: int = 5
+    scalp_unlimited_daily: bool = True
 
     @classmethod
     def from_environment(cls) -> RiskGuardConfig:
@@ -61,6 +62,7 @@ class RiskGuardConfig:
             max_order_krw=float(os.getenv("MAX_ORDER_KRW", "200000")),
             max_order_usd=float(os.getenv("MAX_ORDER_USD", "200")),
             daily_max_orders=int(os.getenv("DAILY_MAX_ORDER_COUNT", "5")),
+            scalp_unlimited_daily=_env_bool("SCALP_UNLIMITED_DAILY_ORDERS", True),
         )
 
 
@@ -90,7 +92,7 @@ class OrderGuard:
             return False, "킬스위치(TRADING_KILL_SWITCH=true)가 활성화되어 모든 주문이 차단되었습니다."
         if notional <= 0:
             return False, "주문 금액은 0보다 커야 합니다."
-        if self.daily_count >= self.config.daily_max_orders:
+        if self.config.daily_max_orders > 0 and self.daily_count >= self.config.daily_max_orders:
             return False, f"일일 최대 주문 한도({self.config.daily_max_orders}회)를 초과했습니다."
         cap = self.config.max_order_usd if currency == "USD" else self.config.max_order_krw
         if notional > cap:

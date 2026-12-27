@@ -18,6 +18,7 @@ Safety guarantees:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 import json
 import logging
@@ -47,6 +48,7 @@ def _empty_ledger() -> dict[str, Any]:
     return {
         "kill_switch": False,
         "daily_counts": {},
+        "scalp_daily_counts": {},
         "idempotency_keys": [],
         "orders": [],
     }
@@ -89,6 +91,7 @@ def load_broker_ledger(ledger_path: Path = DEFAULT_LEDGER_PATH) -> dict[str, Any
         return _empty_ledger()
     data.setdefault("kill_switch", False)
     data.setdefault("daily_counts", {})
+    data.setdefault("scalp_daily_counts", {})
     data.setdefault("idempotency_keys", [])
     data.setdefault("orders", [])
     return data
@@ -137,6 +140,7 @@ def get_execution_status(*, ledger_path: Path = DEFAULT_LEDGER_PATH) -> dict[str
     kis = KISBrokerAdapter(guard=OrderGuard(cfg))
     kill_active = bool(cfg.kill_switch or ledger.get("kill_switch", False))
     daily_used = int((ledger.get("daily_counts") or {}).get(today_key, 0))
+    scalp_used = int((ledger.get("scalp_daily_counts") or {}).get(today_key, 0))
     return {
         "live_trading": bool(cfg.live_trading),
         "kill_switch": kill_active,
@@ -149,6 +153,8 @@ def get_execution_status(*, ledger_path: Path = DEFAULT_LEDGER_PATH) -> dict[str
         "max_order_usd": cfg.max_order_usd,
         "daily_max_orders": cfg.daily_max_orders,
         "daily_orders_used": daily_used,
+        "scalp_unlimited_daily": bool(cfg.scalp_unlimited_daily),
+        "scalp_orders_used": scalp_used,
         "recent_orders": list(reversed((ledger.get("orders") or [])[-50:])),
     }
 
@@ -193,6 +199,7 @@ def execute_signal_order(
     signal_reason: str = "",
     idempotency_key: str | None = None,
     auto_scale_to_cap: bool = True,
+    bypass_daily_limit: bool = False,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
     upbit_adapter: UpbitBrokerAdapter | None = None,
     kis_adapter: KISBrokerAdapter | None = None,
@@ -214,10 +221,17 @@ def execute_signal_order(
     currency = "USD" if mkt == "US" else "KRW"
     path = Path(ledger_path)
 
+    is_scalp_exempt = bool(
+        bypass_daily_limit
+        or (cfg.scalp_unlimited_daily and source.strip().upper() == "UPBIT_SCALP_BOT")
+    )
+
     with _ledger_lock(path):
         ledger = load_broker_ledger(path)
         daily_counts = ledger.setdefault("daily_counts", {})
+        scalp_daily_counts = ledger.setdefault("scalp_daily_counts", {})
         used_today = int(daily_counts.get(today_key, 0))
+        scalp_used_today = int(scalp_daily_counts.get(today_key, 0))
         idem_keys: list[str] = ledger.setdefault("idempotency_keys", [])
 
         def _record_and_return(resp: BrokerOrderResponse, eff_qty: float, eff_notional: float) -> dict[str, Any]:
@@ -242,10 +256,15 @@ def execute_signal_order(
                 "idempotency_key": idempotency_key,
             }
             if resp.accepted:
-                daily_counts[today_key] = used_today + 1
-                # Keep only last 14 days of daily counters
-                for old_k in sorted(daily_counts.keys())[:-14]:
-                    daily_counts.pop(old_k, None)
+                if is_scalp_exempt:
+                    scalp_daily_counts[today_key] = scalp_used_today + 1
+                    for old_k in sorted(scalp_daily_counts.keys())[:-14]:
+                        scalp_daily_counts.pop(old_k, None)
+                else:
+                    daily_counts[today_key] = used_today + 1
+                    # Keep only last 14 days of daily counters
+                    for old_k in sorted(daily_counts.keys())[:-14]:
+                        daily_counts.pop(old_k, None)
                 if idempotency_key and idempotency_key not in idem_keys:
                     idem_keys.append(idempotency_key)
                     ledger["idempotency_keys"] = idem_keys[-500:]
@@ -292,9 +311,10 @@ def execute_signal_order(
                 "duplicate": True,
             }
 
-        # 3. Persistent Daily Order Cap check
-        guard = OrderGuard(cfg)
-        guard.daily_count = used_today
+        # 3. Persistent Daily Order Cap check (exempt for scalping mode when configured)
+        eff_cfg = replace(cfg, daily_max_orders=0) if is_scalp_exempt else cfg
+        guard = OrderGuard(eff_cfg)
+        guard.daily_count = 0 if is_scalp_exempt else used_today
 
         # 4. Dispatch & auto-scale notional cleanly within MAX_ORDER_KRW / MAX_ORDER_USD
         if mkt == "UPBIT":

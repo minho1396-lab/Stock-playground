@@ -3151,7 +3151,7 @@ def _render_ai_center_tab(st: Any) -> None:
     diag[3].metric(
         "리스크 가드",
         "킬스위치 ON" if guard_cfg.kill_switch else ("실주문 ON" if guard_cfg.live_trading else "안전 잠금"),
-        f"₩{guard_cfg.max_order_krw:,.0f} / ${guard_cfg.max_order_usd:,.0f} · {guard_cfg.daily_max_orders}회/일",
+        f"₩{guard_cfg.max_order_krw:,.0f} / ${guard_cfg.max_order_usd:,.0f} · 주식 {guard_cfg.daily_max_orders}회 / 스캘핑 무제한",
         delta_color="off",
         delta_arrow="off",
     )
@@ -3563,9 +3563,14 @@ def _render_ai_center_tab(st: Any) -> None:
         st.subheader("🔌 업비트 · 한투(KIS) 실주문 자동연동 & 킬스위치")
         ks_col1, ks_col2 = st.columns([1.4, 1.0], vertical_alignment="center")
         with ks_col1:
+            scalp_cap_txt = (
+                f"스캘핑 **무제한** (오늘 {exec_status['scalp_orders_used']}회)"
+                if exec_status.get("scalp_unlimited_daily")
+                else f"스캘핑 {exec_status['scalp_orders_used']}회"
+            )
             st.caption(
                 f"3개 봇(한국·미국·코인)의 모든 매수·매도(손절·익절·시그널 매도)가 브로커 어댑터에 직결되었습니다. "
-                f"오늘 누적 주문: **{exec_status['daily_orders_used']} / {exec_status['daily_max_orders']}회**"
+                f"오늘 주식 주문: **{exec_status['daily_orders_used']} / {exec_status['daily_max_orders']}회** · 코인 {scalp_cap_txt}"
             )
         with ks_col2:
             if exec_status["ui_kill_switch"]:
