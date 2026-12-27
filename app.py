@@ -5271,53 +5271,90 @@ def _render_streamlit_app() -> None:
             transform: perspective(400px) translateY(-2px) rotateX(6deg) !important;
         }
 
-        /* 3D Sculpted Main Champagne Gold Dock (Flat Matte Surface + Physical Bevel) */
+        /* 3D Sculpted Main Champagne Gold Dock (Flat Matte Surface + Machined Keycap Bevels) */
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
+            padding: 7px 9px 10px !important;
             box-shadow:
-                0 4px 0 #705D38,
-                0 18px 34px -6px rgba(0, 0, 0, 0.86),
-                inset 0 1px 0 rgba(255, 245, 218, 0.34),
-                inset 0 -2px 0 rgba(88, 70, 36, 0.48) !important;
+                0 5px 0 #675431,
+                0 6px 0 #1C160C,
+                0 20px 36px -6px rgba(0, 0, 0, 0.88),
+                inset 0 1.5px 0 rgba(255, 248, 224, 0.42),
+                inset 0 -2px 0 rgba(82, 65, 34, 0.52) !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
-            transition: transform .16s cubic-bezier(0.22, 1, 0.36, 1), background-color .15s ease, box-shadow .16s ease !important;
+            border-top: 1px solid rgba(255, 248, 226, 0.24) !important;
+            border-left: 1px solid rgba(255, 248, 226, 0.14) !important;
+            border-right: 1px solid rgba(90, 72, 36, 0.26) !important;
+            border-bottom: 1px solid rgba(76, 60, 30, 0.36) !important;
+            box-shadow:
+                0 3px 0 rgba(92, 74, 38, 0.48),
+                inset 0 1px 0 rgba(255, 248, 226, 0.26) !important;
+            transition: transform .15s cubic-bezier(0.22, 1, 0.36, 1), background-color .15s ease, box-shadow .15s ease !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"]:hover,
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"]:hover {
-            transform: translateY(-1px) !important;
-            box-shadow: 0 2px 0 rgba(90, 72, 36, 0.45), inset 0 1px 0 rgba(255, 248, 226, 0.32) !important;
+            transform: translateY(-2px) !important;
+            box-shadow:
+                0 5px 0 rgba(88, 70, 34, 0.62),
+                0 8px 14px rgba(0, 0, 0, 0.28),
+                inset 0 1.5px 0 rgba(255, 250, 232, 0.46) !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"],
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] {
             transform: translateY(-2px) !important;
+            border-top: 1.5px solid #F3E5BF !important;
+            border-bottom: 1px solid #6D5832 !important;
             box-shadow:
-                0 3px 0 #7D683F,
-                0 8px 16px rgba(0, 0, 0, 0.34),
-                inset 0 1px 0 rgba(255, 250, 232, 0.62),
-                inset 0 -1px 0 rgba(105, 86, 48, 0.35) !important;
+                0 4px 0 #6A5630,
+                0 5px 0 rgba(42, 33, 18, 0.55),
+                0 10px 18px rgba(0, 0, 0, 0.38),
+                inset 0 2px 0 rgba(255, 252, 240, 0.72),
+                inset 0 -1.5px 0 rgba(105, 86, 48, 0.38) !important;
         }
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"]:active,
         div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"]:active {
-            transform: translateY(1px) !important;
-            box-shadow: 0 1px 0 #7D683F, inset 0 2px 4px rgba(0, 0, 0, 0.22) !important;
+            transform: translateY(2px) !important;
+            box-shadow: 0 1px 0 #6A5630, inset 0 2px 5px rgba(0, 0, 0, 0.28) !important;
         }
 
-        /* 3D Recessed Sub-Tab Channel & Raised Active Pill */
+        /* 3D Recessed Sub-Tab Channel & Raised Machined Pills */
         div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] {
-            background: rgba(6, 7, 11, 0.94) !important;
+            padding: 6px 8px 8px !important;
+            background: rgba(6, 7, 11, 0.96) !important;
             box-shadow:
-                inset 0 3px 8px rgba(0, 0, 0, 0.88),
-                inset 0 -1px 0 rgba(255, 255, 255, 0.08),
-                0 6px 18px rgba(0, 0, 0, 0.55) !important;
+                inset 0 3px 9px rgba(0, 0, 0, 0.90),
+                inset 0 -1px 0 rgba(255, 255, 255, 0.10),
+                0 8px 20px rgba(0, 0, 0, 0.62) !important;
+        }
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+            border-top: 1px solid rgba(255, 255, 255, 0.10) !important;
+            border-bottom: 1px solid rgba(0, 0, 0, 0.70) !important;
+            background: linear-gradient(180deg, rgba(26, 30, 42, 0.72) 0%, rgba(12, 14, 20, 0.86) 100%) !important;
+            box-shadow:
+                0 3px 0 rgba(4, 5, 8, 0.92),
+                inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+        }
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"]:hover,
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"]:hover {
+            transform: translateY(-1.5px) !important;
+            border-top-color: rgba(232, 198, 122, 0.45) !important;
+            box-shadow:
+                0 4px 0 rgba(4, 5, 8, 0.95),
+                0 6px 14px rgba(0, 0, 0, 0.55),
+                inset 0 1px 0 rgba(252, 234, 192, 0.22) !important;
         }
         div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"],
         div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] {
-            transform: translateY(-1px) !important;
+            transform: translateY(-2px) !important;
+            border-top: 1.5px solid #ECD8A8 !important;
+            border-bottom: 1px solid #624E29 !important;
             box-shadow:
-                0 3px 0 #6C5730,
-                0 6px 14px rgba(0, 0, 0, 0.62),
-                inset 0 1px 0 rgba(255, 245, 214, 0.48) !important;
+                0 4px 0 #624E29,
+                0 5px 0 rgba(12, 10, 6, 0.85),
+                0 10px 18px rgba(0, 0, 0, 0.72),
+                inset 0 2px 0 rgba(255, 248, 224, 0.62) !important;
         }
 
         /* 3D Floating Obsidian Cards & KPI Metrics with Perspective Tilt on Hover */
@@ -5396,88 +5433,152 @@ def _render_streamlit_app() -> None:
                 inset 0 -1px 0 rgba(255, 255, 255, 0.07) !important;
         }
 
-        /* 3D Tactile Push Buttons (Raised Keycap + Physical Press-Down) */
+        /* 3D Tactile Hardware Push Buttons (Machined Keycap + Visible 3D Base Skirt) */
         [data-testid="stButton"] > button,
-        [data-testid="stDownloadButton"] > button {
-            background: linear-gradient(175deg, rgba(28, 32, 44, 0.92) 0%, rgba(11, 13, 19, 0.96) 100%) !important;
-            border-top: 1px solid rgba(255, 255, 255, 0.16) !important;
-            border-bottom: 1px solid rgba(0, 0, 0, 0.82) !important;
+        [data-testid="stDownloadButton"] > button,
+        [data-testid="stFormSubmitButton"] > button {
+            background: linear-gradient(180deg, #2A3246 0%, #171C2A 54%, #0E121C 100%) !important;
+            border-top: 1.5px solid rgba(255, 255, 255, 0.28) !important;
+            border-left: 1px solid rgba(255, 255, 255, 0.14) !important;
+            border-right: 1px solid rgba(255, 255, 255, 0.10) !important;
+            border-bottom: 1px solid #040508 !important;
             box-shadow:
-                0 4px 0 rgba(6, 7, 11, 0.95),
-                0 10px 20px -4px rgba(0, 0, 0, 0.78),
-                inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+                0 5px 0 #1B2232,
+                0 6px 0 #040507,
+                0 14px 24px -4px rgba(0, 0, 0, 0.90),
+                inset 0 1.5px 0 rgba(255, 255, 255, 0.22),
+                inset 0 -2px 0 rgba(0, 0, 0, 0.62) !important;
             transform: translateY(0);
-            transition: transform .15s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .15s ease, border-color .18s ease !important;
+            transition: transform .14s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .14s ease, border-color .16s ease !important;
         }
         [data-testid="stButton"] > button:hover,
-        [data-testid="stDownloadButton"] > button:hover {
+        [data-testid="stDownloadButton"] > button:hover,
+        [data-testid="stFormSubmitButton"] > button:hover {
+            background: linear-gradient(180deg, #323B52 0%, #1C2232 54%, #111521 100%) !important;
+            border-top-color: rgba(252, 234, 192, 0.65) !important;
+            border-left-color: rgba(232, 198, 122, 0.38) !important;
+            border-right-color: rgba(232, 198, 122, 0.38) !important;
             transform: translateY(-2px) !important;
             box-shadow:
-                0 6px 0 rgba(6, 7, 11, 0.95),
-                0 14px 26px -4px rgba(0, 0, 0, 0.85),
-                0 0 22px rgba(232, 198, 122, 0.18),
-                inset 0 1px 0 rgba(252, 234, 192, 0.24) !important;
+                0 7px 0 #242D42,
+                0 8px 0 #040507,
+                0 18px 30px -4px rgba(0, 0, 0, 0.94),
+                0 0 26px rgba(232, 198, 122, 0.22),
+                inset 0 2px 0 rgba(252, 234, 192, 0.36),
+                inset 0 -2px 0 rgba(0, 0, 0, 0.65) !important;
         }
         [data-testid="stButton"] > button:active,
-        [data-testid="stDownloadButton"] > button:active {
-            transform: translateY(2px) !important;
+        [data-testid="stDownloadButton"] > button:active,
+        [data-testid="stFormSubmitButton"] > button:active {
+            transform: translateY(3px) !important;
             box-shadow:
-                0 1px 0 rgba(6, 7, 11, 0.95),
-                0 3px 8px rgba(0, 0, 0, 0.75),
-                inset 0 2px 4px rgba(0, 0, 0, 0.45) !important;
+                0 1px 0 #1B2232,
+                0 2px 0 #040507,
+                0 4px 10px rgba(0, 0, 0, 0.80),
+                inset 0 2px 6px rgba(0, 0, 0, 0.58) !important;
         }
-        [data-testid="stButton"] > button[kind="primary"] {
-            background: #B59B69 !important;
+        [data-testid="stButton"] > button[kind="primary"],
+        [data-testid="stFormSubmitButton"] > button[kind="primary"] {
+            background: #BE9F66 !important;
             background-image: none !important;
-            border-top: 1px solid #DEC89B !important;
-            border-bottom: 1px solid #74603A !important;
+            border-top: 1.5px solid #F3E4BC !important;
+            border-left: 1px solid #DFC896 !important;
+            border-right: 1px solid #8E7546 !important;
+            border-bottom: 1px solid #5B4927 !important;
             box-shadow:
-                0 4px 0 #705C36,
-                0 10px 22px -4px rgba(0, 0, 0, 0.78),
-                inset 0 1px 0 rgba(255, 247, 224, 0.46) !important;
+                0 5px 0 #6C5730,
+                0 6px 0 #20190C,
+                0 14px 26px -4px rgba(0, 0, 0, 0.90),
+                inset 0 2px 0 rgba(255, 250, 232, 0.68),
+                inset 0 -2px 0 rgba(108, 86, 44, 0.45) !important;
             transform: translateY(0) !important;
         }
-        [data-testid="stButton"] > button[kind="primary"]:hover {
-            background: #C4AB79 !important;
+        [data-testid="stButton"] > button[kind="primary"]:hover,
+        [data-testid="stFormSubmitButton"] > button[kind="primary"]:hover {
+            background: #CCB17A !important;
+            border-top-color: #FFF5D8 !important;
             transform: translateY(-2px) !important;
             box-shadow:
-                0 6px 0 #705C36,
-                0 14px 26px -4px rgba(0, 0, 0, 0.84),
-                inset 0 1px 0 rgba(255, 250, 232, 0.56) !important;
+                0 7px 0 #6C5730,
+                0 8px 0 #20190C,
+                0 18px 32px -4px rgba(0, 0, 0, 0.94),
+                0 0 24px rgba(232, 198, 122, 0.24),
+                inset 0 2px 0 rgba(255, 252, 240, 0.78),
+                inset 0 -2px 0 rgba(108, 86, 44, 0.48) !important;
         }
-        [data-testid="stButton"] > button[kind="primary"]:active {
-            transform: translateY(2px) !important;
+        [data-testid="stButton"] > button[kind="primary"]:active,
+        [data-testid="stFormSubmitButton"] > button[kind="primary"]:active {
+            transform: translateY(3px) !important;
             box-shadow:
-                0 1px 0 #705C36,
-                0 4px 10px rgba(0, 0, 0, 0.70),
-                inset 0 2px 5px rgba(80, 62, 28, 0.40) !important;
+                0 1px 0 #6C5730,
+                0 2px 0 #20190C,
+                0 4px 10px rgba(0, 0, 0, 0.76),
+                inset 0 2px 6px rgba(72, 56, 24, 0.48) !important;
         }
 
-        /* 3D Embossed Pills, Segmented Controls, Recessed Inputs & Metallic Pins */
+        /* 3D Embossed Pills, Segmented Controls, Radio Switches, Link Buttons & Recessed Inputs */
         .soft-pill,
         .sess-pill,
         .fng-pill,
         .pill-chip,
         .ret-pill {
             box-shadow:
-                0 3px 8px rgba(0, 0, 0, 0.65),
-                inset 0 1px 0 rgba(255, 255, 255, 0.14),
-                inset 0 -1px 0 rgba(0, 0, 0, 0.60) !important;
+                0 3px 0 rgba(5, 6, 10, 0.82),
+                0 6px 12px rgba(0, 0, 0, 0.65),
+                inset 0 1px 0 rgba(255, 255, 255, 0.18),
+                inset 0 -1px 0 rgba(0, 0, 0, 0.62) !important;
         }
         [data-testid="stButtonGroup"] button {
+            background: linear-gradient(180deg, #252C3E 0%, #141925 100%) !important;
+            border-top: 1.5px solid rgba(255, 255, 255, 0.22) !important;
+            border-bottom: 1px solid #040508 !important;
             box-shadow:
-                0 3px 0 rgba(6, 7, 11, 0.90),
-                0 6px 12px rgba(0, 0, 0, 0.55),
-                inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
-            transition: transform .15s ease, box-shadow .15s ease, background-color .15s ease !important;
+                0 4px 0 #181E2C,
+                0 5px 0 #040507,
+                0 10px 18px -4px rgba(0, 0, 0, 0.78),
+                inset 0 1.5px 0 rgba(255, 255, 255, 0.18) !important;
+            transition: transform .14s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .14s ease, background-color .15s ease !important;
+        }
+        [data-testid="stButtonGroup"] button:hover {
+            transform: translateY(-2px) !important;
+            box-shadow:
+                0 6px 0 #20283A,
+                0 12px 20px -4px rgba(0, 0, 0, 0.85),
+                inset 0 1.5px 0 rgba(252, 234, 192, 0.30) !important;
+        }
+        [data-testid="stButtonGroup"] button:active {
+            transform: translateY(2px) !important;
+            box-shadow: 0 1px 0 #181E2C, inset 0 2px 4px rgba(0, 0, 0, 0.50) !important;
         }
         [data-testid="stButtonGroup"] button[aria-pressed="true"],
         [data-testid="stButtonGroup"] button[kind="segmented_controlActive"] {
-            transform: translateY(-1px) !important;
+            background: #BE9F66 !important;
+            background-image: none !important;
+            border-top: 1.5px solid #F3E4BC !important;
+            border-bottom: 1px solid #604D29 !important;
+            transform: translateY(-1.5px) !important;
             box-shadow:
-                0 3px 0 #705C36,
-                0 8px 16px rgba(0, 0, 0, 0.62),
-                inset 0 1px 0 rgba(255, 248, 226, 0.48) !important;
+                0 4px 0 #6C5730,
+                0 5px 0 #1D170B,
+                0 10px 18px rgba(0, 0, 0, 0.72),
+                inset 0 2px 0 rgba(255, 250, 232, 0.64) !important;
+        }
+        .scan-card a {
+            border-top: 1.5px solid #FFF4D2 !important;
+            border-bottom: 1px solid #6A5630 !important;
+            box-shadow:
+                0 4px 0 #705C36,
+                0 10px 18px -4px rgba(0, 0, 0, 0.80),
+                inset 0 1.5px 0 rgba(255, 252, 240, 0.65) !important;
+            transition: transform .14s ease, box-shadow .14s ease !important;
+        }
+        .scan-card a:hover {
+            transform: translateY(-2px) !important;
+            box-shadow: 0 6px 0 #705C36, 0 14px 24px -4px rgba(0, 0, 0, 0.88) !important;
+        }
+        .scan-card a:active {
+            transform: translateY(2px) !important;
+            box-shadow: 0 1px 0 #705C36 !important;
         }
         input, textarea,
         [data-baseweb="input"],
