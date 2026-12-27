@@ -52,6 +52,7 @@ from upbit_paper_trader import (
     KRW_BTC,
     KST,
     SCALP_MAX_SPREAD_PCT,
+    SELL_FEE_RATE,
     STABLECOIN_TICKERS,
     UpbitPublicAPI,
     _account_lock,
@@ -70,11 +71,19 @@ UPBIT_WS_URL = "wss://api.upbit.com/websocket/v1"
 DEFAULT_REALTIME_STATUS_PATH = Path(__file__).resolve().parent / "data" / "upbit_realtime_status.json"
 
 HYBRID_ENTRY_BAR_MINUTES = 1
-HYBRID_MIN_1M_ATR_PCT = 0.14
+HYBRID_MIN_1M_ATR_PCT = 0.24  # Must clearly clear Upbit 0.10% fee + spread friction
 HYBRID_MAX_HOLD_MINUTES = 90
-HYBRID_REENTRY_COOLDOWN_SECONDS = 180
+HYBRID_REENTRY_COOLDOWN_SECONDS = 900  # 15m per-ticker cooldown (prevents ping-pong churn)
+HYBRID_GLOBAL_ENTRY_SPACING_SECONDS = 180  # Min 3m between ANY new buys (blocks correlated batch buys)
+HYBRID_MAX_ENTRIES_PER_HOUR = 3  # Hard hourly cap to prevent fee-bleeding overtrading
+HYBRID_MAX_HOLDINGS = 3  # Concentrated top-3 slots instead of 5 correlated coins
+HYBRID_MAX_ENTRIES_PER_CYCLE = 1
 HYBRID_TRADE_WINDOW_SECONDS = 30.0
-HYBRID_MIN_ENTRY_SCORE = 62
+HYBRID_MIN_ENTRY_SCORE = 74  # High-conviction setups only
+HYBRID_MAX_SPREAD_PCT = 0.18  # Tighter spread ceiling for low-slippage execution
+HYBRID_ROUND_TRIP_FEE_PCT = (BUY_FEE_RATE + SELL_FEE_RATE) * 100.0  # 0.10%
+HYBRID_MIN_TARGET_FEE_MULTIPLE = 6.0  # Expected TP% must be >= 6x (fee + spread)
+HYBRID_MIN_TARGET_PCT = 1.60  # Minimum +1.60% target so net profit easily beats fees
 
 
 def _env_float(name: str, default: float, *, minimum: float = 0.1) -> float:
@@ -110,8 +119,12 @@ class RealtimeScalpConfig:
     entry_bar_minutes: int = HYBRID_ENTRY_BAR_MINUTES
     max_hold_minutes: int = HYBRID_MAX_HOLD_MINUTES
     reentry_cooldown_seconds: int = HYBRID_REENTRY_COOLDOWN_SECONDS
+    global_entry_spacing_seconds: int = HYBRID_GLOBAL_ENTRY_SPACING_SECONDS
+    max_entries_per_hour: int = HYBRID_MAX_ENTRIES_PER_HOUR
+    max_holdings: int = HYBRID_MAX_HOLDINGS
+    max_entries_per_cycle: int = HYBRID_MAX_ENTRIES_PER_CYCLE
     min_entry_score: int = HYBRID_MIN_ENTRY_SCORE
-    max_spread_pct: float = SCALP_MAX_SPREAD_PCT
+    max_spread_pct: float = HYBRID_MAX_SPREAD_PCT
     min_1m_atr_pct: float = HYBRID_MIN_1M_ATR_PCT
     data_path: Path = DEFAULT_DATA_PATH
     status_path: Path = DEFAULT_REALTIME_STATUS_PATH
@@ -137,8 +150,14 @@ class RealtimeScalpConfig:
             top_market_limit=_env_int("UPBIT_SCALP_TOP_MARKETS", 20, minimum=5),
             entry_bar_minutes=_env_int("UPBIT_SCALP_BAR_MINUTES", HYBRID_ENTRY_BAR_MINUTES, minimum=1),
             max_hold_minutes=_env_int("UPBIT_SCALP_MAX_HOLD_MINUTES", HYBRID_MAX_HOLD_MINUTES, minimum=10),
-            reentry_cooldown_seconds=_env_int("UPBIT_SCALP_COOLDOWN_SECONDS", HYBRID_REENTRY_COOLDOWN_SECONDS, minimum=30),
-            min_entry_score=_env_int("UPBIT_SCALP_MIN_SCORE", HYBRID_MIN_ENTRY_SCORE, minimum=45),
+            reentry_cooldown_seconds=_env_int("UPBIT_SCALP_COOLDOWN_SECONDS", HYBRID_REENTRY_COOLDOWN_SECONDS, minimum=60),
+            global_entry_spacing_seconds=_env_int("UPBIT_SCALP_GLOBAL_SPACING_SECONDS", HYBRID_GLOBAL_ENTRY_SPACING_SECONDS, minimum=30),
+            max_entries_per_hour=_env_int("UPBIT_SCALP_MAX_ENTRIES_PER_HOUR", HYBRID_MAX_ENTRIES_PER_HOUR, minimum=1),
+            max_holdings=_env_int("UPBIT_SCALP_MAX_HOLDINGS", HYBRID_MAX_HOLDINGS, minimum=1),
+            max_entries_per_cycle=_env_int("UPBIT_SCALP_MAX_ENTRIES_PER_CYCLE", HYBRID_MAX_ENTRIES_PER_CYCLE, minimum=1),
+            min_entry_score=_env_int("UPBIT_SCALP_MIN_SCORE", HYBRID_MIN_ENTRY_SCORE, minimum=50),
+            max_spread_pct=_env_float("UPBIT_SCALP_MAX_SPREAD_PCT", HYBRID_MAX_SPREAD_PCT, minimum=0.05),
+            min_1m_atr_pct=_env_float("UPBIT_SCALP_MIN_1M_ATR_PCT", HYBRID_MIN_1M_ATR_PCT, minimum=0.10),
             data_path=Path(data_path),
             status_path=Path(status_path),
             regime_cache_path=Path(regime_cache_path),
@@ -482,7 +501,7 @@ def find_hybrid_scalp_candidate(
     btc_regime_ok: bool,
     turnover_24h: float = 0.0,
     min_score: int = HYBRID_MIN_ENTRY_SCORE,
-    max_spread_pct: float = SCALP_MAX_SPREAD_PCT,
+    max_spread_pct: float = HYBRID_MAX_SPREAD_PCT,
     min_atr_pct: float = HYBRID_MIN_1M_ATR_PCT,
     now_epoch: float | None = None,
 ) -> dict[str, Any] | None:
@@ -519,9 +538,9 @@ def find_hybrid_scalp_candidate(
     if bar_close <= 0 or atr <= 0 or vol_ma <= 0:
         return None
 
-    # Low-volatility sleep filter: 1m ATR must exceed fee + spread friction
+    # Low-volatility sleep filter: 1m ATR must clearly exceed fee + spread friction
     atr_pct = (atr / bar_close) * 100.0
-    min_atr_needed = max(min_atr_pct, (spread_pct or 0.0) + 0.08)
+    min_atr_needed = max(min_atr_pct, (spread_pct or 0.05) + 0.15)
     if atr_pct < min_atr_needed:
         return None
 
@@ -652,14 +671,20 @@ def find_hybrid_scalp_candidate(
     if score < min_score:
         return None
 
-    # Tight fee-aware hybrid brackets: SL -0.6%..-1.6%, TP +1.0%..+2.8%, R:R >= 1.6:1
-    raw_sl = max(atr * 2.2, live_buy_price * 0.006)
-    sl_dist = min(raw_sl, live_buy_price * 0.016)
-    raw_tp = max(atr * 3.6, sl_dist * 1.6, live_buy_price * 0.010)
-    tp_dist = min(raw_tp, live_buy_price * 0.028)
+    # Fee-aware noise-resistant brackets: SL -1.0%..-2.0%, TP +1.8%..+4.2%, R:R >= 1.8:1
+    raw_sl = max(atr * 2.5, live_buy_price * 0.010)
+    sl_dist = min(raw_sl, live_buy_price * 0.020)
+    raw_tp = max(atr * 4.5, sl_dist * 1.8, live_buy_price * 0.018)
+    tp_dist = min(raw_tp, live_buy_price * 0.042)
     stop_price = live_buy_price - sl_dist
     target_price = live_buy_price + tp_dist
     if not (0 < stop_price < live_buy_price < target_price):
+        return None
+
+    # Hard Fee-to-Target guard: expected profit must clear round-trip fee+spread by >= 6x and >= +1.6%
+    est_round_trip_cost_pct = HYBRID_ROUND_TRIP_FEE_PCT + max(float(spread_pct or 0.05), 0.05)
+    tp_pct = (tp_dist / live_buy_price) * 100.0
+    if tp_pct < max(HYBRID_MIN_TARGET_PCT, est_round_trip_cost_pct * HYBRID_MIN_TARGET_FEE_MULTIPLE):
         return None
 
     return {
@@ -676,6 +701,8 @@ def find_hybrid_scalp_candidate(
         "tv_tags": ", ".join(tags[:4]) or "1m 하이브리드 스캘핑",
         "scalp_rvol": round(rvol, 2),
         "spread_pct": spread_pct,
+        "est_round_trip_cost_pct": round(est_round_trip_cost_pct, 4),
+        "fee_cover_multiple": round(tp_pct / max(est_round_trip_cost_pct, 1e-6), 2),
         "orderbook_imbalance": imbalance,
         "buy_pressure_ratio": buy_ratio,
         "trade_strength_pct": trade_strength,
@@ -710,21 +737,21 @@ def evaluate_realtime_tick_exit(
     pnl_pct = (live_price / buy_p - 1.0) * 100.0
     best_pct = (peak_p / buy_p - 1.0) * 100.0
 
-    # 4-stage real-time trailing stop ratchet (locks profit instantly on live spike!)
+    # 4-stage fee-aware real-time trailing stop ratchet (locks net profit after 0.10% fee + spread!)
     effective_stop = stop_p
-    if best_pct >= 3.0:
-        effective_stop = max(effective_stop, buy_p * 1.022, peak_p * 0.995)
-    elif best_pct >= 2.2:
-        effective_stop = max(effective_stop, buy_p * 1.015, peak_p * 0.9945)
-    elif best_pct >= 1.4:
-        effective_stop = max(effective_stop, buy_p * 1.0075, peak_p * 0.994)
-    elif best_pct >= 0.8:
-        effective_stop = max(effective_stop, buy_p * 1.002)
+    if best_pct >= 4.0:
+        effective_stop = max(effective_stop, buy_p * 1.030, peak_p * 0.994)
+    elif best_pct >= 2.8:
+        effective_stop = max(effective_stop, buy_p * 1.019, peak_p * 0.9935)
+    elif best_pct >= 1.8:
+        effective_stop = max(effective_stop, buy_p * 1.010, peak_p * 0.9935)
+    elif best_pct >= 1.2:
+        effective_stop = max(effective_stop, buy_p * 1.0045)
     updated_stop = round(effective_stop, 8) if effective_stop > stop_p * 1.0001 else None
 
     # 1. Instant Stop-Loss / Trailing Profit Stop
     if live_price <= effective_stop:
-        is_profit_stop = live_price >= buy_p * 1.001
+        is_profit_stop = live_price >= buy_p * 1.002
         side_lbl = "목표익절" if is_profit_stop else "손절"
         reason = (
             f"⚡ 실시간 1초 트레일링 익절 ({pnl_pct:+.2f}% · 고점 {best_pct:+.2f}%)"
@@ -758,27 +785,18 @@ def evaluate_realtime_tick_exit(
         except ValueError:
             pass
 
-    # 4. 1-minute micro-trend breakdown exit (optional when 1m candle exists)
+    # 4. High-conviction overbought take-profit ONLY when net gain comfortably beats fees (+1.6%+)
+    # (Premature -0.40% EMA9/VWAP micro-dip dumping removed to prevent fee-bleeding stop-outs on noise)
     if frame_1m is not None and len(frame_1m) >= 25:
         try:
             df = _add_scalp_indicators(frame_1m)
             cur = df.iloc[-1]
-            ema9 = float(cur["ema9"])
-            vwap20 = float(cur["vwap20"])
             rsi7 = float(cur["rsi7"]) if np.isfinite(cur["rsi7"]) else 50.0
-            if rsi7 >= 80.0 and pnl_pct >= 0.6:
+            if rsi7 >= 85.0 and pnl_pct >= 1.60:
                 return (
                     True,
-                    "시그널 매도",
+                    "목표익절",
                     f"⚡ 실시간 과열 익절 (1m RSI7 {rsi7:.0f} · {pnl_pct:+.2f}%)",
-                    updated_stop,
-                    peak_p,
-                )
-            if live_price < ema9 and live_price < vwap20 and pnl_pct <= -0.40:
-                return (
-                    True,
-                    "시그널 매도",
-                    f"⚡ 실시간 단기이탈 (EMA9·VWAP 하회 · {pnl_pct:+.2f}%)",
                     updated_stop,
                     peak_p,
                 )
@@ -920,6 +938,43 @@ def process_realtime_exits(
     return closed_events
 
 
+def _recent_entry_pacing_blocked(
+    account: dict[str, Any],
+    now_ts: datetime,
+    *,
+    global_spacing_seconds: int = HYBRID_GLOBAL_ENTRY_SPACING_SECONDS,
+    max_entries_per_hour: int = HYBRID_MAX_ENTRIES_PER_HOUR,
+) -> tuple[bool, str]:
+    """Block fee-bleeding overtrading via global buy spacing and rolling hourly cap."""
+    hourly_buys = 0
+    for event in reversed(account.get("trade_logs", [])[-80:]):
+        if event.get("side") != "매수":
+            continue
+        ts_raw = str(event.get("timestamp") or "")
+        if not ts_raw:
+            continue
+        try:
+            ev_dt = datetime.fromisoformat(ts_raw)
+            if ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=KST)
+            else:
+                ev_dt = ev_dt.astimezone(KST)
+        except ValueError:
+            continue
+        age_sec = (now_ts - ev_dt).total_seconds()
+        if age_sec < 0:
+            continue
+        if global_spacing_seconds > 0 and age_sec < global_spacing_seconds:
+            return True, f"전역 진입 간격 대기 ({int(global_spacing_seconds - age_sec)}초 남음)"
+        if age_sec <= 3600.0:
+            hourly_buys += 1
+        else:
+            break
+    if max_entries_per_hour > 0 and hourly_buys >= max_entries_per_hour:
+        return True, f"시간당 매수 상한 도달 ({hourly_buys}/{max_entries_per_hour}회)"
+    return False, ""
+
+
 def process_realtime_entries(
     candidates: list[dict[str, Any]],
     frames_1m: dict[str, pd.DataFrame],
@@ -931,7 +986,10 @@ def process_realtime_entries(
     ai_evaluator: Callable[..., AIDecision] | None = None,
     broker_executor: Any | None = None,
     reentry_cooldown_seconds: int = HYBRID_REENTRY_COOLDOWN_SECONDS,
-    max_entries_per_cycle: int = 2,
+    global_entry_spacing_seconds: int = HYBRID_GLOBAL_ENTRY_SPACING_SECONDS,
+    max_entries_per_hour: int = HYBRID_MAX_ENTRIES_PER_HOUR,
+    max_holdings: int = HYBRID_MAX_HOLDINGS,
+    max_entries_per_cycle: int = HYBRID_MAX_ENTRIES_PER_CYCLE,
 ) -> list[dict[str, Any]]:
     """Apply hybrid entries under dual Gemini AI filter mode ('regime_cache' default or 'per_trade')."""
     if not candidates:
@@ -954,10 +1012,11 @@ def process_realtime_entries(
     date_key = now.strftime("%Y%m%d")
     tick_id = now.strftime("%Y%m%d_%H%M%S")
     entries: list[dict[str, Any]] = []
+    effective_max_holdings = max(1, min(int(max_holdings), MAX_HOLDINGS))
 
     with _account_lock(path):
         account = load_account(path, persist_migration=False)
-        if len(account.get("holdings", {})) >= MAX_HOLDINGS:
+        if len(account.get("holdings", {})) >= effective_max_holdings:
             return []
 
         circuit_on, circuit_msg = _scalp_circuit_breaker_active(account, now)
@@ -971,9 +1030,23 @@ def process_realtime_entries(
         setattr(process_realtime_entries, "_last_circuit_log_at", 0.0)
         account.pop("scalp_circuit_until", None)
 
+        paced, pace_reason = _recent_entry_pacing_blocked(
+            account,
+            now,
+            global_spacing_seconds=global_entry_spacing_seconds,
+            max_entries_per_hour=max_entries_per_hour,
+        )
+        if paced:
+            now_mono = time.monotonic()
+            last_pace_log = getattr(process_realtime_entries, "_last_pace_log_at", 0.0)
+            if now_mono - last_pace_log >= 180.0:
+                LOGGER.info("업비트 하이브리드 과매매/수수료 방어 보류: %s", pace_reason)
+                setattr(process_realtime_entries, "_last_pace_log_at", now_mono)
+            return []
+
         dirty = False
         for candidate in candidates:
-            if len(account["holdings"]) >= MAX_HOLDINGS or len(entries) >= max_entries_per_cycle:
+            if len(account["holdings"]) >= effective_max_holdings or len(entries) >= max_entries_per_cycle:
                 break
             ticker = str(candidate["ticker"]).upper()
             if ticker in account["holdings"]:
@@ -989,8 +1062,9 @@ def process_realtime_entries(
             ) or not (stop_price < entry_price < target_price):
                 continue
 
-            slots_left = MAX_HOLDINGS - len(account["holdings"])
-            allocation = min(float(account["cash"]) / max(slots_left, 1), INITIAL_CAPITAL * 0.2)
+            slots_left = effective_max_holdings - len(account["holdings"])
+            per_slot_cap = INITIAL_CAPITAL * min(0.32, 1.0 / max(effective_max_holdings, 1))
+            allocation = min(float(account["cash"]) / max(slots_left, 1), per_slot_cap)
             quantity = math.floor(allocation / (entry_price * (1 + BUY_FEE_RATE)) * 100_000_000) / 100_000_000
             if quantity <= 0:
                 continue
@@ -1107,6 +1181,7 @@ def process_realtime_entries(
                 quantity=quantity,
                 fee_tax=buy_fee,
                 reason=entry_reason,
+                event_time=now,
             )
             entry_summary = {
                 "ticker": ticker,
@@ -1492,6 +1567,10 @@ class UpbitRealtimeScalper:
                             cached_regime=self.cached_regime,
                             broker_executor=executor,
                             reentry_cooldown_seconds=self.config.reentry_cooldown_seconds,
+                            global_entry_spacing_seconds=self.config.global_entry_spacing_seconds,
+                            max_entries_per_hour=self.config.max_entries_per_hour,
+                            max_holdings=self.config.max_holdings,
+                            max_entries_per_cycle=self.config.max_entries_per_cycle,
                         )
                         if entries:
                             self.entries_session += len(entries)
@@ -1660,6 +1739,10 @@ def run_hybrid_once_sync(
             cached_regime=scalper.cached_regime,
             broker_executor=executor,
             reentry_cooldown_seconds=cfg.reentry_cooldown_seconds,
+            global_entry_spacing_seconds=cfg.global_entry_spacing_seconds,
+            max_entries_per_hour=cfg.max_entries_per_hour,
+            max_holdings=cfg.max_holdings,
+            max_entries_per_cycle=cfg.max_entries_per_cycle,
         )
         return {
             "account": load_account(data_path),

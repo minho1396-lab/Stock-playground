@@ -2570,8 +2570,8 @@ def _render_paper_dashboard(
                 )
                 st.caption(daemon_txt + reg_txt)
                 st.caption(
-                    "🪙 코인 봇 포지션: 하이브리드 실시간 스캘핑 · 청산 1초 WebSocket 감시(4단계 트레일링 +0.8%→+1.4%→+2.2%→+3.0% · 90분 시간청산) · "
-                    "진입 1분봉+실시간 호가불균형·30초 체결강도 · 호가스프레드 ≤0.25% · 연속 3회 손절 시 2시간 냉각기 · 일일 횟수 무제한"
+                    "🪙 코인 봇 포지션: 수수료 방어형 하이브리드 실시간 스캘핑 · 청산 1초 WebSocket 감시(손절 -1.0~-2.0% · 4단계 트레일링 +1.2%→+1.8%→+2.8%→+4.0% · 노이즈 조기투매 차단) · "
+                    "진입 A급 74점+ & 목표수익 ≥ 왕복수수료·스프레드 6배(+1.8%+) · 최대 3종목 · 시간당 3회 · 종목 재진입 15분 / 전역 3분 간격 · 연속 3회 손절 시 2시간 냉각기"
                 )
             elif supports_mid_long_mode:
                 st.caption(
@@ -5241,6 +5241,280 @@ def _render_streamlit_app() -> None:
             .tv-signal-grid, .scan-card-grid { grid-template-columns: 1fr; }
             [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
             [data-testid="stColumn"] { width: 100% !important; flex: 1 1 100% !important; }
+        }
+
+        /* =====================================================================
+           3D TACTILE DEPTH & ELEVATION SYSTEM (Obsidian Slab + Matte Champagne)
+           ===================================================================== */
+        .eldo-bar {
+            padding: 12px 18px !important;
+            border-radius: 16px !important;
+            background: linear-gradient(170deg, rgba(22, 25, 34, 0.90) 0%, rgba(8, 9, 14, 0.94) 100%) !important;
+            border: 1px solid rgba(255, 255, 255, 0.10) !important;
+            box-shadow:
+                0 16px 36px -10px rgba(0, 0, 0, 0.88),
+                0 3px 0 rgba(18, 20, 28, 0.92),
+                inset 0 1px 0 rgba(255, 255, 255, 0.14),
+                inset 0 -1px 0 rgba(0, 0, 0, 0.72) !important;
+        }
+        .brand-icon {
+            box-shadow:
+                0 6px 16px rgba(0, 0, 0, 0.78),
+                0 3px 0 rgba(90, 72, 38, 0.65),
+                0 0 22px rgba(232, 198, 122, 0.22),
+                inset 0 1px 1px rgba(252, 234, 192, 0.45),
+                inset 0 -2px 3px rgba(0, 0, 0, 0.70) !important;
+            transform: perspective(400px) translateZ(0);
+            transition: transform .22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .22s ease !important;
+        }
+        .brand-icon:hover {
+            transform: perspective(400px) translateY(-2px) rotateX(6deg) !important;
+        }
+
+        /* 3D Sculpted Main Champagne Gold Dock (Flat Matte Surface + Physical Bevel) */
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] {
+            box-shadow:
+                0 4px 0 #705D38,
+                0 18px 34px -6px rgba(0, 0, 0, 0.86),
+                inset 0 1px 0 rgba(255, 245, 218, 0.34),
+                inset 0 -2px 0 rgba(88, 70, 36, 0.48) !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"],
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"] {
+            transition: transform .16s cubic-bezier(0.22, 1, 0.36, 1), background-color .15s ease, box-shadow .16s ease !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"]:hover,
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"]:hover {
+            transform: translateY(-1px) !important;
+            box-shadow: 0 2px 0 rgba(90, 72, 36, 0.45), inset 0 1px 0 rgba(255, 248, 226, 0.32) !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"],
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] {
+            transform: translateY(-2px) !important;
+            box-shadow:
+                0 3px 0 #7D683F,
+                0 8px 16px rgba(0, 0, 0, 0.34),
+                inset 0 1px 0 rgba(255, 250, 232, 0.62),
+                inset 0 -1px 0 rgba(105, 86, 48, 0.35) !important;
+        }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [role="tab"]:active,
+        div[data-testid="stMainBlockContainer"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"]:active {
+            transform: translateY(1px) !important;
+            box-shadow: 0 1px 0 #7D683F, inset 0 2px 4px rgba(0, 0, 0, 0.22) !important;
+        }
+
+        /* 3D Recessed Sub-Tab Channel & Raised Active Pill */
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] {
+            background: rgba(6, 7, 11, 0.94) !important;
+            box-shadow:
+                inset 0 3px 8px rgba(0, 0, 0, 0.88),
+                inset 0 -1px 0 rgba(255, 255, 255, 0.08),
+                0 6px 18px rgba(0, 0, 0, 0.55) !important;
+        }
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [role="tab"][aria-selected="true"],
+        div[data-testid="stMainBlockContainer"] [role="tabpanel"] div[data-testid="stTabs"] [role="tablist"] [data-baseweb="tab"][aria-selected="true"] {
+            transform: translateY(-1px) !important;
+            box-shadow:
+                0 3px 0 #6C5730,
+                0 6px 14px rgba(0, 0, 0, 0.62),
+                inset 0 1px 0 rgba(255, 245, 214, 0.48) !important;
+        }
+
+        /* 3D Floating Obsidian Cards & KPI Metrics with Perspective Tilt on Hover */
+        .bot-card,
+        [data-testid="stMetric"],
+        .pos-track-card,
+        .podium-card,
+        .tv-signal-card,
+        .quant-ref-card,
+        .flow-value,
+        .tp-box,
+        .suit-wrap,
+        .scan-card,
+        .studio-symbol,
+        .sidebar-health-card,
+        .sidebar-note {
+            background: linear-gradient(165deg, rgba(22, 25, 34, 0.88) 0%, rgba(7, 8, 12, 0.95) 100%) !important;
+            border-top: 1px solid rgba(255, 255, 255, 0.14) !important;
+            border-left: 1px solid rgba(255, 255, 255, 0.09) !important;
+            border-right: 1px solid rgba(255, 255, 255, 0.07) !important;
+            border-bottom: 1px solid rgba(0, 0, 0, 0.78) !important;
+            box-shadow:
+                0 16px 32px -10px rgba(0, 0, 0, 0.90),
+                0 4px 0 rgba(16, 18, 26, 0.92),
+                inset 0 1px 0 rgba(255, 255, 255, 0.13),
+                inset 0 -2px 0 rgba(0, 0, 0, 0.62) !important;
+            transition: transform .22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .22s ease, border-color .22s ease !important;
+            will-change: transform;
+        }
+        .bot-card:hover,
+        [data-testid="stMetric"]:hover,
+        .pos-track-card:hover,
+        .podium-card:hover,
+        .tv-signal-card:hover,
+        .quant-ref-card:hover,
+        .flow-value:hover {
+            transform: perspective(900px) translateY(-4px) rotateX(1.6deg) !important;
+            border-top-color: rgba(232, 198, 122, 0.52) !important;
+            border-left-color: rgba(232, 198, 122, 0.28) !important;
+            border-right-color: rgba(232, 198, 122, 0.28) !important;
+            box-shadow:
+                0 24px 44px -10px rgba(0, 0, 0, 0.96),
+                0 6px 0 rgba(28, 24, 16, 0.95),
+                0 0 28px rgba(232, 198, 122, 0.14),
+                inset 0 1px 0 rgba(252, 234, 192, 0.26) !important;
+        }
+        .podium-gold {
+            background:
+                radial-gradient(85% 120% at 0% 0%, rgba(232, 198, 122, 0.20), transparent 62%),
+                linear-gradient(165deg, rgba(28, 24, 16, 0.94) 0%, rgba(8, 7, 5, 0.97) 100%) !important;
+            border-color: rgba(232, 198, 122, 0.56) !important;
+            box-shadow:
+                0 20px 44px -10px rgba(0, 0, 0, 0.94),
+                0 5px 0 rgba(95, 76, 38, 0.72),
+                0 0 36px rgba(232, 198, 122, 0.16),
+                inset 0 1px 0 rgba(252, 234, 192, 0.36) !important;
+        }
+
+        /* 3D Studio Frames for Charts, DataFrames, IFrames, Expanders & Banners */
+        .stPlotlyChart,
+        [data-testid="stIFrame"],
+        [data-testid="stDataFrame"],
+        [data-testid="stExpander"],
+        .bot-banner,
+        .login-gate-card {
+            box-shadow:
+                0 24px 54px -12px rgba(0, 0, 0, 0.94),
+                0 5px 0 rgba(14, 16, 22, 0.94),
+                0 0 42px rgba(232, 198, 122, 0.08),
+                inset 0 1px 0 rgba(252, 234, 192, 0.16) !important;
+        }
+        .empty-state-card {
+            background: linear-gradient(180deg, rgba(10, 12, 18, 0.92) 0%, rgba(5, 6, 9, 0.96) 100%) !important;
+            box-shadow:
+                inset 0 3px 10px rgba(0, 0, 0, 0.78),
+                inset 0 -1px 0 rgba(255, 255, 255, 0.07) !important;
+        }
+
+        /* 3D Tactile Push Buttons (Raised Keycap + Physical Press-Down) */
+        [data-testid="stButton"] > button,
+        [data-testid="stDownloadButton"] > button {
+            background: linear-gradient(175deg, rgba(28, 32, 44, 0.92) 0%, rgba(11, 13, 19, 0.96) 100%) !important;
+            border-top: 1px solid rgba(255, 255, 255, 0.16) !important;
+            border-bottom: 1px solid rgba(0, 0, 0, 0.82) !important;
+            box-shadow:
+                0 4px 0 rgba(6, 7, 11, 0.95),
+                0 10px 20px -4px rgba(0, 0, 0, 0.78),
+                inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+            transform: translateY(0);
+            transition: transform .15s cubic-bezier(0.22, 1, 0.36, 1), box-shadow .15s ease, border-color .18s ease !important;
+        }
+        [data-testid="stButton"] > button:hover,
+        [data-testid="stDownloadButton"] > button:hover {
+            transform: translateY(-2px) !important;
+            box-shadow:
+                0 6px 0 rgba(6, 7, 11, 0.95),
+                0 14px 26px -4px rgba(0, 0, 0, 0.85),
+                0 0 22px rgba(232, 198, 122, 0.18),
+                inset 0 1px 0 rgba(252, 234, 192, 0.24) !important;
+        }
+        [data-testid="stButton"] > button:active,
+        [data-testid="stDownloadButton"] > button:active {
+            transform: translateY(2px) !important;
+            box-shadow:
+                0 1px 0 rgba(6, 7, 11, 0.95),
+                0 3px 8px rgba(0, 0, 0, 0.75),
+                inset 0 2px 4px rgba(0, 0, 0, 0.45) !important;
+        }
+        [data-testid="stButton"] > button[kind="primary"] {
+            background: #B59B69 !important;
+            background-image: none !important;
+            border-top: 1px solid #DEC89B !important;
+            border-bottom: 1px solid #74603A !important;
+            box-shadow:
+                0 4px 0 #705C36,
+                0 10px 22px -4px rgba(0, 0, 0, 0.78),
+                inset 0 1px 0 rgba(255, 247, 224, 0.46) !important;
+            transform: translateY(0) !important;
+        }
+        [data-testid="stButton"] > button[kind="primary"]:hover {
+            background: #C4AB79 !important;
+            transform: translateY(-2px) !important;
+            box-shadow:
+                0 6px 0 #705C36,
+                0 14px 26px -4px rgba(0, 0, 0, 0.84),
+                inset 0 1px 0 rgba(255, 250, 232, 0.56) !important;
+        }
+        [data-testid="stButton"] > button[kind="primary"]:active {
+            transform: translateY(2px) !important;
+            box-shadow:
+                0 1px 0 #705C36,
+                0 4px 10px rgba(0, 0, 0, 0.70),
+                inset 0 2px 5px rgba(80, 62, 28, 0.40) !important;
+        }
+
+        /* 3D Embossed Pills, Segmented Controls, Recessed Inputs & Metallic Pins */
+        .soft-pill,
+        .sess-pill,
+        .fng-pill,
+        .pill-chip,
+        .ret-pill {
+            box-shadow:
+                0 3px 8px rgba(0, 0, 0, 0.65),
+                inset 0 1px 0 rgba(255, 255, 255, 0.14),
+                inset 0 -1px 0 rgba(0, 0, 0, 0.60) !important;
+        }
+        [data-testid="stButtonGroup"] button {
+            box-shadow:
+                0 3px 0 rgba(6, 7, 11, 0.90),
+                0 6px 12px rgba(0, 0, 0, 0.55),
+                inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+            transition: transform .15s ease, box-shadow .15s ease, background-color .15s ease !important;
+        }
+        [data-testid="stButtonGroup"] button[aria-pressed="true"],
+        [data-testid="stButtonGroup"] button[kind="segmented_controlActive"] {
+            transform: translateY(-1px) !important;
+            box-shadow:
+                0 3px 0 #705C36,
+                0 8px 16px rgba(0, 0, 0, 0.62),
+                inset 0 1px 0 rgba(255, 248, 226, 0.48) !important;
+        }
+        input, textarea,
+        [data-baseweb="input"],
+        [data-baseweb="select"] > div {
+            box-shadow:
+                inset 0 2px 6px rgba(0, 0, 0, 0.78),
+                0 1px 0 rgba(255, 255, 255, 0.06) !important;
+        }
+        .suit-track,
+        .pos-range-bar,
+        .breadth-tug,
+        .fng-track,
+        .bot-card-bar {
+            box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.80), 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+        }
+        .suit-pin,
+        .pos-cur-pin {
+            box-shadow:
+                0 3px 8px rgba(0, 0, 0, 0.85),
+                0 0 12px rgba(252, 234, 192, 0.75),
+                inset 0 2px 3px rgba(255, 255, 255, 0.90) !important;
+        }
+        .sess-dot-on {
+            box-shadow: 0 0 10px #10B981, inset 0 1px 1px rgba(255, 255, 255, 0.85) !important;
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .bot-card:hover,
+            [data-testid="stMetric"]:hover,
+            .pos-track-card:hover,
+            .podium-card:hover,
+            .tv-signal-card:hover,
+            .quant-ref-card:hover,
+            .flow-value:hover,
+            [data-testid="stButton"] > button:hover,
+            [data-testid="stButton"] > button:active {
+                transform: none !important;
+            }
         }
         </style>
         """,

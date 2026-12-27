@@ -145,16 +145,21 @@ def test_realtime_tick_exit_instant_stop_target_and_4stage_trailing() -> None:
     ex, side, reason, _, _ = evaluate_realtime_tick_exit(base_pos, 1041.0, now_ts=now)
     assert ex is True and side == "목표익절" and "목표익절" in reason
 
-    # 3. 4-stage real-time trailing ratchet (+1.6% spike -> raises stop to >= +0.75% lock)
-    ex, _, _, new_stop, new_peak = evaluate_realtime_tick_exit(base_pos, 1016.0, now_ts=now)
+    # 3. 4-stage fee-aware real-time trailing ratchet (+1.9% spike -> raises stop to >= +1.0% lock)
+    ex, _, _, new_stop, new_peak = evaluate_realtime_tick_exit(base_pos, 1019.0, now_ts=now)
     assert ex is False
-    assert new_peak == pytest.approx(1016.0)
-    assert new_stop is not None and new_stop >= 1007.5
+    assert new_peak == pytest.approx(1019.0)
+    assert new_stop is not None and new_stop >= 1010.0
 
-    # Price retraces to trailed stop -> exits with profit ("목표익절")
+    # Price retraces to trailed stop -> exits with net-of-fee profit ("목표익절")
     ratcheted = {**base_pos, "stop_price": new_stop, "peak_price": new_peak}
     ex, side, reason, _, _ = evaluate_realtime_tick_exit(ratcheted, new_stop - 0.1, now_ts=now)
     assert ex is True and side == "목표익절" and "트레일링 익절" in reason
+
+    # 3b. Micro-dip noise (-0.45%) must NOT prematurely dump before stop_price (-1.0%)
+    dip_df = _make_1m_breakout_frame(base=1010.0)
+    ex_dip, _, _, _, _ = evaluate_realtime_tick_exit(base_pos, 995.5, now_ts=now, frame_1m=dip_df)
+    assert ex_dip is False
 
     # 4. 90-minute hybrid time-stop
     old_pos = {**base_pos, "entry_ts": (now - timedelta(minutes=95)).isoformat(timespec="seconds")}
@@ -325,7 +330,7 @@ def test_dual_gemini_ai_filter_regime_cache_and_per_trade(tmp_path: Path) -> Non
         [cand_xrp, cand_ada],
         {},
         data_path,
-        now_ts=now + timedelta(seconds=10),
+        now_ts=now + timedelta(minutes=5),
         ai_mode=SCALP_AI_MODE_PER_TRADE,
         cached_regime=risk_off,  # Ignored in per_trade mode
         ai_evaluator=_selective_eval,
@@ -476,3 +481,62 @@ def test_realtime_exit_triggers_broker_and_updates_account(tmp_path: Path) -> No
     assert "KRW-DOGE" not in updated["holdings"]
     assert len(updated["closed_trades"]) == 1
     assert updated["closed_trades"][0]["realized_pnl"] > 0
+
+
+def test_fee_aware_anti_overtrading_pacing_and_caps(tmp_path: Path) -> None:
+    data_path = tmp_path / "upbit_paper.json"
+    _save_account(new_account(), data_path)
+    t0 = datetime(2026, 12, 27, 21, 0, tzinfo=KST)
+    bull = AIDecision(approved=True, score=78, reason="강세", model="local")
+
+    def _cand(sym: str, price: float = 10_000.0) -> dict[str, Any]:
+        return {
+            "ticker": sym,
+            "name": sym,
+            "current_price": price,
+            "stop_price": price * 0.988,
+            "target_price": price * 1.024,
+            "tv_score": 84,
+            "tv_tags": "1m EMA9>21, 호가매수우위 1.9x",
+        }
+
+    # 1. Cycle cap: only 1 coin entered per cycle (prevents simultaneous 4-coin batch buys)
+    e1 = process_realtime_entries([_cand("KRW-SOL"), _cand("KRW-ETH")], {}, data_path, now_ts=t0, cached_regime=bull)
+    assert [e["ticker"] for e in e1] == ["KRW-SOL"]
+
+    # 2. Global 3-minute spacing blocks immediate next buy (60s later)
+    e_blocked = process_realtime_entries(
+        [_cand("KRW-ETH")], {}, data_path, now_ts=t0 + timedelta(seconds=60), cached_regime=bull
+    )
+    assert e_blocked == []
+
+    # 3. After 4 minutes -> allowed (2nd holding), after 8 minutes -> allowed (3rd holding)
+    e2 = process_realtime_entries(
+        [_cand("KRW-ETH")], {}, data_path, now_ts=t0 + timedelta(minutes=4), cached_regime=bull
+    )
+    assert [e["ticker"] for e in e2] == ["KRW-ETH"]
+    e3 = process_realtime_entries(
+        [_cand("KRW-XRP")], {}, data_path, now_ts=t0 + timedelta(minutes=8), cached_regime=bull
+    )
+    assert [e["ticker"] for e in e3] == ["KRW-XRP"]
+
+    # 4. Max 3 holdings cap + hourly 3-entry cap blocks 4th buy
+    e4 = process_realtime_entries(
+        [_cand("KRW-ADA")], {}, data_path, now_ts=t0 + timedelta(minutes=15), cached_regime=bull
+    )
+    assert e4 == []
+
+    # Even if one holding is closed, hourly cap (3 buys/hour) still blocks a 4th buy within 60m
+    acct = load_account(data_path)
+    acct["holdings"].pop("KRW-XRP", None)
+    _save_account(acct, data_path)
+    e4_hourly = process_realtime_entries(
+        [_cand("KRW-ADA")], {}, data_path, now_ts=t0 + timedelta(minutes=20), cached_regime=bull
+    )
+    assert e4_hourly == []
+
+    # After 65 minutes (outside rolling 1h window), 4th buy is permitted again
+    e4_after_hour = process_realtime_entries(
+        [_cand("KRW-ADA")], {}, data_path, now_ts=t0 + timedelta(minutes=65), cached_regime=bull
+    )
+    assert [e["ticker"] for e in e4_after_hour] == ["KRW-ADA"]

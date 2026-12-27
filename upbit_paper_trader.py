@@ -498,10 +498,10 @@ def _check_1h_mtf_bias(frame_15m: pd.DataFrame) -> tuple[bool, str]:
 
 SCALP_BAR_MINUTES = 15
 SCALP_MAX_HOLD_BARS = 16  # 16 * 15m = 4 hours max hold time-stop
-SCALP_COOLDOWN_MINUTES = 30
-SCALP_MAX_ENTRIES_PER_CYCLE = MAX_HOLDINGS
-SCALP_MAX_SPREAD_PCT = 0.25  # Reject illiquid coins with wide bid-ask spread > 0.25%
-SCALP_MIN_ATR_PCT = 0.28  # Low-volatility sleep threshold (must exceed ~0.22% fee+spread friction)
+SCALP_COOLDOWN_MINUTES = 45
+SCALP_MAX_ENTRIES_PER_CYCLE = 2
+SCALP_MAX_SPREAD_PCT = 0.20  # Reject illiquid coins with wide bid-ask spread > 0.20%
+SCALP_MIN_ATR_PCT = 0.32  # Low-volatility sleep threshold (must clearly exceed fee+spread friction)
 SCALP_LOSS_STREAK_LIMIT = 3  # Trigger circuit breaker after 3 consecutive losing exits
 SCALP_CIRCUIT_COOLDOWN_MINUTES = 120  # 2-hour cooling-off pause on new entries
 STABLECOIN_TICKERS: frozenset[str] = frozenset(
@@ -646,14 +646,17 @@ def find_scalp_candidate(
     if score < min_score or rvol < 1.15:
         return None
 
-    # Tight fee-aware scalping brackets: SL -0.8%..-2.2%, TP +1.3%..+3.8%, min R:R 1.5:1
-    raw_sl_dist = max(atr * 1.0, close * 0.008)
+    # Fee-aware noise-resistant scalping brackets: SL -1.0%..-2.2%, TP +1.8%..+4.2%, min R:R 1.7:1
+    raw_sl_dist = max(atr * 1.15, close * 0.010)
     sl_dist = min(raw_sl_dist, close * 0.022)
-    raw_tp_dist = max(atr * 1.65, sl_dist * 1.55, close * 0.013)
-    tp_dist = min(raw_tp_dist, close * 0.038)
+    raw_tp_dist = max(atr * 2.0, sl_dist * 1.75, close * 0.018)
+    tp_dist = min(raw_tp_dist, close * 0.042)
     stop_price = close - sl_dist
     target_price = close + tp_dist
     if not (0 < stop_price < close < target_price):
+        return None
+    round_trip_cost_pct = (BUY_FEE_RATE + SELL_FEE_RATE) * 100.0 + max(float(spread_pct or 0.05), 0.05)
+    if (tp_dist / close) * 100.0 < max(1.60, round_trip_cost_pct * 6.0):
         return None
 
     return {
@@ -702,34 +705,28 @@ def evaluate_scalp_exit(
     peak_pct = (high_p / buy_p - 1.0) * 100.0
     best_pct = max(pnl_pct, peak_pct)
 
-    # Freqtrade / NostalgiaForInfinity 4-stage custom_stoploss ladder
+    # Fee-aware 4-stage custom_stoploss ladder (ensures net profit after Upbit 0.10% fee + spread)
     new_stop = stop_p
-    if best_pct >= 3.0:
-        # Stage 4: Lock >= +2.2% profit and trail tightly at -0.5%
-        new_stop = max(new_stop, buy_p * 1.022, close * 0.995)
-    elif best_pct >= 2.2:
-        # Stage 3: Lock >= +1.5% profit and trail at -0.55%
-        new_stop = max(new_stop, buy_p * 1.015, close * 0.9945)
-    elif best_pct >= 1.4:
-        # Stage 2: Lock >= +0.75% profit and trail at -0.6%
-        new_stop = max(new_stop, buy_p * 1.0075, close * 0.994)
-    elif best_pct >= 0.8:
-        # Stage 1: Move stop to breakeven + round-trip Upbit fees (+0.20%)
-        new_stop = max(new_stop, buy_p * 1.002)
+    if best_pct >= 4.0:
+        # Stage 4: Lock >= +3.0% profit and trail tightly at -0.6%
+        new_stop = max(new_stop, buy_p * 1.030, close * 0.994)
+    elif best_pct >= 2.8:
+        # Stage 3: Lock >= +1.9% profit and trail at -0.65%
+        new_stop = max(new_stop, buy_p * 1.019, close * 0.9935)
+    elif best_pct >= 1.8:
+        # Stage 2: Lock >= +1.0% profit and trail at -0.65%
+        new_stop = max(new_stop, buy_p * 1.010, close * 0.9935)
+    elif best_pct >= 1.2:
+        # Stage 1: Lock net-of-fee profit (+0.45% gross >= +0.35% net after Upbit fees)
+        new_stop = max(new_stop, buy_p * 1.0045)
     updated_stop = new_stop if new_stop > stop_p * 1.0001 else None
 
-    # 1. Fast overbought profit take-out (RSI7 >= 78 while in profit >= +0.5%)
+    # 1. High-conviction overbought profit take-out ONLY when gain comfortably beats fees (+1.5%+)
     rsi7 = float(cur["rsi7"]) if np.isfinite(cur["rsi7"]) else 50.0
-    if rsi7 >= 78.0 and pnl_pct >= 0.5:
+    if rsi7 >= 84.0 and pnl_pct >= 1.50:
         return True, f"스캘핑 과열 익절 (RSI7 {rsi7:.0f} · {pnl_pct:+.2f}%)", updated_stop
 
-    # 2. Micro-trend breakdown exit (close breaks below BOTH EMA9 & VWAP20)
-    ema9 = float(cur["ema9"])
-    vwap20 = float(cur["vwap20"])
-    if close < ema9 and close < vwap20 and pnl_pct <= -0.35:
-        return True, f"스캘핑 단기이탈 (EMA9·VWAP 하회 · {pnl_pct:+.2f}%)", updated_stop
-
-    # 3. Time-stop (avoid turning failed scalps into stuck swing positions)
+    # 2. Time-stop (avoid turning failed scalps into stuck swing positions; -0.35% noise dump removed)
     entry_iso = str(position.get("entry_ts") or "")
     if entry_iso:
         try:

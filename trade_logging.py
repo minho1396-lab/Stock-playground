@@ -17,12 +17,17 @@ def record_trade_event(
     reason: str,
     realized_pnl: float | None = None,
     return_pct: float | None = None,
+    event_time: datetime | None = None,
 ) -> None:
+    kst = ZoneInfo("Asia/Seoul")
+    ts = (
+        event_time.astimezone(kst)
+        if (event_time is not None and event_time.tzinfo is not None)
+        else (event_time.replace(tzinfo=kst) if event_time is not None else datetime.now(kst))
+    )
     account.setdefault("trade_logs", []).append(
         {
-            "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(
-                timespec="microseconds"
-            ),
+            "timestamp": ts.isoformat(timespec="microseconds"),
             "side": side,
             "ticker": ticker,
             "name": name,

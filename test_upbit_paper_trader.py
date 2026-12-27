@@ -386,9 +386,9 @@ def test_find_scalp_candidate_and_tight_brackets():
     assert cand["mode"] == "scalp"
     sl_pct = (1.0 - cand["stop_price"] / cand["current_price"]) * 100.0
     tp_pct = (cand["target_price"] / cand["current_price"] - 1.0) * 100.0
-    assert 0.79 <= sl_pct <= 2.21
-    assert 1.29 <= tp_pct <= 3.81
-    assert (cand["target_price"] - cand["current_price"]) / (cand["current_price"] - cand["stop_price"]) >= 1.5
+    assert 0.99 <= sl_pct <= 2.21
+    assert 1.59 <= tp_pct <= 4.21
+    assert (cand["target_price"] - cand["current_price"]) / (cand["current_price"] - cand["stop_price"]) >= 1.7
 
     # Blocked if BTC crash guard triggers, coin is a stablecoin, spread > 0.25%, or candle is bearish/low volume
     assert find_scalp_candidate("KRW-SOL", "솔라나", bull_df, btc_regime_ok=False) is None
