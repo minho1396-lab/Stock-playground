@@ -265,6 +265,17 @@ class UpbitPublicAPI:
         return ranked[:limit]
 
     def get_daily_ohlcv(self, ticker: str, count: int = 120) -> pd.DataFrame:
+        return self._get_ohlcv(ticker, interval="day", count=count)
+
+    def get_minute_ohlcv(
+        self,
+        ticker: str,
+        minutes: int = 15,
+        count: int = 120,
+    ) -> pd.DataFrame:
+        return self._get_ohlcv(ticker, interval=f"minute{int(minutes)}", count=count)
+
+    def _get_ohlcv(self, ticker: str, *, interval: str, count: int = 120) -> pd.DataFrame:
         candle_client = self.candle_client
         if candle_client is None:
             try:
@@ -278,7 +289,7 @@ class UpbitPublicAPI:
             for attempt in range(2):
                 frame = candle_client.get_ohlcv(
                     ticker,
-                    interval="day",
+                    interval=interval,
                     count=count,
                 )
                 if frame is not None and not frame.empty:
@@ -286,11 +297,40 @@ class UpbitPublicAPI:
                 if attempt == 0:
                     time.sleep(max(self.delay_seconds, 0.25))
             if frame is None or frame.empty:
-                raise RuntimeError(f"{ticker} 일봉 응답이 비어 있습니다.")
+                raise RuntimeError(f"{ticker} {interval} 봉 응답이 비어 있습니다.")
             return frame
         finally:
             if self.delay_seconds:
                 time.sleep(self.delay_seconds)
+
+
+def closed_minute_candles(
+    frame: pd.DataFrame,
+    *,
+    minutes: int = 15,
+    as_of: datetime | None = None,
+) -> pd.DataFrame:
+    """Keep only fully closed N-minute candles (prevents intrabar repainting)."""
+    if frame.empty:
+        return frame.copy()
+    result = frame.copy()
+    index = pd.DatetimeIndex(pd.to_datetime(result.index))
+    if index.tz is None:
+        index = index.tz_localize(KST)
+    else:
+        index = index.tz_convert(KST)
+    now = as_of or datetime.now(KST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
+    else:
+        now = now.astimezone(KST)
+    result.index = index
+    bar_delta = timedelta(minutes=int(minutes))
+    completed = [
+        candle_start.to_pydatetime() + bar_delta <= now
+        for candle_start in index
+    ]
+    return result.loc[completed]
 
 
 def closed_daily_candles(
@@ -324,6 +364,265 @@ def _market_bullish(btc_frame: pd.DataFrame) -> bool:
     closes = pd.to_numeric(btc_frame["close"], errors="raise")
     sma20 = closes.rolling(20, min_periods=20).mean().iloc[-1]
     return bool(closes.iloc[-1] > sma20)
+
+
+def _scalp_btc_regime_ok(btc_intraday: pd.DataFrame) -> bool:
+    """Intraday 15m BTC crash guard: allow scalping unless BTC is in active dump."""
+    if len(btc_intraday) < 25:
+        return True
+    closes = pd.to_numeric(btc_intraday["close"], errors="coerce").dropna()
+    if len(closes) < 25:
+        return True
+    ema20 = closes.ewm(span=20, adjust=False).mean().iloc[-1]
+    last_c = float(closes.iloc[-1])
+    prev_3c = float(closes.iloc[-4])
+    drop_3bar_pct = (last_c / max(prev_3c, 1e-9) - 1.0) * 100.0
+    delta = closes.diff()
+    avg_g = delta.clip(lower=0).ewm(alpha=1 / 7, min_periods=7, adjust=False).mean()
+    avg_l = (-delta.clip(upper=0)).ewm(alpha=1 / 7, min_periods=7, adjust=False).mean()
+    rs = avg_g.iloc[-1] / max(float(avg_l.iloc[-1]), 1e-9)
+    rsi7 = 100.0 - 100.0 / (1.0 + rs)
+    # Block new scalps only during sharp intraday BTC selloffs
+    if drop_3bar_pct <= -2.2:
+        return False
+    return bool(last_c >= float(ema20) * 0.992 or rsi7 >= 35.0)
+
+
+def _add_scalp_indicators(frame: pd.DataFrame) -> pd.DataFrame:
+    """Fast intraday indicators for 15-minute ultra-short-term crypto scalping."""
+    required = ("open", "high", "low", "close", "volume")
+    missing = [col for col in required if col not in frame.columns]
+    if missing:
+        raise ValueError(f"스캘핑 OHLCV 데이터에 열이 없습니다: {', '.join(missing)}")
+    df = frame.copy()
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="raise")
+    c = df["close"]
+    h = df["high"]
+    l = df["low"]
+    v = df["volume"].clip(lower=0.0)
+
+    df["ema9"] = c.ewm(span=9, adjust=False, min_periods=9).mean()
+    df["ema21"] = c.ewm(span=21, adjust=False, min_periods=21).mean()
+    tp = (h + l + c) / 3.0
+    v_sum = v.rolling(20, min_periods=10).sum().replace(0.0, np.nan)
+    df["vwap20"] = ((tp * v).rolling(20, min_periods=10).sum() / v_sum).fillna(df["ema21"])
+
+    delta = c.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    ag7 = gain.ewm(alpha=1 / 7, min_periods=7, adjust=False).mean()
+    al7 = loss.ewm(alpha=1 / 7, min_periods=7, adjust=False).mean()
+    rsi7 = 100.0 - 100.0 / (1.0 + ag7 / al7.replace(0.0, np.nan))
+    rsi7 = rsi7.mask((al7 == 0) & (ag7 > 0), 100.0).mask((al7 == 0) & (ag7 == 0), 50.0)
+    df["rsi7"] = rsi7
+
+    bb_mid = c.rolling(20, min_periods=15).mean()
+    bb_std = c.rolling(20, min_periods=15).std()
+    df["bb_mid"] = bb_mid
+    df["bb_upper"] = bb_mid + 2.0 * bb_std
+    df["bb_lower"] = bb_mid - 2.0 * bb_std
+
+    df["vol_ma20_prev"] = v.shift(1).rolling(20, min_periods=12).mean()
+    prev_c = c.shift(1)
+    tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    df["atr14"] = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    return df
+
+
+SCALP_BAR_MINUTES = 15
+SCALP_MAX_HOLD_BARS = 16  # 16 * 15m = 4 hours max hold time-stop
+SCALP_COOLDOWN_MINUTES = 30
+SCALP_MAX_ENTRIES_PER_CYCLE = 2
+
+
+def find_scalp_candidate(
+    ticker: str,
+    name: str,
+    frame: pd.DataFrame,
+    btc_regime_ok: bool,
+    turnover_24h: float = 0.0,
+    min_score: int = 62,
+) -> dict[str, Any] | None:
+    """Evaluate a 15m crypto chart for an ultra-short-term scalping entry."""
+    if not btc_regime_ok or len(frame) < 40:
+        return None
+    df = _add_scalp_indicators(frame)
+    cur = df.iloc[-1]
+    prev = df.iloc[-2]
+    needed = [
+        cur["ema9"],
+        cur["ema21"],
+        cur["vwap20"],
+        cur["rsi7"],
+        prev["rsi7"],
+        cur["atr14"],
+        cur["vol_ma20_prev"],
+    ]
+    if not np.isfinite(np.asarray(needed, dtype=float)).all():
+        return None
+    close = float(cur["close"])
+    open_p = float(cur["open"])
+    high_p = float(cur["high"])
+    low_p = float(cur["low"])
+    atr = float(cur["atr14"])
+    vol_ma = float(cur["vol_ma20_prev"])
+    if close <= 0 or atr <= 0 or vol_ma <= 0:
+        return None
+
+    rvol = float(cur["volume"]) / vol_ma
+    ema9 = float(cur["ema9"])
+    ema21 = float(cur["ema21"])
+    vwap20 = float(cur["vwap20"])
+    rsi7 = float(cur["rsi7"])
+    prev_rsi7 = float(prev["rsi7"])
+    bb_lower = float(cur["bb_lower"]) if np.isfinite(cur["bb_lower"]) else close * 0.98
+    bar_range = max(high_p - low_p, 1e-9)
+    close_pos = (close - low_p) / bar_range
+
+    # Require bullish confirmation candle (no falling-knife catching on red bars)
+    if close <= open_p or close_pos < 0.50:
+        return None
+    # Avoid chasing extreme overbought vertical spikes
+    if rsi7 > 76.0:
+        return None
+
+    score = 0
+    tags: list[str] = []
+
+    # 1. Micro-trend EMA9/21 & VWAP alignment (30 pts)
+    if ema9 > ema21 and close >= ema9:
+        score += 20
+        tags.append("EMA9>21 돌파")
+    elif close > ema9 and float(prev["close"]) <= float(prev["ema9"]):
+        score += 18
+        tags.append("EMA9 단기전환")
+    elif close >= ema21:
+        score += 10
+    if close >= vwap20 * 0.998:
+        score += 10
+        tags.append("VWAP 안착")
+
+    # 2. Fast RSI(7) momentum or oversold snapback (25 pts)
+    if prev_rsi7 <= 35.0 and rsi7 > prev_rsi7 + 2.0:
+        score += 25
+        tags.append(f"RSI7 과매도반등({rsi7:.0f})")
+    elif 42.0 <= rsi7 <= 68.0 and rsi7 > prev_rsi7:
+        score += 20
+        tags.append(f"RSI7 모멘텀({rsi7:.0f})")
+    elif rsi7 > prev_rsi7:
+        score += 10
+
+    # 3. Volume surge RVOL (25 pts — vital for fast crypto scalp liquidity)
+    if rvol >= 1.8:
+        score += 25
+        tags.append(f"거래량폭발 {rvol:.1f}x")
+    elif rvol >= 1.35:
+        score += 18
+        tags.append(f"수급유입 {rvol:.1f}x")
+    elif rvol >= 1.05:
+        score += 8
+
+    # 4. Candle body / Bollinger bounce quality (20 pts)
+    if close_pos >= 0.72:
+        score += 12
+        tags.append("강한양봉마감")
+    elif close_pos >= 0.55:
+        score += 7
+    if float(prev["low"]) <= bb_lower * 1.004 or (close > float(prev["high"])):
+        score += 8
+        tags.append("단기돌파/밴드반등")
+
+    if score < min_score or rvol < 1.15:
+        return None
+
+    # Tight fee-aware scalping brackets: SL -0.8%..-2.2%, TP +1.3%..+3.8%, min R:R 1.5:1
+    raw_sl_dist = max(atr * 1.0, close * 0.008)
+    sl_dist = min(raw_sl_dist, close * 0.022)
+    raw_tp_dist = max(atr * 1.65, sl_dist * 1.55, close * 0.013)
+    tp_dist = min(raw_tp_dist, close * 0.038)
+    stop_price = close - sl_dist
+    target_price = close + tp_dist
+    if not (0 < stop_price < close < target_price):
+        return None
+
+    return {
+        "ticker": ticker,
+        "name": name,
+        "current_price": close,
+        "rsi14": rsi7,
+        "change_pct": (close / max(float(prev["close"]), 1e-9) - 1.0) * 100.0,
+        "stop_price": stop_price,
+        "target_price": target_price,
+        "turnover_24h": float(turnover_24h),
+        "tv_score": int(min(100, score)),
+        "tv_tags": ", ".join(tags[:3]) or "15m 스캘핑",
+        "scalp_rvol": round(rvol, 2),
+        "mode": "scalp",
+    }
+
+
+def evaluate_scalp_exit(
+    position: dict[str, Any],
+    frame: pd.DataFrame,
+    *,
+    now_ts: datetime,
+    max_hold_bars: int = SCALP_MAX_HOLD_BARS,
+    bar_minutes: int = SCALP_BAR_MINUTES,
+) -> tuple[bool, str, float | None]:
+    """Check scalping trailing stop ratchet, momentum exit, and 4-hour time-stop.
+
+    Returns (should_exit, reason_text, updated_stop_price).
+    """
+    if frame is None or len(frame) < 25:
+        return False, "", None
+    df = _add_scalp_indicators(frame)
+    cur = df.iloc[-1]
+    close = float(cur["close"])
+    high_p = float(cur["high"])
+    buy_p = float(position["buy_price"])
+    stop_p = float(position["stop_price"])
+    if buy_p <= 0 or close <= 0:
+        return False, "", None
+
+    pnl_pct = (close / buy_p - 1.0) * 100.0
+    peak_pct = (high_p / buy_p - 1.0) * 100.0
+
+    # Trailing stop ratchet: protect winning scalps immediately
+    new_stop = stop_p
+    if peak_pct >= 1.5 or pnl_pct >= 1.5:
+        trail_cand = close * 0.993
+        new_stop = max(new_stop, buy_p * 1.004, trail_cand)
+    elif peak_pct >= 0.9 or pnl_pct >= 0.9:
+        # Move stop to breakeven + round-trip Upbit fees (+0.2%)
+        new_stop = max(new_stop, buy_p * 1.002)
+    updated_stop = new_stop if new_stop > stop_p * 1.0001 else None
+
+    # 1. Fast overbought profit take-out (RSI7 >= 78 while in profit >= +0.5%)
+    rsi7 = float(cur["rsi7"]) if np.isfinite(cur["rsi7"]) else 50.0
+    if rsi7 >= 78.0 and pnl_pct >= 0.5:
+        return True, f"스캘핑 과열 익절 (RSI7 {rsi7:.0f} · {pnl_pct:+.2f}%)", updated_stop
+
+    # 2. Micro-trend breakdown exit (close breaks below BOTH EMA9 & VWAP20)
+    ema9 = float(cur["ema9"])
+    vwap20 = float(cur["vwap20"])
+    if close < ema9 and close < vwap20 and pnl_pct <= -0.35:
+        return True, f"스캘핑 단기이탈 (EMA9·VWAP 하회 · {pnl_pct:+.2f}%)", updated_stop
+
+    # 3. Time-stop (avoid turning failed scalps into stuck swing positions)
+    entry_iso = str(position.get("entry_ts") or "")
+    if entry_iso:
+        try:
+            entry_dt = datetime.fromisoformat(entry_iso)
+            if entry_dt.tzinfo is None:
+                entry_dt = entry_dt.replace(tzinfo=KST)
+            held_minutes = (now_ts - entry_dt).total_seconds() / 60.0
+            if held_minutes >= max_hold_bars * bar_minutes:
+                return True, f"스캘핑 시간청산 ({int(held_minutes)}분 경과 · {pnl_pct:+.2f}%)", updated_stop
+        except ValueError:
+            pass
+
+    return False, "", updated_stop
 
 
 def _add_indicators(frame: pd.DataFrame) -> pd.DataFrame:
@@ -806,13 +1105,405 @@ def update_account(
         return account
 
 
+def scan_scalp_candidates(
+    markets: list[dict[str, Any]],
+    intraday_frames: dict[str, pd.DataFrame],
+    btc_regime_ok: bool,
+    min_score: int = 62,
+) -> pd.DataFrame:
+    candidates: list[dict[str, Any]] = []
+    for market in markets:
+        ticker = str(market["ticker"])
+        frame = intraday_frames.get(ticker)
+        if frame is None or frame.empty:
+            continue
+        res = find_scalp_candidate(
+            ticker=ticker,
+            name=str(market["name"]),
+            frame=frame,
+            btc_regime_ok=btc_regime_ok,
+            turnover_24h=float(market.get("turnover_24h", 0)),
+            min_score=min_score,
+        )
+        if res is not None:
+            candidates.append(res)
+    candidates.sort(
+        key=lambda item: (item.get("tv_score", 0), item.get("scalp_rvol", 0.0), item["turnover_24h"]),
+        reverse=True,
+    )
+    return pd.DataFrame(candidates)
+
+
+def _recently_exited_cooldown(
+    account: dict[str, Any],
+    ticker: str,
+    now_ts: datetime,
+    cooldown_minutes: int = SCALP_COOLDOWN_MINUTES,
+) -> bool:
+    for event in reversed(account.get("trade_logs", [])[-30:]):
+        if event.get("ticker") != ticker:
+            continue
+        if event.get("side") not in {"손절", "목표익절", "시그널 매도"}:
+            continue
+        ts_raw = str(event.get("timestamp") or "")
+        try:
+            ev_dt = datetime.fromisoformat(ts_raw)
+            if ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=KST)
+            if (now_ts - ev_dt).total_seconds() < cooldown_minutes * 60:
+                return True
+        except ValueError:
+            continue
+        break
+    return False
+
+
+def update_scalp_account(
+    bar_timestamp: datetime,
+    candidates: pd.DataFrame,
+    latest_bars: dict[str, dict[str, Any]],
+    data_path: str | Path = DEFAULT_DATA_PATH,
+    *,
+    ai_evaluator: Any | None = None,
+    intraday_frames: dict[str, pd.DataFrame] | None = None,
+    broker_executor: Any | None = None,
+    force_rescan: bool = False,
+    max_entries_per_cycle: int = SCALP_MAX_ENTRIES_PER_CYCLE,
+) -> dict[str, Any]:
+    """Apply one 15-minute ultra-short-term scalping cycle (exits, trailing stop, entries)."""
+    bar_dt = bar_timestamp if bar_timestamp.tzinfo is not None else bar_timestamp.replace(tzinfo=KST)
+    bar_dt = bar_dt.astimezone(KST)
+    bar_key = bar_dt.isoformat(timespec="minutes")
+    date_key = bar_dt.strftime("%Y%m%d")
+    cycle_id = bar_dt.strftime("%Y%m%d_%H%M")
+    path = Path(data_path)
+
+    account = load_account(path)
+    if bar_dt.date() <= _account_start_date(account):
+        return account
+
+    with _account_lock(path):
+        account = load_account(path, persist_migration=False)
+        if bar_dt.date() <= _account_start_date(account):
+            return account
+        if account.get("last_scalp_bar") == bar_key and not force_rescan:
+            LOGGER.info("업비트 스캘핑 %s 15분봉 업데이트가 이미 완료되었습니다.", bar_key)
+            return account
+
+        # 1. Process exits & trailing stops on all open positions
+        for ticker, position in list(account["holdings"].items()):
+            if ticker not in latest_bars:
+                continue
+            prices = _validated_bar(latest_bars[ticker], ticker)
+            stop_price = float(position["stop_price"])
+            target_price = float(position["target_price"])
+            closed_info: dict[str, Any] | None = None
+
+            if prices["low"] <= stop_price:
+                fill_price = prices["open"] if prices["open"] < stop_price else stop_price
+                is_profit_stop = fill_price >= float(position["buy_price"]) * 1.001
+                closed_info = _close_position(
+                    account,
+                    ticker,
+                    position,
+                    date_key,
+                    fill_price,
+                    "목표익절" if is_profit_stop else "손절",
+                    detail_reason="스캘핑 트레일링 익절" if is_profit_stop else "스캘핑 타이트 손절",
+                )
+            elif prices["high"] >= target_price:
+                fill_price = prices["open"] if prices["open"] > target_price else target_price
+                closed_info = _close_position(
+                    account,
+                    ticker,
+                    position,
+                    date_key,
+                    fill_price,
+                    "목표익절",
+                    detail_reason="스캘핑 단기 목표익절",
+                )
+            else:
+                frame = (intraday_frames or {}).get(ticker)
+                sig_exit, sig_reason, new_stop = evaluate_scalp_exit(
+                    position,
+                    frame,
+                    now_ts=bar_dt,
+                )
+                if new_stop is not None:
+                    position["stop_price"] = round(new_stop, 8)
+                if sig_exit:
+                    closed_info = _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        prices["close"],
+                        "시그널 매도",
+                        detail_reason=sig_reason,
+                    )
+                else:
+                    position["current_price"] = prices["close"]
+
+            if closed_info is not None and broker_executor is not None:
+                b_rec = broker_executor(
+                    market="UPBIT",
+                    symbol=ticker,
+                    name=closed_info["name"],
+                    side="SELL",
+                    price=closed_info["price"],
+                    quantity=closed_info["shares"],
+                    source="UPBIT_SCALP_BOT",
+                    signal_reason=closed_info["reason"],
+                    idempotency_key=f"UPBIT:{cycle_id}:{ticker}:SELL",
+                )
+                account.setdefault("broker_orders", []).append(b_rec)
+                account["broker_orders"] = account["broker_orders"][-100:]
+
+        # 2. Process fast scalping entries (capped per 15m bar to avoid correlation overload & save API quota)
+        entries_done = 0
+        if not candidates.empty:
+            for _, candidate in candidates.iterrows():
+                if len(account["holdings"]) >= MAX_HOLDINGS or entries_done >= max_entries_per_cycle:
+                    break
+                ticker = str(candidate["ticker"])
+                if ticker in account["holdings"]:
+                    continue
+                if _recently_exited_cooldown(account, ticker, bar_dt):
+                    LOGGER.info("스캘핑 재진입 쿨다운 적용(%s)", ticker)
+                    continue
+                close_price = float(candidate["current_price"])
+                stop_price = float(candidate["stop_price"])
+                target_price = float(candidate["target_price"])
+                if not all(
+                    math.isfinite(v) and v > 0 for v in (close_price, stop_price, target_price)
+                ) or not stop_price < close_price < target_price:
+                    continue
+
+                slots_left = MAX_HOLDINGS - len(account["holdings"])
+                allocation = min(
+                    float(account["cash"]) / slots_left,
+                    INITIAL_CAPITAL * 0.2,
+                )
+                quantity = math.floor(
+                    allocation / (close_price * (1 + BUY_FEE_RATE)) * 100_000_000
+                ) / 100_000_000
+                if quantity <= 0:
+                    continue
+                gross_cost = close_price * quantity
+                buy_fee = gross_cost * BUY_FEE_RATE
+                if gross_cost + buy_fee > allocation + 1e-8:
+                    quantity = math.floor(
+                        (allocation / (close_price * (1 + BUY_FEE_RATE)) - 1e-8)
+                        * 100_000_000
+                    ) / 100_000_000
+                    gross_cost = close_price * quantity
+                    buy_fee = gross_cost * BUY_FEE_RATE
+                if quantity <= 0:
+                    continue
+
+                name = str(candidate.get("name", ticker))
+                tv_score = candidate.get("tv_score")
+                tv_tags = str(candidate.get("tv_tags", "") or "").strip()
+                ai_kwargs: dict[str, Any] = {
+                    "market": "UPBIT",
+                    "action": "BUY",
+                    "symbol": ticker,
+                    "name": name,
+                    "price": close_price,
+                    "stop_price": stop_price,
+                    "target_price": target_price,
+                    "tv_score": int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
+                    "extra_context": f"15분봉 초단타 스캘핑 · {tv_tags}",
+                    "caller_source": "BOT",
+                }
+                if ai_evaluator is None:
+                    ai_kwargs["ohlcv"] = (intraday_frames or {}).get(ticker)
+                    ai_kwargs["allow_local_fallback"] = True
+                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
+                if not ai_check.skipped:
+                    account.setdefault("ai_decisions", []).append(
+                        {
+                            "timestamp": datetime.now(KST).isoformat(timespec="seconds"),
+                            "ticker": ticker,
+                            "name": name,
+                            "approved": ai_check.approved,
+                            "score": ai_check.score,
+                            "reason": ai_check.reason,
+                            "model": ai_check.model,
+                        }
+                    )
+                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    if not ai_check.approved:
+                        LOGGER.info("스캘핑 AI 필터 거절(%s): %s", ticker, ai_check.reason)
+                        continue
+
+                account["cash"] = round(float(account["cash"]) - gross_cost - buy_fee, 2)
+                holding_record: dict[str, Any] = {
+                    "ticker": ticker,
+                    "name": name,
+                    "buy_date": date_key,
+                    "entry_ts": bar_dt.isoformat(timespec="seconds"),
+                    "buy_price": close_price,
+                    "shares": quantity,
+                    "buy_fee": round(buy_fee, 2),
+                    "stop_price": stop_price,
+                    "target_price": target_price,
+                    "current_price": close_price,
+                    "mode": "scalp",
+                }
+                if tv_score is not None and pd.notna(tv_score):
+                    holding_record["tv_score"] = int(tv_score)
+                if tv_tags:
+                    holding_record["tv_tags"] = tv_tags
+                if not ai_check.skipped:
+                    holding_record["ai_score"] = ai_check.score
+                    holding_record["ai_reason"] = ai_check.reason
+                account["holdings"][ticker] = holding_record
+                entries_done += 1
+
+                reason_parts = ["⚡ 15m 스캘핑 진입"]
+                if tv_score is not None and pd.notna(tv_score) and tv_tags:
+                    reason_parts.append(f"{int(tv_score)}점 ({tv_tags})")
+                if not ai_check.skipped:
+                    reason_parts.append(f"AI {ai_check.score}점 ({ai_check.reason})")
+                entry_reason = " · ".join(reason_parts)
+                record_trade_event(
+                    account,
+                    side="매수",
+                    ticker=ticker,
+                    name=name,
+                    price=close_price,
+                    quantity=quantity,
+                    fee_tax=buy_fee,
+                    reason=entry_reason,
+                )
+                if broker_executor is not None:
+                    b_rec = broker_executor(
+                        market="UPBIT",
+                        symbol=ticker,
+                        name=name,
+                        side="BUY",
+                        price=close_price,
+                        quantity=quantity,
+                        krw_amount=gross_cost,
+                        source="UPBIT_SCALP_BOT",
+                        signal_reason=entry_reason,
+                        idempotency_key=f"UPBIT:{cycle_id}:{ticker}:BUY",
+                    )
+                    account.setdefault("broker_orders", []).append(b_rec)
+                    account["broker_orders"] = account["broker_orders"][-100:]
+
+        # 3. Update daily equity curve smoothly in-place for today's date_key
+        equity = float(account["cash"]) + sum(
+            float(pos["current_price"]) * float(pos["shares"])
+            for pos in account["holdings"].values()
+        )
+        snapshot = {
+            "date": date_key,
+            "equity": round(equity, 2),
+            "return_pct": round((equity / float(account["initial_capital"]) - 1.0) * 100.0, 4),
+        }
+        if account["history"] and account["history"][-1].get("date") == date_key:
+            account["history"][-1] = snapshot
+        else:
+            account["history"].append(snapshot)
+        account["last_updated_date"] = date_key
+        account["last_scalp_bar"] = bar_key
+        account["active_strategy_mode"] = "scalp"
+        _save_account(account, path)
+        return account
+
+
+def run_scalp_update(
+    api: UpbitPublicAPI | None = None,
+    data_path: str | Path = DEFAULT_DATA_PATH,
+    as_of: datetime | None = None,
+    force_rescan: bool = False,
+    bar_minutes: int = SCALP_BAR_MINUTES,
+) -> dict[str, Any]:
+    """Run one 15-minute ultra-short-term crypto scalping scan & trade cycle."""
+    exchange = api or UpbitPublicAPI()
+    now = as_of or datetime.now(KST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
+    else:
+        now = now.astimezone(KST)
+
+    btc_intraday = closed_minute_candles(
+        exchange.get_minute_ohlcv(KRW_BTC, minutes=bar_minutes, count=90),
+        minutes=bar_minutes,
+        as_of=now,
+    )
+    if btc_intraday.empty:
+        raise RuntimeError(f"BTC 확정 {bar_minutes}분봉 데이터를 찾지 못했습니다.")
+    latest_bar_ts = btc_intraday.index[-1].to_pydatetime()
+    bar_key = latest_bar_ts.isoformat(timespec="minutes")
+    account = load_account(data_path)
+    if latest_bar_ts.date() <= _account_start_date(account):
+        LOGGER.info("업비트 스캘핑 시작 기준일 이전이므로 업데이트를 생략합니다.")
+        return account
+    if account.get("last_scalp_bar") == bar_key and not force_rescan:
+        LOGGER.info("업비트 스캘핑 %s 15분봉이 이미 반영되었습니다.", bar_key)
+        return account
+
+    markets = exchange.get_top_markets(limit=25)
+    btc_ok = _scalp_btc_regime_ok(btc_intraday)
+    frames: dict[str, pd.DataFrame] = {KRW_BTC: btc_intraday}
+    bars: dict[str, dict[str, Any]] = {KRW_BTC: btc_intraday.iloc[-1].to_dict()}
+
+    # Always inspect held coins first so stop/target/trailing/time-stop exits fire promptly
+    target_tickers: list[dict[str, Any]] = list(markets)
+    known = {str(m["ticker"]) for m in target_tickers}
+    for held_t, held_pos in account.get("holdings", {}).items():
+        if held_t not in known:
+            target_tickers.append({"ticker": held_t, "name": held_pos.get("name", held_t), "turnover_24h": 0.0})
+
+    for market in target_tickers:
+        ticker = str(market["ticker"])
+        if ticker == KRW_BTC:
+            continue
+        try:
+            frame = closed_minute_candles(
+                exchange.get_minute_ohlcv(ticker, minutes=bar_minutes, count=90),
+                minutes=bar_minutes,
+                as_of=now,
+            )
+        except Exception as exc:
+            LOGGER.warning("%s %d분봉 조회 실패로 제외: %s", ticker, bar_minutes, exc)
+            continue
+        if frame.empty:
+            continue
+        frames[ticker] = frame
+        bars[ticker] = frame.iloc[-1].to_dict()
+
+    candidates = scan_scalp_candidates(markets, frames, btc_ok)
+    from live_executor import execute_signal_order
+
+    return update_scalp_account(
+        latest_bar_ts,
+        candidates,
+        bars,
+        data_path,
+        intraday_frames=frames,
+        broker_executor=execute_signal_order if api is None else None,
+        force_rescan=force_rescan,
+    )
+
+
 def run_daily_update(
     api: UpbitPublicAPI | None = None,
     data_path: str | Path = DEFAULT_DATA_PATH,
     as_of: datetime | None = None,
-    strategy_mode: str = "classic",
+    strategy_mode: str = "scalp",
     force_rescan: bool = False,
 ) -> dict[str, Any]:
+    if strategy_mode == "scalp":
+        return run_scalp_update(
+            api=api,
+            data_path=data_path,
+            as_of=as_of,
+            force_rescan=force_rescan,
+        )
     exchange = api or UpbitPublicAPI()
     now = as_of or datetime.now(KST)
     btc_history = closed_daily_candles(

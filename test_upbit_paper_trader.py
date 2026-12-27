@@ -338,3 +338,139 @@ def test_run_daily_update_skips_broken_coin_ohlcv_without_crashing(tmp_path):
     )
     assert account["last_updated_date"] == "20261218"
     assert len(account["history"]) == 1
+
+
+def _make_scalp_15m_frame(n: int = 80, *, surge: bool = True, overbought: bool = False) -> pd.DataFrame:
+    idx = pd.date_range("2026-12-26 00:00:00+09:00", periods=n, freq="15min")
+    # Realistic oscillating micro-uptrend with short pullback before breakout on last bar
+    t = np.arange(n, dtype=float)
+    base = 1000.0 + 0.55 * t + 4.5 * np.sin(t * 0.65)
+    if overbought:
+        base[-12:] = np.linspace(base[-13], base[-13] * 1.07, 12)
+    else:
+        anchor = float(base[-6])
+        base[-5:-1] = [anchor - 3.0, anchor - 6.0, anchor - 8.5, anchor - 5.0]
+        base[-1] = (anchor + 2.5) if surge else (anchor - 10.0)
+    opens = base * (0.996 if surge else 1.004)
+    highs = np.maximum(opens, base) * 1.002
+    lows = np.minimum(opens, base) * 0.998
+    vols = np.full(n, 100.0)
+    vols[-1] = 240.0 if surge else 80.0
+    return pd.DataFrame(
+        {"open": opens, "high": highs, "low": lows, "close": base, "volume": vols},
+        index=idx,
+    )
+
+
+def test_closed_minute_candles_excludes_forming_15m_bar():
+    from upbit_paper_trader import closed_minute_candles
+
+    idx = pd.DatetimeIndex(
+        [
+            datetime(2026, 12, 27, 11, 0, tzinfo=KST),
+            datetime(2026, 12, 27, 11, 15, tzinfo=KST),
+        ]
+    )
+    df = pd.DataFrame({"close": [100.0, 102.0]}, index=idx)
+    closed = closed_minute_candles(df, minutes=15, as_of=datetime(2026, 12, 27, 11, 20, tzinfo=KST))
+    assert len(closed) == 1
+    assert closed["close"].iloc[-1] == 100.0
+
+
+def test_find_scalp_candidate_and_tight_brackets():
+    from upbit_paper_trader import find_scalp_candidate
+
+    bull_df = _make_scalp_15m_frame(surge=True)
+    cand = find_scalp_candidate("KRW-SOL", "솔라나", bull_df, btc_regime_ok=True, turnover_24h=5e10)
+    assert cand is not None
+    assert cand["mode"] == "scalp"
+    sl_pct = (1.0 - cand["stop_price"] / cand["current_price"]) * 100.0
+    tp_pct = (cand["target_price"] / cand["current_price"] - 1.0) * 100.0
+    assert 0.79 <= sl_pct <= 2.21
+    assert 1.29 <= tp_pct <= 3.81
+    assert (cand["target_price"] - cand["current_price"]) / (cand["current_price"] - cand["stop_price"]) >= 1.5
+
+    # Blocked if BTC crash guard triggers or candle is bearish/low volume
+    assert find_scalp_candidate("KRW-SOL", "솔라나", bull_df, btc_regime_ok=False) is None
+    bear_df = _make_scalp_15m_frame(surge=False)
+    assert find_scalp_candidate("KRW-SOL", "솔라나", bear_df, btc_regime_ok=True) is None
+
+
+def test_scalp_trailing_stop_overbought_exit_and_time_stop():
+    from upbit_paper_trader import evaluate_scalp_exit
+
+    # 1. Trailing stop ratchets up to breakeven+fees when peak >= +1.5%
+    df_up = _make_scalp_15m_frame(surge=True, overbought=True)
+    last_c = float(df_up["close"].iloc[-1])
+    pos = {
+        "buy_price": last_c * 0.98,  # +2.0% profit
+        "stop_price": last_c * 0.965,
+        "entry_ts": datetime(2026, 12, 27, 10, 0, tzinfo=KST).isoformat(timespec="seconds"),
+    }
+    should_exit, reason, new_stop = evaluate_scalp_exit(
+        pos, df_up, now_ts=datetime(2026, 12, 27, 10, 45, tzinfo=KST)
+    )
+    assert new_stop is not None and new_stop > pos["buy_price"]
+    assert should_exit is True and "과열 익절" in reason
+
+    # 2. Time-stop fires after >= 4 hours (240 minutes)
+    df_flat = _make_scalp_15m_frame(surge=True, overbought=False)
+    pos_old = {
+        "buy_price": float(df_flat["close"].iloc[-1]),
+        "stop_price": float(df_flat["close"].iloc[-1]) * 0.985,
+        "entry_ts": datetime(2026, 12, 27, 6, 0, tzinfo=KST).isoformat(timespec="seconds"),
+    }
+    ex_time, r_time, _ = evaluate_scalp_exit(
+        pos_old, df_flat, now_ts=datetime(2026, 12, 27, 10, 15, tzinfo=KST)
+    )
+    assert ex_time is True and "시간청산" in r_time
+
+
+def test_scalp_intraday_multiple_cycles_same_day_cooldown_and_broker(tmp_path):
+    from upbit_paper_trader import update_scalp_account
+
+    path = tmp_path / "upbit_scalp.json"
+    orders: list[dict] = []
+
+    def _fake_broker(**kwargs):
+        orders.append(kwargs)
+        return {"accepted": True, **kwargs}
+
+    t1 = datetime(2026, 12, 27, 10, 0, tzinfo=KST)
+    cands1 = pd.DataFrame(
+        [
+            {
+                "ticker": "KRW-SOL",
+                "name": "솔라나",
+                "current_price": 200_000.0,
+                "stop_price": 197_600.0,
+                "target_price": 204_000.0,
+                "turnover_24h": 5e10,
+                "tv_score": 82,
+                "tv_tags": "EMA9>21 돌파, VWAP 안착",
+            }
+        ]
+    )
+    a1 = update_scalp_account(
+        t1, cands1, {}, data_path=path, ai_evaluator=lambda **kw: type("D", (), {"skipped": True})(), broker_executor=_fake_broker
+    )
+    assert "KRW-SOL" in a1["holdings"]
+    assert a1["holdings"]["KRW-SOL"]["mode"] == "scalp"
+    assert len(orders) == 1 and orders[0]["side"] == "BUY"
+
+    # 15 minutes later on the SAME day -> hits fast scalp TP (+2.0%) and exits!
+    t2 = datetime(2026, 12, 27, 10, 15, tzinfo=KST)
+    a2 = update_scalp_account(
+        t2,
+        cands1,  # same coin still in candidates -> cooldown must prevent immediate re-entry!
+        {"KRW-SOL": {"open": 201_000.0, "high": 205_000.0, "low": 200_500.0, "close": 204_500.0}},
+        data_path=path,
+        ai_evaluator=lambda **kw: type("D", (), {"skipped": True})(),
+        broker_executor=_fake_broker,
+    )
+    assert "KRW-SOL" not in a2["holdings"]
+    assert len(a2["closed_trades"]) == 1
+    assert a2["closed_trades"][0]["reason"] == "목표익절"
+    assert len(a2["history"]) == 1  # single daily equity snapshot updated cleanly in-place
+    assert len(orders) == 2 and orders[1]["side"] == "SELL"
+    assert orders[0]["idempotency_key"] != orders[1]["idempotency_key"]

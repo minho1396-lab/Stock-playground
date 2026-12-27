@@ -151,13 +151,13 @@ crontab -l 2>/dev/null | awk '
     printf '%s\n' \
         "# BEGIN MINHO_UPBIT_PAPER_BOT" \
         "CRON_TZ=Asia/Seoul" \
-        "5 9 * * * cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_upbit_bot.py >> $HOME/Stock-playground/upbit_bot.log 2>&1" \
+        "*/15 * * * * flock -n /tmp/minho_upbit_bot.lock bash -lc 'cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_upbit_bot.py >> $HOME/Stock-playground/upbit_bot.log 2>&1'" \
         "10 7 * * 2-6 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_us_paper_bot.py >> $HOME/Stock-playground/us_paper_bot.log 2>&1" \
         "10 16 * * 1-5 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_paper_bot.py >> $HOME/Stock-playground/kr_paper_bot.log 2>&1" \
         "0 6 * * 0 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python train_quant_ai.py >> $HOME/Stock-playground/quant_ml_train.log 2>&1" \
         "# END MINHO_UPBIT_PAPER_BOT"
 } | crontab -
-echo "All 3 paper bots + weekly Sunday Quant ML retraining cron registered."
+echo "Upbit 15m scalping bot + KR/US bots + weekly Sunday Quant ML retraining cron registered."
 
 sudo systemctl restart minho-playground
 for attempt in $(seq 1 30); do

@@ -1709,6 +1709,7 @@ def _render_paper_dashboard(
     update_runner: Any,
     reset_runner: Any,
     supports_tv_mode: bool = False,
+    supports_scalp_mode: bool = False,
     live_quotes_provider: Any | None = None,
     clear_live_quotes: Any | None = None,
 ) -> None:
@@ -1779,7 +1780,8 @@ def _render_paper_dashboard(
     cash_ratio = float(account["cash"]) / equity * 100.0 if equity else 0.0
 
     mode_state_key = f"bot_strategy_mode_{account_id}"
-    selected_mode = st.session_state.get(mode_state_key, "tv_modern" if supports_tv_mode else "classic")
+    default_mode = "scalp" if supports_scalp_mode else ("tv_modern" if supports_tv_mode else "classic")
+    selected_mode = st.session_state.get(mode_state_key, default_mode)
 
     # Show persisted feedback from previous update click (never lost on st.rerun!)
     feedback_key = f"bot_update_feedback_{account_id}"
@@ -1808,6 +1810,12 @@ def _render_paper_dashboard(
     else:
         broker_pill = '<span class="soft-pill">🔒 브로커 DRY RUN · 시그널 매도 ON</span>'
 
+    scalp_pill = ""
+    if supports_scalp_mode:
+        last_bar_disp = str(account.get("last_scalp_bar") or "").replace("T", " ")[:16]
+        scalp_lbl = f"⚡ 15분봉 초단타 스캘핑 · {last_bar_disp}" if last_bar_disp else "⚡ 15분봉 초단타 스캘핑 (24/7 자동)"
+        scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(scalp_lbl)}</span>'
+
     # Intuitive top bar: Bot info on left, immediate primary + live refresh buttons on right
     head_left, head_mid, head_right = st.columns([3.0, 0.95, 1.05], vertical_alignment="center")
     with head_left:
@@ -1819,6 +1827,7 @@ def _render_paper_dashboard(
                 <span class="bot-header-title">{html.escape(title)}</span>
                 <span class="soft-pill">초기자본 {html.escape(capital_label)}</span>
                 <span class="soft-pill">확정 반영: {html.escape(str(account['last_updated_date'] or '대기 중'))}</span>
+                {scalp_pill}
                 {tracking_pill}
                 {broker_pill}
               </div>
@@ -1845,18 +1854,34 @@ def _render_paper_dashboard(
             width="stretch",
         ):
             prev_date = account.get("last_updated_date")
+            prev_scalp = account.get("last_scalp_bar")
             prev_count = len(holdings)
+            prev_closed = len(trades)
             try:
-                with st.spinner(f"{title} 최신 확정 데이터 및 전략 스캔 반영 중..."):
-                    if supports_tv_mode:
+                spin_msg = (
+                    f"{title} 15분봉 초단타 스캘핑 스캔 · 트레일링/청산 반영 중..."
+                    if selected_mode == "scalp"
+                    else f"{title} 최신 확정 데이터 및 전략 스캔 반영 중..."
+                )
+                with st.spinner(spin_msg):
+                    if supports_tv_mode or supports_scalp_mode:
                         updated = update_runner(strategy_mode=selected_mode, force_rescan=True)
                     else:
                         updated = update_runner()
                 if clear_live_quotes is not None:
                     clear_live_quotes()
                 new_date = updated.get("last_updated_date")
+                new_scalp = updated.get("last_scalp_bar")
                 new_count = len(updated.get("holdings", {}))
-                if new_count > prev_count:
+                new_closed = len(updated.get("closed_trades", []))
+                if selected_mode == "scalp":
+                    bar_txt = str(new_scalp or new_date).replace("T", " ")[:16]
+                    closed_diff = max(0, new_closed - prev_closed)
+                    st.session_state[feedback_key] = (
+                        "success" if (new_count != prev_count or closed_diff > 0 or new_scalp != prev_scalp) else "info",
+                        f"⚡ {title} 15분봉 스캘핑 완료 ({bar_txt}) · 보유 {new_count}/5 · 이번 청산 {closed_diff}건",
+                    )
+                elif new_count > prev_count:
                     st.session_state[feedback_key] = (
                         "success",
                         f"{title} 업데이트 완료: 신규 {new_count - prev_count}종목 편입 (총 보유 {new_count}/5 · 기준일 {new_date})",
@@ -2214,12 +2239,13 @@ def _render_paper_dashboard(
             st.dataframe(bo_df, width="stretch", hide_index=True)
 
     with tab_settings:
-        if supports_tv_mode:
+        if supports_tv_mode or supports_scalp_mode:
             st.markdown('<div class="sub-label">매매 전략 모드</div>', unsafe_allow_html=True)
-            mode_options = {
-                "tv_modern": "트레이딩뷰 멀티전략 (SMC · Squeeze · SuperTrend · VWAP)",
-                "classic": "클래식 눌림목 스윙 (MA20/60 · RSI · 거래량)",
-            }
+            mode_options: dict[str, str] = {}
+            if supports_scalp_mode:
+                mode_options["scalp"] = "⚡ 15분봉 초단타 스캘핑 (EMA9/21 · VWAP · RSI7 · 트레일링/4h 시간청산)"
+            mode_options["tv_modern"] = "트레이딩뷰 멀티전략 (SMC · Squeeze · SuperTrend · VWAP)"
+            mode_options["classic"] = "클래식 눌림목 스윙 (MA20/60 · RSI · 거래량)"
             picked = st.segmented_control(
                 "전략 선택",
                 options=list(mode_options.keys()),
@@ -2230,7 +2256,13 @@ def _render_paper_dashboard(
             )
             if picked:
                 st.session_state[mode_state_key] = picked
-            st.caption("선택한 전략은 상단 '지금 업데이트' 버튼 실행 시 즉시 적용됩니다.")
+            if supports_scalp_mode:
+                st.caption(
+                    "코인 봇 기본값은 15분봉 초단타 스캘핑이며 AWS에서 24시간 매 15분마다 자동 실행됩니다. "
+                    "(타이트 손절 -0.8~-2.2% · 단기 익절 +1.3~+3.8% · +0.9% 도달 시 본절 트레일링 · 최대 4시간 시간청산)"
+                )
+            else:
+                st.caption("선택한 전략은 상단 '지금 업데이트' 버튼 실행 시 즉시 적용됩니다.")
 
         st.markdown('<div class="sub-label" style="margin-top:14px;">가상계좌 초기화</div>', unsafe_allow_html=True)
         confirmed = st.checkbox(
@@ -4925,7 +4957,7 @@ def _render_streamlit_app() -> None:
         '<div class="bot-cards-grid">'
         + _sleek_bot_card("🇰🇷 한국주식 봇", "Korea", "@KRX · KIS", "#60A5FA", kr_summary)
         + _sleek_bot_card("🇺🇸 미국주식 봇", "United States", "@US · NASDAQ", "#E8C67A", us_summary)
-        + _sleek_bot_card("🪙 코인 봇", "Crypto", "@UPBIT · 24H", "#10B981", coin_summary)
+        + _sleek_bot_card("🪙 코인 봇", "Crypto Scalp", "@UPBIT · 15M 24H", "#10B981", coin_summary)
         + "</div>",
         unsafe_allow_html=True,
     )
@@ -5098,7 +5130,7 @@ def _render_streamlit_app() -> None:
             st,
             account_id="upbit",
             title="🪙 코인 봇",
-            subtitle="업비트 거래대금 상위 30종목 가상투자 포트폴리오",
+            subtitle="업비트 거래대금 상위 25종목 · 15분봉 초단타 스캘핑 포트폴리오",
             accent_color="#00C48C",
             start_date_label="2026.12.12",
             chart_exchange="UPBIT",
@@ -5108,6 +5140,7 @@ def _render_streamlit_app() -> None:
             update_runner=run_upbit_daily_update,
             reset_runner=reset_upbit_account,
             supports_tv_mode=True,
+            supports_scalp_mode=True,
             live_quotes_provider=_cached_live_bot_prices,
             clear_live_quotes=_cached_live_bot_prices.clear,
         )
