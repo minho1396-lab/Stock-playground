@@ -61,7 +61,7 @@ class KRFast3DayConfig:
     require_positive_flow: bool = False
     min_rvol: float = 0.6
     sectors: tuple[str, ...] = ()
-    period: str = "6mo"
+    period: str = "5y"
     max_workers: int = 8
     budget_krw: float = 1_000_000.0
     require_ichimoku: bool = False

@@ -68,7 +68,7 @@ class USScannerConfig:
     max_rsi: float = 74.0
     min_rvol: float = 0.6
     sectors: tuple[str, ...] = ()
-    period: str = "6mo"
+    period: str = "5y"
     max_workers: int = 8
     budget_usd: float = 1_000.0
 

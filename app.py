@@ -123,6 +123,7 @@ from us_stock_scanner import (
     format_us_scan_alert,
     run_us_scanner,
 )
+from strategy_feedback import summarize_gpt_shadow_outcomes, suggest_gpt_score_threshold
 
 MODERN_PINE_PATH = (
     Path(__file__).parent
@@ -1289,31 +1290,40 @@ def _render_inline_swing_chart(
                 st.warning(f"차트 데이터를 불러오지 못했습니다: {exc}")
 
 
-def _review_screener_shortlist_with_gpt(st: Any, frame: pd.DataFrame, *, market: str, key: str) -> None:
-    """Run bounded, user-triggered GPT review on top five scanner candidates."""
-    if not env_bool("GPT_SHADOW_COMPARE") or not os.getenv("OPENAI_API_KEY", "").strip():
-        st.caption("GPT 후보 심사는 서버의 GPT_SHADOW_COMPARE 활성화 후 사용할 수 있습니다.")
-        return
-    horizon = st.select_slider(
-        "GPT 평가 보유 기간 (거래일)", options=list(range(3, 11)), value=5, key=f"{key}_gpt_horizon"
-    )
-    st.caption("기존 검색 점수와 가격 목표는 3일 엔진 기준입니다. 아래 GPT 평가는 선택 기간을 참고한 별도 보조 심사입니다.")
-    if not st.button("🧠 GPT로 상위 후보 재심사 (최대 5종목)", key=f"{key}_gpt_review", width="stretch"):
-        cached = st.session_state.get(f"{key}_gpt_results")
-        if cached is not None:
-            st.dataframe(cached, hide_index=True, width="stretch")
-        return
-    sort_col = "3일 점수" if "3일 점수" in frame.columns else ("TV 점수" if "TV 점수" in frame.columns else None)
-    shortlist = frame.sort_values(sort_col, ascending=False).head(5) if sort_col else frame.head(5)
-    rows: list[dict[str, Any]] = []
-    with st.spinner("GPT Astra가 3~10거래일 스윙 후보를 독립 검토합니다. (일일 한도 적용)"):
-        for _, candidate in shortlist.iterrows():
+def _apply_gpt_primary_screener_review(
+    st: Any, frame: pd.DataFrame, *, market: str, key: str, holding_days: int = 5
+) -> pd.DataFrame:
+    """Make GPT the final AI gate for a bounded shortlist and expose its score on scan rows."""
+    cache_key = (market, tuple(
+        (str(row.get("티커", "")), str(row.get("현재가", row.get("현재가($)", ""))),
+         str(row.get("3일 점수", row.get("TV 점수", ""))))
+        for _, row in frame.iterrows()
+    ), holding_days)
+    cached_review = st.session_state.get(f"{key}_gpt_primary_cache")
+    if isinstance(cached_review, dict) and cached_review.get("key") == cache_key:
+        st.caption("GPT Astra가 최종 AI 후보 우선순위로 표시됩니다. 상위 5개 후보를 심사하며, 이 결과는 자동 주문을 실행하지 않습니다.")
+        return cached_review["frame"].copy()
+    result_frame = frame.copy()
+    result_frame["GPT 판정"] = "미평가"
+    result_frame["GPT 점수"] = pd.NA
+    result_frame["GPT 근거"] = ""
+    if not os.getenv("OPENAI_API_KEY", "").strip():
+        result_frame["GPT 판정"] = "키 미설정 · 보류"
+        st.warning("OPENAI_API_KEY가 없어 검색 후보를 GPT 최종 심사하지 못했습니다. GPT 점수는 미산정입니다.")
+        st.session_state[f"{key}_gpt_primary_cache"] = {"key": cache_key, "frame": result_frame.copy()}
+        return result_frame
+
+    score_col = "3일 점수" if "3일 점수" in result_frame.columns else ("TV 점수" if "TV 점수" in result_frame.columns else None)
+    shortlist = result_frame.sort_values(score_col, ascending=False).head(5) if score_col else result_frame.head(5)
+    reviewed_indices: list[Any] = []
+    with st.spinner(f"GPT Astra가 상위 {len(shortlist)}개 후보를 최종 심사합니다 · {holding_days}거래일 기준 (호출 한도 적용)..."):
+        for idx, candidate in shortlist.iterrows():
             metrics = {
                 column: candidate[column]
                 for column in (
                     "현재가", "현재가($)", "등락률(%)", "3일 점수", "TV 점수", "RSI14", "RVOL",
-                    "3일 기대폭(%)", "외인(억)", "기관(억)", "추천손절(-2ATR)", "1차익절(+3ATR)",
-                    "SEPA", "셋업 유형", "추천 사유",
+                    "3일 기대폭(%)", "3일 외인(억)", "3일 기관(억)", "추천손절", "추천손절($)",
+                    "3일목표가", "목표가($)", "SEPA", "셋업 유형", "추천 사유",
                 )
                 if column in candidate.index and pd.notna(candidate[column])
             }
@@ -1322,21 +1332,27 @@ def _review_screener_shortlist_with_gpt(st: Any, frame: pd.DataFrame, *, market:
                 ticker=str(candidate.get("티커", "")),
                 name=str(candidate.get("종목명", candidate.get("티커", ""))),
                 metrics=metrics,
-                holding_days=int(horizon),
-            )
-            result = result or {"status": "off", "reason": "GPT 비교 비활성"}
-            rows.append({
-                "종목": str(candidate.get("종목명", "")),
-                "티커": str(candidate.get("티커", "")),
-                "퀀트 점수": candidate.get(sort_col, "—") if sort_col else "—",
-                "GPT 검토": ("추가 검토" if result.get("approved") else "보류") if result.get("status") == "ok" else str(result.get("status")),
-                "GPT 점수": result.get("score", "—"),
-                "근거": result.get("reason", ""),
-            })
-    result_frame = pd.DataFrame(rows)
-    st.session_state[f"{key}_gpt_results"] = result_frame
-    st.dataframe(result_frame, hide_index=True, width="stretch")
-    st.caption("GPT 검토는 후보 정렬 참고용이며 주문·기존 필터 판정에는 반영되지 않습니다. 일일 GPT 호출 한도에 따라 일부 후보는 제한될 수 있습니다.")
+                holding_days=holding_days,
+                primary=True,
+            ) or {"status": "unavailable", "reason": "GPT 판정 결과 없음"}
+            reviewed_indices.append(idx)
+            if result.get("status") == "ok":
+                result_frame.at[idx, "GPT 판정"] = "승인" if result.get("approved") else "보류"
+                result_frame.at[idx, "GPT 점수"] = int(result.get("score", 0))
+                result_frame.at[idx, "GPT 근거"] = str(result.get("reason", ""))
+            else:
+                result_frame.at[idx, "GPT 판정"] = f"호출 {result.get('status', '실패')} · 보류"
+                result_frame.at[idx, "GPT 근거"] = str(result.get("reason", "GPT 호출 제한 또는 오류"))
+    result_frame["_gpt_approved_rank"] = result_frame["GPT 판정"].map({"승인": 0, "보류": 1}).fillna(2)
+    result_frame = result_frame.sort_values(
+        by=["_gpt_approved_rank", "GPT 점수", score_col] if score_col else ["_gpt_approved_rank", "GPT 점수"],
+        ascending=[True, False, False] if score_col else [True, False],
+        na_position="last",
+        kind="stable",
+    ).drop(columns=["_gpt_approved_rank"]).reset_index(drop=True)
+    st.caption("GPT 판정이 최종 AI 후보 우선순위입니다. 기존 기술·퀀트 조건은 후보군을 좁히는 선별 단계이며, GPT 보류 종목은 아래에 이유와 함께 표시합니다. 상위 5개만 심사해 호출 한도를 보호하며, 이 결과는 자동 주문을 실행하지 않습니다.")
+    st.session_state[f"{key}_gpt_primary_cache"] = {"key": cache_key, "frame": result_frame.copy()}
+    return result_frame
 
 
 def _render_kr_3day_scanner_tab(
@@ -1453,7 +1469,7 @@ def _render_kr_3day_scanner_tab(
                 if results.empty:
                     st.info("조건에 맞는 종목이 없습니다. 좌측 사이드바에서 시가총액·거래대금·수급 집계일 조건을 완화해 보세요.")
                 else:
-                    _review_screener_shortlist_with_gpt(st, results, market="KRX", key="krx_swing")
+                    results = _apply_gpt_primary_screener_review(st, results, market="KRX", key="krx_swing")
                     km1, km2, km3 = st.columns(3, gap="small")
                     km1.metric("KRX 3일 스윙 후보", f"{len(results)}개")
                     top_score = int(results["3일 점수"].max()) if "3일 점수" in results.columns else 0
@@ -1480,6 +1496,9 @@ def _render_kr_3day_scanner_tab(
                             "현재가": st.column_config.NumberColumn("현재가", format="%,d원", width="small"),
                             "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
                             "3일 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
+                            "GPT 판정": st.column_config.TextColumn("GPT Astra 최종판정", width="small"),
+                            "GPT 점수": st.column_config.NumberColumn("GPT 점수", format="%d점", width="small"),
+                            "GPT 근거": st.column_config.TextColumn("GPT 최종 근거", width="large"),
                             "셋업 유형": st.column_config.TextColumn("셋업", width="medium"),
                             "RSI14": st.column_config.NumberColumn("RSI14", format="%.1f", width="small"),
                             "일목추세": st.column_config.TextColumn("일목추세", width="small"),
@@ -1522,7 +1541,7 @@ def _render_kr_3day_scanner_tab(
 
     # Fast 30 Korean Leaders 3-Day Swing Scanner
     all_kr_sectors = sorted({item[3] for item in KR_LEADER_UNIVERSE})
-    c1, c2, c3, c4, c5 = st.columns([0.9, 0.9, 1.3, 1.0, 0.95], vertical_alignment="bottom", gap="small")
+    c1, c2, c3, c4 = st.columns([0.9, 0.9, 1.3, 0.95], vertical_alignment="bottom", gap="small")
     with c1:
         kr_min_score = st.slider("최소 3일 스윙 점수", 45, 85, 60, 2, key="kr_fast_min_score")
     with c2:
@@ -1530,8 +1549,6 @@ def _render_kr_3day_scanner_tab(
     with c3:
         kr_sectors = st.multiselect("섹터 필터 (전체 30종목)", all_kr_sectors, default=[], key="kr_fast_sectors")
     with c4:
-        kr_budget = st.number_input("실행표 예산 (원)", min_value=100_000, max_value=1_000_000_000, value=1_000_000, step=100_000, key="kr_fast_budget")
-    with c5:
         kr_pos_flow = st.checkbox("외인+기관 순매수만", value=False, key="kr_fast_pos_flow")
 
     if st.button("🔍 한국주식 3일 스윙 스캔 시작", type="primary", width="stretch", key="run_kr_fast_3d"):
@@ -1543,7 +1560,6 @@ def _render_kr_3day_scanner_tab(
                 min_rvol=float(kr_min_rvol),
                 require_positive_flow=bool(kr_pos_flow),
                 sectors=tuple(kr_sectors),
-                budget_krw=float(kr_budget),
                 require_ichimoku=bool(require_ichimoku),
                 require_dmi_adx=bool(require_dmi_adx),
             )
@@ -1555,21 +1571,19 @@ def _render_kr_3day_scanner_tab(
                         min_rvol=0.0,
                         require_positive_flow=False,
                         sectors=tuple(kr_sectors),
-                        budget_krw=float(kr_budget),
                         require_ichimoku=bool(require_ichimoku),
                         require_dmi_adx=bool(require_dmi_adx),
                     )
                     kr_res = run_kr_fast_3day_scanner(relaxed_cfg).head(5)
                     st.session_state["kr_fast_relaxed"] = not kr_res.empty
             st.session_state["kr_fast_results"] = kr_res
-            st.session_state["kr_fast_budget_used"] = float(kr_budget)
             st.session_state["kr_fast_complete"] = True
         except Exception as exc:
             LOGGER.exception("한국주식 3일 스윙 스캔 실패")
             st.error(f"한국주식 스캔에 실패했습니다: {exc}")
 
     if not st.session_state.get("kr_fast_complete"):
-        st.info("장중에도 즉시 조회됩니다. '🔍 한국주식 3일 스윙 스캔 시작'을 눌러 3거래일 단기 스윙 후보와 Half-Kelly 실행표를 확인하세요.")
+        st.info("장중에도 즉시 조회됩니다. 스캔을 실행해 눌림 반등·응축 돌파 등 3일 스윙 후보를 확인하세요.")
         return
 
     kr_res: pd.DataFrame = st.session_state["kr_fast_results"]
@@ -1578,18 +1592,13 @@ def _render_kr_3day_scanner_tab(
         return
     if st.session_state.get("kr_fast_relaxed"):
         st.info("설정한 엄격 기준을 통과한 종목이 없어, 현재 시점 3일 스윙 점수 상위 5개 참고 후보를 표시합니다.")
+    kr_res = kr_res.drop(columns=["Half-Kelly(%)", "추천 주수", "추천 금액"], errors="ignore")
 
     m1, m2, m3 = st.columns(3, gap="small")
     m1.metric("3일 스윙 후보", f"{len(kr_res)}개")
     m2.metric("최고 3일 점수", f"{int(kr_res['3일 점수'].max())}점", str(kr_res.iloc[0]["종목명"]), delta_color="off", delta_arrow="off")
     m3.metric("평균 3일 기대폭", f"±{float(kr_res['3일 기대폭(%)'].mean()):.1f}%")
     _render_swing_podium(st, kr_res, is_us=False)
-    _render_quant_execution_plan(
-        st,
-        kr_res.iloc[0],
-        budget=float(st.session_state.get("kr_fast_budget_used", kr_budget)),
-        is_us=False,
-    )
 
     view_mode = st.segmented_control(
         "보기 방식",
@@ -1749,7 +1758,7 @@ def _render_us_scanner_tab(st: Any) -> None:
             key="us_scan_min_rvol",
         )
 
-    opt_col1, opt_col2, opt_col3, opt_col4 = st.columns([1.7, 0.9, 0.95, 1.15], vertical_alignment="bottom", gap="small")
+    opt_col1, opt_col2, opt_col3 = st.columns([1.7, 0.95, 1.15], vertical_alignment="bottom", gap="small")
     with opt_col1:
         selected_sectors = st.multiselect(
             "섹터 필터 (미선택 시 전체 40종목)",
@@ -1758,15 +1767,13 @@ def _render_us_scanner_tab(st: Any) -> None:
             key="us_scan_sectors",
         )
     with opt_col2:
-        us_budget = st.number_input("실행표 예산 (USD)", min_value=100.0, max_value=1_000_000.0, value=1_000.0, step=100.0, key="us_scan_budget")
-    with opt_col3:
         req_supertrend = st.checkbox(
             "SuperTrend 상승만",
             value=False,
             disabled=(us_mode == "pullback"),
             key="us_scan_req_st",
         )
-    with opt_col4:
+    with opt_col3:
         run_clicked = st.button("🔍 미국주식 3일 스윙 스캔", type="primary", width="stretch", key="run_us_scan_btn")
 
     if run_clicked:
@@ -1780,9 +1787,8 @@ def _render_us_scanner_tab(st: Any) -> None:
                 max_rsi=float(max_rsi),
                 min_rvol=float(min_rvol),
                 sectors=tuple(selected_sectors),
-                budget_usd=float(us_budget),
             )
-            with st.spinner("미국 대표 40대 주도주 3일 스윙 + AFML·Qlib ML + SEPA·Half-Kelly 분석 중..."):
+            with st.spinner("미국 대표 주도주 스윙 위치 + 추세·유동성·퀀트 검증 분석 중..."):
                 us_results = run_us_scanner(cfg)
                 if us_results.empty:
                     relaxed_cfg = USScannerConfig(
@@ -1792,19 +1798,17 @@ def _render_us_scanner_tab(st: Any) -> None:
                         max_rsi=85.0,
                         min_rvol=0.0,
                         sectors=tuple(selected_sectors),
-                        budget_usd=float(us_budget),
                     )
                     us_results = run_us_scanner(relaxed_cfg).head(5)
                     st.session_state["us_scan_relaxed"] = not us_results.empty
             st.session_state["us_scan_results"] = us_results
-            st.session_state["us_scan_budget_used"] = float(us_budget)
             st.session_state["us_scan_complete"] = True
         except Exception as exc:
             LOGGER.exception("미국주식 스캔 실패")
             st.error(f"미국주식 스캔을 완료하지 못했습니다: {exc}")
 
     if not st.session_state.get("us_scan_complete"):
-        st.info("상단 조건을 선택한 뒤 '🔍 미국주식 3일 스윙 스캔'을 눌러 3거래일 단기 스윙 후보와 Half-Kelly 실행표를 검색하세요.")
+        st.info("상단 조건을 선택한 뒤 스캔을 실행해 눌림 반등·응축 돌파 등 스윙 후보를 검색하세요.")
         return
 
     us_results: pd.DataFrame = st.session_state["us_scan_results"]
@@ -1814,7 +1818,9 @@ def _render_us_scanner_tab(st: Any) -> None:
     if st.session_state.get("us_scan_relaxed"):
         st.info("설정한 엄격 조건 통과 종목이 없어, 현재 기준 3일 스윙 점수 상위 5개 참고 후보를 표시합니다.")
 
-    _review_screener_shortlist_with_gpt(st, us_results, market="US", key="us_swing")
+    us_results = us_results.drop(columns=["Half-Kelly(%)", "추천 주수", "추천 금액($)"], errors="ignore")
+
+    us_results = _apply_gpt_primary_screener_review(st, us_results, market="US", key="us_swing")
 
     top_m1, top_m2, top_m3 = st.columns(3, gap="small")
     top_m1.metric("3일 스윙 후보", f"{len(us_results)}개")
@@ -1824,12 +1830,6 @@ def _render_us_scanner_tab(st: Any) -> None:
         f"±{float(us_results['3일 기대폭(%)'].mean()):.1f}%" if "3일 기대폭(%)" in us_results else f"{float(us_results['RVOL'].mean()):.2f}x",
     )
     _render_swing_podium(st, us_results, is_us=True)
-    _render_quant_execution_plan(
-        st,
-        us_results.iloc[0],
-        budget=float(st.session_state.get("us_scan_budget_used", us_budget)),
-        is_us=True,
-    )
 
     view_mode = st.segmented_control(
         "보기 방식",
@@ -1848,6 +1848,9 @@ def _render_us_scanner_tab(st: Any) -> None:
             chg = float(row["등락률(%)"])
             chg_cls = "flow-positive" if chg > 0 else ("flow-negative" if chg < 0 else "flow-neutral")
             tv_score = int(row["TV 점수"])
+            gpt_score = row.get("GPT 점수")
+            gpt_text = html.escape(str(row.get("GPT 판정", "미평가")))
+            gpt_score_text = f" · GPT {int(gpt_score)}점" if pd.notna(gpt_score) else ""
             setup = html.escape(str(row.get("셋업 유형", "")))
             rsi2 = float(row.get("RSI(2)", row["RSI14"]))
             rvol = float(row["RVOL"])
@@ -1858,7 +1861,7 @@ def _render_us_scanner_tab(st: Any) -> None:
             st.markdown(
                 f"""
                 <article class="scan-card">
-                  <div><strong>{name}</strong> <span style="color:#94A3B8;">{ticker} · {sector}</span> <span class="soft-pill" style="float:right;">{tv_score}점 · {setup}</span></div>
+                  <div><strong>{name}</strong> <span style="color:#94A3B8;">{ticker} · {sector}</span> <span class="soft-pill" style="float:right;">GPT {gpt_text}{gpt_score_text} · {tv_score}점 · {setup}</span></div>
                   <div class="scan-card-grid">
                     <div>현재가<br><strong>${price:,.2f}</strong></div>
                     <div>등락률<br><strong class="{chg_cls}">{chg:+.2f}%</strong></div>
@@ -1883,6 +1886,9 @@ def _render_us_scanner_tab(st: Any) -> None:
                 "현재가($)": st.column_config.NumberColumn("현재가", format="$%,.2f", width="small"),
                 "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
                 "TV 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
+                "GPT 판정": st.column_config.TextColumn("GPT Astra 최종판정", width="small"),
+                "GPT 점수": st.column_config.NumberColumn("GPT 점수", format="%d점", width="small"),
+                "GPT 근거": st.column_config.TextColumn("GPT 최종 근거", width="large"),
                 "셋업 유형": st.column_config.TextColumn("셋업", width="medium"),
                 "SEPA": st.column_config.TextColumn("SEPA", width="small"),
                 "ML 승률(%)": st.column_config.NumberColumn("ML 승률", format="%.1f%%", width="small"),
@@ -6757,9 +6763,12 @@ def _render_streamlit_app() -> None:
             bot_sources = [("🇰🇷 한국주식", load_account), ("🇺🇸 미국주식", load_us_account), ("🪙 코인", load_upbit_account)]
             comparison_rows: list[dict[str, Any]] = []
             recent_rows: list[dict[str, Any]] = []
+            feedback_accounts: list[tuple[str, dict[str, Any]]] = []
             for bot_label, account_loader in bot_sources:
                 try:
-                    decisions = account_loader().get("ai_decisions", [])
+                    account_data = account_loader()
+                    decisions = account_data.get("ai_decisions", [])
+                    feedback_accounts.append((bot_label, account_data))
                 except Exception as exc:
                     LOGGER.warning("AI 비교 데이터 로드 실패(%s): %s", bot_label, exc)
                     decisions = []
@@ -6772,32 +6781,33 @@ def _render_streamlit_app() -> None:
                         continue
                     recent_rows.append({"시각": decision.get("timestamp", ""), "봇": bot_label, "종목": decision.get("name") or decision.get("ticker") or decision.get("symbol", ""), "Gemini": "승인" if decision.get("approved") else "거절", "GPT": ("승인" if gpt.get("approved") else "거절") if gpt.get("status") == "ok" else str(gpt.get("status", "대기")), "GPT 점수": gpt.get("score", "—"), "GPT 사유": gpt.get("reason", "")})
             st.dataframe(pd.DataFrame(comparison_rows), hide_index=True, width="stretch")
+            realized_feedback = summarize_gpt_shadow_outcomes(feedback_accounts)
+            if realized_feedback:
+                st.markdown("#### GPT 판정별 실현 성과")
+                st.dataframe(pd.DataFrame(realized_feedback), hide_index=True, width="stretch")
+                st.caption("Gemini가 진입을 허용해 청산까지 끝난 공통 표본만 집계합니다. GPT 거절 후보의 가상 성과는 포함하지 않습니다.")
+            else:
+                st.caption("Astra 판정이 저장된 포지션이 청산되면 실제 결과를 연결해 이 표에 누적합니다.")
+            threshold_rows = []
+            for market_code, market_label in (("🇰🇷 한국주식", "한국주식"), ("🇺🇸 미국주식", "미국주식"), ("🪙 코인", "코인 초단타")):
+                suggestion = suggest_gpt_score_threshold(feedback_accounts, market=market_code)
+                if suggestion is None:
+                    continue
+                threshold_rows.append({
+                    "시장": market_label,
+                    "후보 GPT 점수 기준": suggestion.get("threshold", "—"),
+                    "검증 상태": "검증 구간 개선" if suggestion.get("status") == "validated_candidate" else ("검증 구간 개선 없음" if suggestion.get("status") == "no_improvement" else "검증 표본 부족"),
+                    "전체 표본": suggestion.get("samples", 0),
+                    "검증 기대수익 개선": f"{suggestion.get('validation_lift_pct_points', 0):+.2f}%p" if suggestion.get("status") != "insufficient_validation" else "—",
+                })
+            if threshold_rows:
+                st.markdown("#### 데이터 기반 Astra 점수 기준 후보")
+                st.dataframe(pd.DataFrame(threshold_rows), hide_index=True, width="stretch")
+                st.caption("시간 순서 70/30 분리 검증에서 40건 이상일 때만 계산합니다. 기준은 제안만 하며, 실전 주문 규칙에는 자동 반영하지 않습니다.")
             if recent_rows:
                 st.dataframe(pd.DataFrame(recent_rows).sort_values("시각", ascending=False), hide_index=True, width="stretch")
             st.caption("후보 승인 일치율은 수익률이 아닙니다. 거래 청산 결과·수수료·슬리피지를 모아야 모델별 승률과 손익을 비교할 수 있습니다.")
             st.info("GPT는 동일 후보를 독립 심사해 기록합니다. Gemini 승인 결과와 실제 주문 흐름은 그대로 유지되며, 이 화면에서 실전 승률을 추정하지 않습니다.")
-
-            with st.expander("GPT API 발급 및 월 비용 예상", expanded=False):
-                st.markdown(
-                    "1. [OpenAI API 플랫폼](https://platform.openai.com/)에 로그인하고 API 프로젝트를 만듭니다.\n"
-                    "2. 프로젝트의 API Keys에서 새 비밀 키를 만듭니다. 키 전체 값은 생성 직후에만 보이므로 안전하게 보관합니다.\n"
-                    "3. [API 결제 설정](https://platform.openai.com/settings/organization/billing/overview)에서 결제 수단/크레딧과 사용 한도를 설정합니다.\n"
-                    "4. 키를 채팅이나 코드에 붙이지 말고 서버의 환경변수 `OPENAI_API_KEY`에 등록합니다."
-                )
-                expected_calls = int(os.getenv("GPT_SHADOW_DAILY_LIMIT", "15") or 15)
-                st.metric("GPT 심사 상한", f"{expected_calls}회/일", "서버 공통 제한")
-                monthly_calls = expected_calls * 22
-                # Estimate uses GPT-6.3 Astra Standard short-context rates, 1,500 input + 250 output tokens per call.
-                monthly_usd = monthly_calls * ((1500 * 8.0 + 250 * 40.0) / 1_000_000)
-                st.caption(
-                    f"일 최대 {expected_calls}회 · 월 {monthly_calls:,}회(22일) 가정 · 건당 입력 1,500 / 출력 250 토큰 · "
-                    f"GPT-6.3 Astra 표준 단가 기준 약 ${monthly_usd:,.2f}/월. "
-                    "실제 비용은 입력 길이, 출력 길이, 재시도 및 선택 모델에 따라 달라집니다."
-                )
-                st.markdown(
-                    "요금 확인: [OpenAI API 가격표](https://developers.openai.com/api/docs/pricing) · "
-                    "API 키 도움말: [키 관리 안내](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key)"
-                )
 
     with superchart_tab:
         if superchart_tab.open:

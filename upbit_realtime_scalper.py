@@ -1088,6 +1088,7 @@ def process_realtime_entries(
 
             ai_score_rec: int | None = None
             ai_reason_rec: str = ""
+            gpt_shadow_rec: dict[str, Any] | None = None
             if effective_mode == SCALP_AI_MODE_PER_TRADE:
                 # Mode 2 ('per_trade'): per-entry Gemini final audit before buy
                 ai_kwargs: dict[str, Any] = {
@@ -1117,6 +1118,9 @@ def process_realtime_entries(
                             "reason": f"[건별심사] {ai_check.reason}",
                             "model": ai_check.model,
                             "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "entry_price": entry_price,
+                            "stop_price": stop_price,
+                            "target_price": target_price,
                         }
                     )
                     account["ai_decisions"] = account["ai_decisions"][-100:]
@@ -1126,6 +1130,7 @@ def process_realtime_entries(
                         continue
                     ai_score_rec = ai_check.score
                     ai_reason_rec = ai_check.reason
+                    gpt_shadow_rec = (ai_check.details or {}).get("gpt_shadow")
             elif cached_regime is not None and not cached_regime.skipped:
                 # Mode 1 ('regime_cache'): 0ms delay, attach cached market regime summary
                 ai_score_rec = cached_regime.score
@@ -1166,6 +1171,9 @@ def process_realtime_entries(
             if ai_score_rec is not None:
                 holding_record["ai_score"] = ai_score_rec
                 holding_record["ai_reason"] = ai_reason_rec
+            if gpt_shadow_rec is not None:
+                holding_record["gpt_shadow"] = gpt_shadow_rec
+                holding_record["learning_id"] = f"UPBIT:{ticker}:{date_key}:{entry_price:.8f}"
             account["holdings"][ticker] = holding_record
             dirty = True
 

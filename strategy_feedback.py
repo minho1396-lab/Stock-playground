@@ -1,0 +1,111 @@
+"""Realized-outcome summaries for shadow AI decisions.
+
+These summaries are evidence for later policy calibration. They do not change
+orders or GPT prompts automatically.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+
+def summarize_gpt_shadow_outcomes(accounts: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Group completed Gemini-entered trades by the GPT shadow verdict at entry."""
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
+        lambda: {"pnl": 0.0, "notional": 0.0, "gpt_score": None, "gpt_approved": False, "chunks": 0}
+    )
+    for market, account in accounts:
+        for trade in account.get("closed_trades", account.get("trades", [])) or []:
+            shadow = trade.get("gpt_shadow")
+            if not isinstance(shadow, dict) or shadow.get("status") != "ok":
+                continue
+            key = (
+                market,
+                str(trade.get("learning_id") or f"{trade.get('ticker')}:{trade.get('buy_date')}:{trade.get('buy_price')}"),
+                "승인" if shadow.get("approved") else "거절",
+            )
+            row = grouped[key]
+            row["pnl"] += float(trade.get("realized_pnl") or 0.0)
+            row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
+            row["gpt_score"] = shadow.get("score")
+            row["gpt_approved"] = bool(shadow.get("approved"))
+            row["chunks"] += 1
+
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for (market, _learning_id, verdict), data in grouped.items():
+        if data["notional"] <= 0:
+            continue
+        data["return_pct"] = data["pnl"] / data["notional"] * 100.0
+        buckets[(market, verdict)].append(data)
+
+    result: list[dict[str, Any]] = []
+    for (market, verdict), trades in sorted(buckets.items()):
+        wins = sum(float(t["return_pct"]) > 0 for t in trades)
+        gross_profit = sum(max(0.0, float(t["pnl"])) for t in trades)
+        gross_loss = abs(sum(min(0.0, float(t["pnl"])) for t in trades))
+        result.append(
+            {
+                "시장": market,
+                "GPT 진입 판정": verdict,
+                "완료 표본": len(trades),
+                "승률": round(wins / len(trades) * 100.0, 1),
+                "평균 순수익률": round(sum(float(t["return_pct"]) for t in trades) / len(trades), 2),
+                "손익비(PF)": round(gross_profit / gross_loss, 2) if gross_loss else None,
+                "실현 손익 합": round(sum(float(t["pnl"]) for t in trades), 2),
+            }
+        )
+    return result
+
+
+def suggest_gpt_score_threshold(
+    accounts: list[tuple[str, dict[str, Any]]], *, market: str, minimum_samples: int = 40
+) -> dict[str, Any] | None:
+    """Suggest (never apply) an Astra score cutoff after chronological holdout validation."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for bot_market, account in accounts:
+        if bot_market != market:
+            continue
+        for trade in account.get("closed_trades", account.get("trades", [])) or []:
+            shadow = trade.get("gpt_shadow")
+            if not isinstance(shadow, dict) or shadow.get("status") != "ok" or shadow.get("score") is None:
+                continue
+            key = str(trade.get("learning_id") or f"{trade.get('ticker')}:{trade.get('buy_date')}:{trade.get('buy_price')}")
+            row = grouped.setdefault(key, {"pnl": 0.0, "notional": 0.0, "score": int(shadow["score"]), "date": str(trade.get("sell_date", ""))})
+            row["pnl"] += float(trade.get("realized_pnl") or 0.0)
+            row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
+    samples = [r for r in grouped.values() if r["notional"] > 0]
+    samples.sort(key=lambda r: r["date"])
+    if len(samples) < minimum_samples:
+        return None
+    for row in samples:
+        row["return_pct"] = row["pnl"] / row["notional"] * 100.0
+    split_at = int(len(samples) * 0.7)
+    train, validation = samples[:split_at], samples[split_at:]
+    baseline = sum(r["return_pct"] for r in validation) / len(validation)
+    candidates: list[tuple[float, int, int]] = []
+    for threshold in range(40, 86, 5):
+        selected = [r for r in train if r["score"] >= threshold]
+        if len(selected) < 12:
+            continue
+        avg = sum(r["return_pct"] for r in selected) / len(selected)
+        candidates.append((avg, threshold, len(selected)))
+    if not candidates:
+        return None
+    _, threshold, train_n = max(candidates)
+    validation_selected = [r for r in validation if r["score"] >= threshold]
+    if len(validation_selected) < max(8, int(len(validation) * 0.25)):
+        return {"market": market, "status": "insufficient_validation", "samples": len(samples), "threshold": threshold}
+    validated_avg = sum(r["return_pct"] for r in validation_selected) / len(validation_selected)
+    validated_lift = validated_avg - baseline
+    return {
+        "market": market,
+        "status": "validated_candidate" if validated_lift > 0 else "no_improvement",
+        "threshold": threshold,
+        "samples": len(samples),
+        "train_selected": train_n,
+        "validation_selected": len(validation_selected),
+        "validation_avg_return_pct": round(validated_avg, 2),
+        "baseline_avg_return_pct": round(baseline, 2),
+        "validation_lift_pct_points": round(validated_lift, 2),
+    }

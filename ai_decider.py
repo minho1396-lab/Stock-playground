@@ -371,10 +371,16 @@ def _quota_record_rate_limit(
         _save_quota_ledger_unlocked(data, ledger_path)
 
 
-async def _evaluate_openai_shadow(prompt: str, *, caller_source: str) -> dict[str, Any] | None:
-    """Get an isolated GPT Astra paper verdict without affecting the active Gemini decision."""
+async def _evaluate_openai_shadow(
+    prompt: str,
+    *,
+    caller_source: str,
+    enabled_override: bool = False,
+    instructions_override: str | None = None,
+) -> dict[str, Any] | None:
+    """Get a GPT Astra verdict; deep-consensus callers may make it authoritative."""
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    if not api_key or not _env_bool("GPT_SHADOW_COMPARE", False):
+    if not api_key or (not enabled_override and not _env_bool("GPT_SHADOW_COMPARE", False)):
         return None
 
     model = os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra"
@@ -389,7 +395,7 @@ async def _evaluate_openai_shadow(prompt: str, *, caller_source: str) -> dict[st
     )
     fingerprint = hashlib.sha256(f"{model}|{prompt}".encode("utf-8")).hexdigest()[:24]
     cached = _quota_lookup_cache(ledger_path, fingerprint, cache_ttl)
-    if cached is not None:
+    if cached is not None and not deep_analysis:
         return {**cached, "cached": True}
 
     quota = GeminiQuotaConfig(
@@ -424,7 +430,7 @@ async def _evaluate_openai_shadow(prompt: str, *, caller_source: str) -> dict[st
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={
                     "model": model,
-                    "instructions": (
+                    "instructions": instructions_override or (
                         "Review this exact trade candidate independently. Do not copy another model's decision. "
                         "Use conservative risk criteria. Return only the requested JSON."
                     ),
@@ -480,18 +486,30 @@ async def _evaluate_openai_shadow(prompt: str, *, caller_source: str) -> dict[st
 
 
 async def evaluate_gpt_swing_screener_candidate(
-    *, market: str, ticker: str, name: str, metrics: dict[str, Any], holding_days: int = 3
+    *, market: str, ticker: str, name: str, metrics: dict[str, Any], holding_days: int = 3,
+    primary: bool = False,
 ) -> dict[str, Any] | None:
-    """Score one shortlisted swing candidate for UI guidance; never authorizes an order."""
+    """Score a swing candidate; primary mode makes Astra the screener's final candidate judge."""
     safe_metrics = {str(k): v for k, v in metrics.items() if v is not None}
     prompt = (
         "Evaluate this stock screener candidate for a swing trade lasting 3 to 10 trading days. "
         "Use only the supplied metrics. Treat missing facts as unknown, avoid making up news or fundamentals, "
-        "and reject weak or contradictory setups. APPROVE means worth further human review, never a buy order. "
+        "and reject weak or contradictory setups. "
+        f"{'You are the final candidate judge: APPROVE means this candidate passes the screener AI decision gate. ' if primary else 'APPROVE means worth further human review, never a buy order. '}"
         f"Requested holding horizon: {max(3, min(10, int(holding_days)))} trading days.\n"
         f"Market: {market}\nTicker: {ticker}\nName: {name}\nMetrics: {json.dumps(safe_metrics, ensure_ascii=False, default=str)}"
     )
-    return await _evaluate_openai_shadow(prompt, caller_source="SCREENER")
+    return await _evaluate_openai_shadow(
+        prompt,
+        caller_source="SCREENER_PRIMARY" if primary else "SCREENER",
+        enabled_override=primary,
+        instructions_override=(
+            "You are GPT Astra, the primary final judge for a stock swing screener. "
+            "Independently assess trend quality, liquidity, setup, and risk/reward from supplied data. "
+            "Do not invent missing data. Reject if uncertain or risk is poor. Return only the required JSON."
+            if primary else None
+        ),
+    )
 
 
 def evaluate_gpt_swing_screener_candidate_sync(**kwargs: Any) -> dict[str, Any] | None:
@@ -1373,12 +1391,71 @@ async def evaluate_trade_candidate(
             {
                 "engine": f"{used_model} (TradingAgents 3역할 합의 + 퀀트 ML)",
                 "gemini_model": used_model,
+                "gemini_decision": "APPROVE" if approved else "REJECT",
+                "gemini_score": score_val,
+                "gemini_reason": reason_str,
                 "decision": "APPROVE" if approved else "REJECT",
                 "score": score_val,
                 "summary": reason_str,
                 "cache_hit": False,
             }
         )
+        if deep_analysis:
+            primary_prompt = (
+                "You are the final authority in a conservative multi-agent trade review. "
+                "Independently judge the trade using the candidate, quant metrics, and the advisory opinions below. "
+                "You have final decision priority: approve only if the setup and risk are acceptable. "
+                "Do not average the votes or defer automatically to Gemini. Return the final ruling as the JSON decision.\n"
+                f"Candidate and risk context:\n{prompt}\n"
+                f"Quant context:\n{quant_ctx}\n"
+                f"Gemini advisory ruling: decision={decision_str}, score={score_val}, reason={reason_str}\n"
+                f"Role opinions: {json.dumps(agent_consensus, ensure_ascii=False)}"
+            )
+            gpt_primary = await _evaluate_openai_shadow(
+                primary_prompt,
+                caller_source=f"{caller_source}_DEEP",
+                enabled_override=True,
+                instructions_override=(
+                    "You are GPT Astra, the final decision maker. Gemini and role agents are advisers only. "
+                    "Review all evidence, independently weigh contradictions, and make the final conservative decision. "
+                    "Reject when evidence is insufficient, risk/reward is poor, or the candidate is overextended. "
+                    "Return only the required JSON object."
+                ),
+            )
+            if not isinstance(gpt_primary, dict) or gpt_primary.get("status") != "ok":
+                failure_reason = str((gpt_primary or {}).get("reason") or "GPT Astra 응답 없음")
+                merged_details["gpt_primary"] = gpt_primary or {"status": "unavailable", "model": os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")}
+                merged_details["decision"] = "REJECT"
+                merged_details["summary"] = f"Astra 최종판정 실패: {failure_reason}"
+                merged_details["final_authority"] = "GPT Astra · 실패 시 안전 보류"
+                return AIDecision(
+                    approved=False,
+                    score=0,
+                    reason=merged_details["summary"],
+                    model=os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra"),
+                    skipped=False,
+                    details=merged_details,
+                )
+            gpt_approved = bool(gpt_primary.get("approved")) and int(gpt_primary.get("score", 0)) >= min_score
+            gpt_reason = str(gpt_primary.get("reason") or "Astra 최종 판단")
+            if bool(gpt_primary.get("approved")) and not gpt_approved:
+                gpt_reason = f"점수 미달({gpt_primary.get('score')}<{min_score}): {gpt_reason}"
+            merged_details["gpt_primary"] = gpt_primary
+            merged_details["gpt_shadow"] = gpt_primary
+            merged_details["gpt_decision"] = "APPROVE" if gpt_approved else "REJECT"
+            merged_details["decision"] = "APPROVE" if gpt_approved else "REJECT"
+            merged_details["score"] = int(gpt_primary.get("score", 0))
+            merged_details["summary"] = gpt_reason
+            merged_details["final_authority"] = "GPT Astra · Gemini/에이전트는 자문"
+            return AIDecision(
+                approved=gpt_approved,
+                score=int(gpt_primary.get("score", 0)),
+                reason=gpt_reason,
+                model=str(gpt_primary.get("model") or os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")),
+                skipped=False,
+                details=merged_details,
+            )
+
         gpt_shadow = await _evaluate_openai_shadow(prompt, caller_source=caller_source)
         if gpt_shadow is not None:
             merged_details["gpt_shadow"] = gpt_shadow

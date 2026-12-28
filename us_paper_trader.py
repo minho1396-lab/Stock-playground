@@ -667,6 +667,8 @@ def _close_position(
             "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
             "reason": trade_label,
+            "learning_id": position.get("learning_id"),
+            "gpt_shadow": position.get("gpt_shadow"),
         }
     )
     log_reason = detail_reason or ("-2 ATR 손절" if trade_label == "손절" else ("+3 ATR 목표익절" if trade_label == "목표익절" else trade_label))
@@ -721,6 +723,8 @@ def _partial_close_position(
             "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
             "reason": "분할익절(TP1)",
+            "learning_id": position.get("learning_id"),
+            "gpt_shadow": position.get("gpt_shadow"),
         }
     )
     record_trade_event(
@@ -956,6 +960,9 @@ def update_account(
                             "reason": ai_check.reason,
                             "model": ai_check.model,
                             "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "entry_price": close_price,
+                            "stop_price": stop_price,
+                            "target_price": target_price,
                         }
                     )
                     account["ai_decisions"] = account["ai_decisions"][-100:]
@@ -990,6 +997,8 @@ def update_account(
                 if not ai_check.skipped:
                     holding_record["ai_score"] = ai_check.score
                     holding_record["ai_reason"] = ai_check.reason
+                    holding_record["gpt_shadow"] = (ai_check.details or {}).get("gpt_shadow")
+                    holding_record["learning_id"] = f"US:{ticker}:{date_key}:{close_price:.4f}"
                 account["holdings"][ticker] = holding_record
                 reason_parts = ["스캔 통과 진입"]
                 if tv_score is not None and pd.notna(tv_score) and tv_tags:
