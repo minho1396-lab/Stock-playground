@@ -3779,11 +3779,11 @@ def _render_ai_center_tab(st: Any) -> None:
           <div class="astra-console-head"><strong>ASTRA CONTROL DECK · FINAL ORDER AUTHORITY</strong>
             <span>한 개의 최종 판정 경로 · 주문 안전 가드 적용</span></div>
           <div class="astra-flow">
-            <div class="astra-node advisors"><small>ADVISOR INPUTS · 보조 분석</small><b>시장 근거를 모읍니다</b>
-              <p>다른 분석기는 후보와 위험 근거를 전달하고, 주문 승인 권한은 갖지 않습니다.</p>
-              <div class="astra-pills"><i>Gemini</i><i>로컬 퀀트 · ML</i><i>가격 · 리스크</i></div></div>
-            <div class="astra-node core"><small>GPT ASTRA · FINAL AUTHORITY</small><b>승인 / 보류 결정</b>
-              <p>진입과 재량 청산을 개별 심사합니다. 승인 조건에 못 미치면 보류합니다.</p></div>
+            <div class="astra-node advisors"><small>LOCAL COMPUTE + GEMINI ADVICE</small><b>수치 계산과 보조 의견</b>
+              <p>로컬이 지표·변동성·손익비·학습 ML을 계산하고, Gemini가 별도 관점을 보탭니다.</p>
+              <div class="astra-pills"><i>RSI · 추세 · 거래량</i><i>손익비 · ATR</i><i>학습 ML</i><i>Gemini 자문</i></div></div>
+            <div class="astra-node core"><small>GPT ASTRA · AUDIT + FINAL AUTHORITY</small><b>근거 점검 · 승인 / 보류</b>
+              <p>입력 누락과 분석 간 모순을 살핀 뒤 매수와 재량 청산을 최종 판정합니다.</p></div>
             <div class="astra-node route"><small>EXECUTION GATE · 주문 전달</small><b>{'DRY RUN' if not guard_cfg.live_trading else 'LIVE SWITCH ON'}</b>
               <p>{'실주문 OFF · 승인 신호도 모의 경로만 통과' if not guard_cfg.live_trading else '실주문 스위치 ON · 계좌 및 리스크 가드 확인 후 전달'}</p></div>
           </div>

@@ -521,10 +521,14 @@ async def _evaluate_gpt_primary_trade(
         },
     }
     prompt = (
-        "Make the final decision for this simulated trading bot order. "
-        "For BUY, APPROVE authorizes entry. For SELL, APPROVE authorizes discretionary exit. "
-        "REJECT means do not place that order. Gemini and local quant are advisers; you have final authority. "
-        "Use supplied evidence only, distinguish facts from estimates, and name concrete risks in concise Korean. "
+        "Audit the analysis structure and make the final decision for this bot order. "
+        "Local quant owns numerical indicator, volatility, risk/reward, and trained-model calculations; "
+        "Gemini provides a separate advisory interpretation. Neither has order authority. "
+        "First check whether the supplied evidence is complete enough, directionally consistent, and internally coherent. "
+        "Flag missing or contradictory data and do not invent values or claim a probability from a setup score. "
+        "Then make the final ruling: for BUY, APPROVE authorizes entry; for SELL, APPROVE authorizes discretionary exit; "
+        "REJECT means do not place that order. You have final authority. "
+        "Use supplied evidence only and state the key audit finding and concrete risks in concise Korean. "
         f"Market={market}; action={action.upper()}; symbol={symbol}; name={name}; price={price}; "
         f"stop={stop_price}; target={target_price}; technical_score={tv_score}; "
         f"extra_context={extra_context or 'none'}\nAdvisory evidence: "
@@ -535,9 +539,12 @@ async def _evaluate_gpt_primary_trade(
         caller_source=f"{caller_source}_ASTRA_PRIMARY",
         enabled_override=True,
         instructions_override=(
-            "You are GPT Astra, the final authority for every bot order. Gemini and local models only provide advice. "
+            "You are GPT Astra, the analysis-structure auditor and final authority for every bot order. "
+            "Local quant calculates indicators, volatility, risk/reward, and historical ML estimates; Gemini advises. "
+            "Audit input completeness, data consistency, risk-level direction, and whether adviser conclusions follow from the supplied evidence. "
+            "Do not redo numerical indicator work, invent facts, or blindly follow adviser votes. "
             "Approve BUY only when setup quality and risk are acceptable. Approve SELL when the provided exit signal is valid. "
-            "Do not invent facts or blindly follow adviser votes. Return a Korean reason and the required JSON only."
+            "The score is setup quality, not win probability. Return a concise Korean audit finding and the required JSON only."
         ),
     )
     if not isinstance(result, dict) or result.get("status") != "ok":
