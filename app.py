@@ -4224,7 +4224,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     st.rerun()
 
         readiness_rows = [
-            {"항목": "봇 주문 최종결정", "상태": "GPT Astra" if has_openai_key else "키 미설정 · 신규주문 보류", "내용": "Gemini·로컬 ML은 자문만 제공 · GPT 호출 실패 시 매수·재량매도 보류"},
+            {"항목": "봇 주문 최종결정", "상태": "GPT Astra 키 설정 · 응답 미검증" if has_openai_key else "키 미설정 · 신규주문 보류", "내용": "Gemini·로컬 ML은 자문만 제공 · 실제 API 응답은 유료 호출 전까지 미검증"},
             {"항목": "키움 API", "상태": "✅ 자격 설정됨 · 통신 미검증" if exec_status["kiwoom_configured"] else "⬜ 키 미입력", "내용": "모의계좌 자격" if exec_status.get("kiwoom_is_paper") else "실계좌 자격 설정 · LIVE_TRADING 상태와 별도"},
             {"항목": "Upbit API", "상태": "✅ 자격 설정됨 · 통신 미검증" if exec_status["upbit_configured"] else "⬜ 키 미입력", "내용": "주문 권한은 DRY RUN/LIVE 설정과 주문 가드가 통제"},
             {"항목": "실계좌 자동주문 스위치 (LIVE_TRADING)", "상태": "🟢 LIVE ON" if exec_status["live_trading"] else "🔒 DRY RUN", "내용": f"1회 한도 ₩{exec_status['max_order_krw']:,.0f} / ${exec_status['max_order_usd']:,.0f}"},
