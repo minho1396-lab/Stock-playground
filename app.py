@@ -3685,22 +3685,22 @@ def _render_ai_center_tab(st: Any) -> None:
 
     diag = st.columns(4, gap="small")
     if has_openai_key:
-        ai_stat, ai_sub = "GPT Astra 최종권한", f"Gemini {gemini_model} 자문 · ML {trained_markets_cnt}/3"
+        ai_stat, ai_sub = "GPT 키 설정됨 · 응답 미검증", f"{os.getenv('GPT_SHADOW_MODEL', 'gpt-6.3-astra')} · Gemini 자문 · ML {trained_markets_cnt}/3"
     else:
         ai_stat, ai_sub = "GPT 키 미설정 · 주문 보류", f"자문 분석만 표시 · 학습 ML {trained_markets_cnt}/3"
 
     diag[0].metric("AI 매매 심사 엔진", ai_stat, ai_sub, delta_color="off", delta_arrow="off")
     diag[1].metric(
         "업비트 Open API",
-        "키 연결됨" if upbit_adapter.is_configured else "키 미설정",
-        "실주문 준비" if (upbit_adapter.is_configured and guard_cfg.live_trading) else "DRY RUN 모드",
+        "자격 설정됨" if upbit_adapter.is_configured else "키 미설정",
+        "실주문 스위치 ON" if (upbit_adapter.is_configured and guard_cfg.live_trading) else "실주문 OFF · API 응답 미검증",
         delta_color="off",
         delta_arrow="off",
     )
     diag[2].metric(
         stock_broker_title,
-        "키 연결됨" if active_stock_adapter.is_configured else "키 미설정",
-        ("모의투자(MOCK)" if is_kiwoom_broker else "모의투자(VTS)") if active_stock_adapter.is_paper else "실전투자",
+        "자격 설정됨" if active_stock_adapter.is_configured else "키 미설정",
+        ("모의계좌 자격" if active_stock_adapter.is_paper else "실계좌 자격") + (" · 실주문 OFF" if not guard_cfg.live_trading else " · 주문 스위치 ON"),
         delta_color="off",
         delta_arrow="off",
     )
@@ -4225,8 +4225,8 @@ def _render_ai_center_tab(st: Any) -> None:
 
         readiness_rows = [
             {"항목": "봇 주문 최종결정", "상태": "GPT Astra" if has_openai_key else "키 미설정 · 신규주문 보류", "내용": "Gemini·로컬 ML은 자문만 제공 · GPT 호출 실패 시 매수·재량매도 보류"},
-            {"항목": "키움 API", "상태": "✅ 연결 설정됨" if exec_status["kiwoom_configured"] else "⬜ 키 미입력", "내용": "모의계좌" if exec_status.get("kiwoom_is_paper") else "실계좌 자격 설정 여부 확인 필요"},
-            {"항목": "Upbit API", "상태": "✅ 연결 설정됨" if exec_status["upbit_configured"] else "⬜ 키 미입력", "내용": "주문 권한은 DRY RUN/LIVE 설정과 주문 가드가 통제"},
+            {"항목": "키움 API", "상태": "✅ 자격 설정됨 · 통신 미검증" if exec_status["kiwoom_configured"] else "⬜ 키 미입력", "내용": "모의계좌 자격" if exec_status.get("kiwoom_is_paper") else "실계좌 자격 설정 · LIVE_TRADING 상태와 별도"},
+            {"항목": "Upbit API", "상태": "✅ 자격 설정됨 · 통신 미검증" if exec_status["upbit_configured"] else "⬜ 키 미입력", "내용": "주문 권한은 DRY RUN/LIVE 설정과 주문 가드가 통제"},
             {"항목": "실계좌 자동주문 스위치 (LIVE_TRADING)", "상태": "🟢 LIVE ON" if exec_status["live_trading"] else "🔒 DRY RUN", "내용": f"1회 한도 ₩{exec_status['max_order_krw']:,.0f} / ${exec_status['max_order_usd']:,.0f}"},
         ]
         st.dataframe(pd.DataFrame(readiness_rows), width="stretch", hide_index=True)
@@ -6869,8 +6869,8 @@ def _render_streamlit_app() -> None:
             broker_name = exec_now.get("stock_broker", "미설정")
             broker_ok = bool(exec_now.get("stock_broker_configured"))
             broker_paper = bool(exec_now.get("stock_broker_is_paper"))
-            mode_cols[1].metric("주식 브로커", f"{broker_name} · {'연결 설정됨' if broker_ok else '키 미설정'}", "모의계좌" if broker_paper else "실계좌 자격 설정")
-            mode_cols[2].metric("Upbit", "연결 설정됨" if exec_now.get("upbit_configured") else "키 미설정", "초단타 전략 · 별도 성과 추적")
+            mode_cols[1].metric("주식 브로커 자격", f"{broker_name} · {'설정됨' if broker_ok else '키 미설정'}", ("모의계좌" if broker_paper else "실계좌 자격") + (" · 실주문 OFF" if not exec_now["live_trading"] else " · 주문 스위치 ON"))
+            mode_cols[2].metric("Upbit 자격", "설정됨" if exec_now.get("upbit_configured") else "키 미설정", "실주문 OFF" if not exec_now["live_trading"] else "주문 스위치 ON")
             mode_cols[3].metric(
                 "GPT Astra · 오늘 API 사용",
                 f"{gpt_quota_now['daily_used']}/{gpt_quota_now['daily_limit']}회" if gpt_api_configured else "키 미설정",
