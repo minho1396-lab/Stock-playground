@@ -1116,6 +1116,7 @@ def process_realtime_entries(
                             "score": ai_check.score,
                             "reason": f"[건별심사] {ai_check.reason}",
                             "model": ai_check.model,
+                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
                         }
                     )
                     account["ai_decisions"] = account["ai_decisions"][-100:]
