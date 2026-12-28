@@ -21,6 +21,7 @@ from plotly.subplots import make_subplots
 from ai_decider import (
     DEEP_GEMINI_MODEL,
     evaluate_trade_candidate_sync,
+    evaluate_gpt_swing_screener_candidate_sync,
     get_gemini_quota_status,
     resolve_gemini_model,
     should_execute,
@@ -1288,6 +1289,56 @@ def _render_inline_swing_chart(
                 st.warning(f"차트 데이터를 불러오지 못했습니다: {exc}")
 
 
+def _review_screener_shortlist_with_gpt(st: Any, frame: pd.DataFrame, *, market: str, key: str) -> None:
+    """Run bounded, user-triggered GPT review on top five scanner candidates."""
+    if not env_bool("GPT_SHADOW_COMPARE") or not os.getenv("OPENAI_API_KEY", "").strip():
+        st.caption("GPT 후보 심사는 서버의 GPT_SHADOW_COMPARE 활성화 후 사용할 수 있습니다.")
+        return
+    horizon = st.select_slider(
+        "GPT 평가 보유 기간 (거래일)", options=list(range(3, 11)), value=5, key=f"{key}_gpt_horizon"
+    )
+    st.caption("기존 검색 점수와 가격 목표는 3일 엔진 기준입니다. 아래 GPT 평가는 선택 기간을 참고한 별도 보조 심사입니다.")
+    if not st.button("🧠 GPT로 상위 후보 재심사 (최대 5종목)", key=f"{key}_gpt_review", width="stretch"):
+        cached = st.session_state.get(f"{key}_gpt_results")
+        if cached is not None:
+            st.dataframe(cached, hide_index=True, width="stretch")
+        return
+    sort_col = "3일 점수" if "3일 점수" in frame.columns else ("TV 점수" if "TV 점수" in frame.columns else None)
+    shortlist = frame.sort_values(sort_col, ascending=False).head(5) if sort_col else frame.head(5)
+    rows: list[dict[str, Any]] = []
+    with st.spinner("GPT Astra가 3~10거래일 스윙 후보를 독립 검토합니다. (일일 한도 적용)"):
+        for _, candidate in shortlist.iterrows():
+            metrics = {
+                column: candidate[column]
+                for column in (
+                    "현재가", "현재가($)", "등락률(%)", "3일 점수", "TV 점수", "RSI14", "RVOL",
+                    "3일 기대폭(%)", "외인(억)", "기관(억)", "추천손절(-2ATR)", "1차익절(+3ATR)",
+                    "SEPA", "셋업 유형", "추천 사유",
+                )
+                if column in candidate.index and pd.notna(candidate[column])
+            }
+            result = evaluate_gpt_swing_screener_candidate_sync(
+                market=market,
+                ticker=str(candidate.get("티커", "")),
+                name=str(candidate.get("종목명", candidate.get("티커", ""))),
+                metrics=metrics,
+                holding_days=int(horizon),
+            )
+            result = result or {"status": "off", "reason": "GPT 비교 비활성"}
+            rows.append({
+                "종목": str(candidate.get("종목명", "")),
+                "티커": str(candidate.get("티커", "")),
+                "퀀트 점수": candidate.get(sort_col, "—") if sort_col else "—",
+                "GPT 검토": ("추가 검토" if result.get("approved") else "보류") if result.get("status") == "ok" else str(result.get("status")),
+                "GPT 점수": result.get("score", "—"),
+                "근거": result.get("reason", ""),
+            })
+    result_frame = pd.DataFrame(rows)
+    st.session_state[f"{key}_gpt_results"] = result_frame
+    st.dataframe(result_frame, hide_index=True, width="stretch")
+    st.caption("GPT 검토는 후보 정렬 참고용이며 주문·기존 필터 판정에는 반영되지 않습니다. 일일 GPT 호출 한도에 따라 일부 후보는 제한될 수 있습니다.")
+
+
 def _render_kr_3day_scanner_tab(
     st: Any,
     scan_date: date,
@@ -1402,6 +1453,7 @@ def _render_kr_3day_scanner_tab(
                 if results.empty:
                     st.info("조건에 맞는 종목이 없습니다. 좌측 사이드바에서 시가총액·거래대금·수급 집계일 조건을 완화해 보세요.")
                 else:
+                    _review_screener_shortlist_with_gpt(st, results, market="KRX", key="krx_swing")
                     km1, km2, km3 = st.columns(3, gap="small")
                     km1.metric("KRX 3일 스윙 후보", f"{len(results)}개")
                     top_score = int(results["3일 점수"].max()) if "3일 점수" in results.columns else 0
@@ -1761,6 +1813,8 @@ def _render_us_scanner_tab(st: Any) -> None:
         return
     if st.session_state.get("us_scan_relaxed"):
         st.info("설정한 엄격 조건 통과 종목이 없어, 현재 기준 3일 스윙 점수 상위 5개 참고 후보를 표시합니다.")
+
+    _review_screener_shortlist_with_gpt(st, us_results, market="US", key="us_swing")
 
     top_m1, top_m2, top_m3 = st.columns(3, gap="small")
     top_m1.metric("3일 스윙 후보", f"{len(us_results)}개")
@@ -3519,16 +3573,7 @@ def _render_superchart_terminal(
                 f"손절 {fmt_h(selected_holding_meta['stop_price'])} · 목표 {fmt_h(selected_holding_meta['target_price'])}"
             )
 
-        st.markdown(
-            f'<div class="dock-heading" style="margin-top:14px;"><span>실시간 매매 시그널</span><span class="dock-hint">{html.escape(active["code"])}</span></div>',
-            unsafe_allow_html=True,
-        )
-        _embed_html(
-            st,
-            components,
-            _build_tv_ta_gauge_html(active["tv"], interval="1D", height=425),
-            height=432,
-        )
+        st.caption("TradingView 외부 기술 지표 위젯은 실제 민호봇 매매 신호와 혼동될 수 있어 제거했습니다.")
 
 
 def _build_ml_importance_chart(importances: list[dict[str, Any]]) -> go.Figure:
@@ -6688,42 +6733,49 @@ def _render_streamlit_app() -> None:
                 },
             )
 
-            st.markdown("### AI 모델 성과 비교")
+            st.markdown("### 🛡️ 주문 모드 · 계좌 연결")
+            exec_now = get_execution_status()
+            if exec_now["kill_switch"]:
+                mode_label, mode_detail = "킬스위치 정지", "모든 주문 요청 차단"
+            elif not exec_now["live_trading"]:
+                mode_label, mode_detail = "DRY RUN · 실주문 차단", "LIVE_TRADING=false"
+            else:
+                mode_label, mode_detail = "실주문 허용 스위치 ON", "계좌·브로커 설정에 따라 주문"
             gpt_api_configured = bool(os.getenv("OPENAI_API_KEY", "").strip())
+            gpt_shadow_on = env_bool("GPT_SHADOW_COMPARE") and gpt_api_configured
+            mode_cols = st.columns(4)
+            mode_cols[0].metric("전역 주문 상태", mode_label, mode_detail)
+            broker_name = exec_now.get("stock_broker", "미설정")
+            broker_ok = bool(exec_now.get("stock_broker_configured"))
+            broker_paper = bool(exec_now.get("stock_broker_is_paper"))
+            mode_cols[1].metric("주식 브로커", f"{broker_name} · {'연결 설정됨' if broker_ok else '키 미설정'}", "모의계좌" if broker_paper else "실계좌 자격 설정")
+            mode_cols[2].metric("Upbit", "연결 설정됨" if exec_now.get("upbit_configured") else "키 미설정", "초단타 전략 · 별도 성과 추적")
+            mode_cols[3].metric("GPT Astra", "그림자 비교 ON" if gpt_shadow_on else ("키 확인" if gpt_api_configured else "키 미설정"), f"일 최대 {int(os.getenv('GPT_SHADOW_DAILY_LIMIT', '15') or 15)}회 · 주문 권한 없음")
+
+            st.markdown("### 🤖 Gemini · GPT 후보 판정 비교")
             gemini_model_now = resolve_gemini_model()
-            ai_compare_df = pd.DataFrame(
-                [
-                    {
-                        "봇": "🇰🇷 한국주식",
-                        "현재 판단": "Gemini / 퀀트 필터",
-                        "GPT 판단": "비교 대기",
-                        "비교 결과": "GPT 연결 후 동일 신호로 모의 비교",
-                    },
-                    {
-                        "봇": "🇺🇸 미국주식",
-                        "현재 판단": "Gemini / 퀀트 필터",
-                        "GPT 판단": "비교 대기",
-                        "비교 결과": "GPT 연결 후 동일 신호로 모의 비교",
-                    },
-                    {
-                        "봇": "🪙 코인",
-                        "현재 판단": f"Gemini 장세 캐시 ({gemini_model_now})",
-                        "GPT 판단": "비교 대기",
-                        "비교 결과": "GPT 연결 후 동일 신호로 모의 비교",
-                    },
-                ]
-            )
-            st.dataframe(ai_compare_df, hide_index=True, width="stretch")
-            key_status = "서버 설정 확인됨" if gpt_api_configured else "API 키 설정 전"
-            gemini_status = f"연결 모델: {gemini_model_now}"
-            status_cols = st.columns(3)
-            status_cols[0].metric("Gemini", "현재 사용", gemini_status)
-            status_cols[1].metric("GPT API", "비교 대기", key_status)
-            status_cols[2].metric("성과 판정", "데이터 대기", "실측 거래 전까지 승률 미표시")
-            st.info(
-                "GPT 판단은 아직 봇에 연결되지 않았습니다. API 키를 받아도 먼저 그림자 모의 비교로 기록하고, "
-                "수수료·슬리피지 반영 성과가 쌓인 뒤 두 모델을 비교합니다."
-            )
+            bot_sources = [("🇰🇷 한국주식", load_account), ("🇺🇸 미국주식", load_us_account), ("🪙 코인", load_upbit_account)]
+            comparison_rows: list[dict[str, Any]] = []
+            recent_rows: list[dict[str, Any]] = []
+            for bot_label, account_loader in bot_sources:
+                try:
+                    decisions = account_loader().get("ai_decisions", [])
+                except Exception as exc:
+                    LOGGER.warning("AI 비교 데이터 로드 실패(%s): %s", bot_label, exc)
+                    decisions = []
+                valid = [d for d in decisions if isinstance(d.get("gpt_shadow"), dict) and d["gpt_shadow"].get("status") == "ok"]
+                agree = sum(bool(d.get("approved")) == bool(d["gpt_shadow"].get("approved")) for d in valid)
+                comparison_rows.append({"봇": bot_label, "Gemini 기준": gemini_model_now, "GPT 모델": os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra"), "GPT 판정 누적": f"{len(valid)}건", "판정 일치": f"{agree}/{len(valid)}건" if valid else "—", "승률 비교": "결과 표본 누적 중"})
+                for decision in decisions[-20:]:
+                    gpt = decision.get("gpt_shadow")
+                    if not isinstance(gpt, dict):
+                        continue
+                    recent_rows.append({"시각": decision.get("timestamp", ""), "봇": bot_label, "종목": decision.get("name") or decision.get("ticker") or decision.get("symbol", ""), "Gemini": "승인" if decision.get("approved") else "거절", "GPT": ("승인" if gpt.get("approved") else "거절") if gpt.get("status") == "ok" else str(gpt.get("status", "대기")), "GPT 점수": gpt.get("score", "—"), "GPT 사유": gpt.get("reason", "")})
+            st.dataframe(pd.DataFrame(comparison_rows), hide_index=True, width="stretch")
+            if recent_rows:
+                st.dataframe(pd.DataFrame(recent_rows).sort_values("시각", ascending=False), hide_index=True, width="stretch")
+            st.caption("후보 승인 일치율은 수익률이 아닙니다. 거래 청산 결과·수수료·슬리피지를 모아야 모델별 승률과 손익을 비교할 수 있습니다.")
+            st.info("GPT는 동일 후보를 독립 심사해 기록합니다. Gemini 승인 결과와 실제 주문 흐름은 그대로 유지되며, 이 화면에서 실전 승률을 추정하지 않습니다.")
 
             with st.expander("GPT API 발급 및 월 비용 예상", expanded=False):
                 st.markdown(
@@ -6732,15 +6784,13 @@ def _render_streamlit_app() -> None:
                     "3. [API 결제 설정](https://platform.openai.com/settings/organization/billing/overview)에서 결제 수단/크레딧과 사용 한도를 설정합니다.\n"
                     "4. 키를 채팅이나 코드에 붙이지 말고 서버의 환경변수 `OPENAI_API_KEY`에 등록합니다."
                 )
-                expected_calls = st.slider(
-                    "세 봇 합산 GPT 심사 횟수 (건/일)", 0, 100, 15, 5,
-                    key="home_gpt_daily_calls",
-                )
+                expected_calls = int(os.getenv("GPT_SHADOW_DAILY_LIMIT", "15") or 15)
+                st.metric("GPT 심사 상한", f"{expected_calls}회/일", "서버 공통 제한")
                 monthly_calls = expected_calls * 22
                 # Estimate uses GPT-6.3 Astra Standard short-context rates, 1,500 input + 250 output tokens per call.
                 monthly_usd = monthly_calls * ((1500 * 8.0 + 250 * 40.0) / 1_000_000)
                 st.caption(
-                    f"월 {monthly_calls:,}회 가정 · 건당 입력 1,500 / 출력 250 토큰 · "
+                    f"일 최대 {expected_calls}회 · 월 {monthly_calls:,}회(22일) 가정 · 건당 입력 1,500 / 출력 250 토큰 · "
                     f"GPT-6.3 Astra 표준 단가 기준 약 ${monthly_usd:,.2f}/월. "
                     "실제 비용은 입력 길이, 출력 길이, 재시도 및 선택 모델에 따라 달라집니다."
                 )

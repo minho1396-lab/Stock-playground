@@ -371,6 +371,140 @@ def _quota_record_rate_limit(
         _save_quota_ledger_unlocked(data, ledger_path)
 
 
+async def _evaluate_openai_shadow(prompt: str, *, caller_source: str) -> dict[str, Any] | None:
+    """Get an isolated GPT Astra paper verdict without affecting the active Gemini decision."""
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key or not _env_bool("GPT_SHADOW_COMPARE", False):
+        return None
+
+    model = os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra"
+    daily_limit = _env_int("GPT_SHADOW_DAILY_LIMIT", 15, minimum=1)
+    rpm_limit = _env_int("GPT_SHADOW_RPM_LIMIT", 6, minimum=1)
+    cache_ttl = _env_int("GPT_SHADOW_CACHE_TTL_SECONDS", 86400, minimum=0)
+    ledger_path = Path(
+        os.getenv(
+            "GPT_SHADOW_LEDGER_PATH",
+            str(Path(__file__).resolve().parent / "data" / "gpt_shadow_quota_ledger.json"),
+        )
+    )
+    fingerprint = hashlib.sha256(f"{model}|{prompt}".encode("utf-8")).hexdigest()[:24]
+    cached = _quota_lookup_cache(ledger_path, fingerprint, cache_ttl)
+    if cached is not None:
+        return {**cached, "cached": True}
+
+    quota = GeminiQuotaConfig(
+        free_tier_mode=False,
+        daily_limit=daily_limit,
+        bot_reserve=0,
+        rpm_limit=rpm_limit,
+        min_interval_sec=0.0,
+        cache_ttl_seconds=cache_ttl,
+    )
+    allowed, _, block_reason = _quota_try_acquire(
+        ledger_path, quota, caller_source=caller_source, model=model
+    )
+    if not allowed:
+        return {"status": "limit", "model": model, "reason": block_reason}
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "decision": {"type": "string", "enum": ["APPROVE", "REJECT"]},
+            "score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "reason": {"type": "string"},
+        },
+        "required": ["decision", "score", "reason"],
+        "additionalProperties": False,
+    }
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            response = await client.post(
+                "https://api.openai.com/v1/responses",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model,
+                    "instructions": (
+                        "Review this exact trade candidate independently. Do not copy another model's decision. "
+                        "Use conservative risk criteria. Return only the requested JSON."
+                    ),
+                    "input": prompt,
+                    "reasoning": {"effort": "low"},
+                    "max_output_tokens": 180,
+                    "text": {
+                        "format": {
+                            "type": "json_schema",
+                            "name": "swing_trade_review",
+                            "strict": True,
+                            "schema": schema,
+                        }
+                    },
+                },
+            )
+        if response.status_code >= 400:
+            LOGGER.warning("GPT shadow call failed: HTTP %s", response.status_code)
+            return {"status": "error", "model": model, "reason": f"OpenAI HTTP {response.status_code}"}
+        payload = response.json()
+        raw_text = str(payload.get("output_text", "") or "").strip()
+        if not raw_text:
+            chunks: list[str] = []
+            for item in payload.get("output", []):
+                if not isinstance(item, dict):
+                    continue
+                for part in item.get("content", []):
+                    if isinstance(part, dict) and part.get("type") == "output_text":
+                        chunks.append(str(part.get("text", "")))
+            raw_text = "".join(chunks).strip()
+        parsed = _extract_json_object(raw_text)
+        decision = str(parsed.get("decision", "")).strip().upper()
+        if decision not in {"APPROVE", "REJECT"}:
+            raise ValueError("invalid decision")
+        score = max(0, min(100, int(round(float(parsed.get("score", 0))))))
+        usage = payload.get("usage") or {}
+        result = {
+            "status": "ok",
+            "model": model,
+            "approved": decision == "APPROVE",
+            "score": score,
+            "reason": str(parsed.get("reason", ""))[:160],
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+            "input_tokens": int(usage.get("input_tokens", 0) or 0),
+            "output_tokens": int(usage.get("output_tokens", 0) or 0),
+            "cached": False,
+        }
+        _quota_store_cache(ledger_path, fingerprint, result, cache_ttl)
+        return result
+    except Exception as exc:
+        LOGGER.warning("GPT shadow comparison failed (%s)", type(exc).__name__)
+        return {"status": "error", "model": model, "reason": f"GPT 호출 실패({type(exc).__name__})"}
+
+
+async def evaluate_gpt_swing_screener_candidate(
+    *, market: str, ticker: str, name: str, metrics: dict[str, Any], holding_days: int = 3
+) -> dict[str, Any] | None:
+    """Score one shortlisted swing candidate for UI guidance; never authorizes an order."""
+    safe_metrics = {str(k): v for k, v in metrics.items() if v is not None}
+    prompt = (
+        "Evaluate this stock screener candidate for a swing trade lasting 3 to 10 trading days. "
+        "Use only the supplied metrics. Treat missing facts as unknown, avoid making up news or fundamentals, "
+        "and reject weak or contradictory setups. APPROVE means worth further human review, never a buy order. "
+        f"Requested holding horizon: {max(3, min(10, int(holding_days)))} trading days.\n"
+        f"Market: {market}\nTicker: {ticker}\nName: {name}\nMetrics: {json.dumps(safe_metrics, ensure_ascii=False, default=str)}"
+    )
+    return await _evaluate_openai_shadow(prompt, caller_source="SCREENER")
+
+
+def evaluate_gpt_swing_screener_candidate_sync(**kwargs: Any) -> dict[str, Any] | None:
+    """Synchronous wrapper for Streamlit's explicit GPT shortlist review button."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(evaluate_gpt_swing_screener_candidate(**kwargs))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(evaluate_gpt_swing_screener_candidate(**kwargs))).result()
+
+
 def get_gemini_quota_status(ledger_path: str | Path | None = None) -> dict[str, Any]:
     """Return live free-tier daily/RPM quota status for UI & operational monitoring."""
     cfg = GeminiQuotaConfig.from_environment()
@@ -1245,6 +1379,9 @@ async def evaluate_trade_candidate(
                 "cache_hit": False,
             }
         )
+        gpt_shadow = await _evaluate_openai_shadow(prompt, caller_source=caller_source)
+        if gpt_shadow is not None:
+            merged_details["gpt_shadow"] = gpt_shadow
         return AIDecision(
             approved=approved,
             score=score_val,

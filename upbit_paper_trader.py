@@ -1135,6 +1135,7 @@ def update_account(
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
+                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
                         }
                     )
                     account["ai_decisions"] = account["ai_decisions"][-100:]
@@ -1511,6 +1512,7 @@ def update_scalp_account(
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
+                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
                         }
                     )
                     account["ai_decisions"] = account["ai_decisions"][-100:]
