@@ -144,7 +144,7 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
 
     # Avoid 16x repeated failed PyKRX logins (16+ sec hang) on real PyKRX when credentials fail/missing
     is_real_pykrx = stock is not None and bool(getattr(stock, "__file__", None))
-    krx_probe_kospi: MarketQuote | None = None
+    krx_probe_kospi_cls: pd.DataFrame | None = None
     if is_real_pykrx:
         now_mono = time.monotonic()
         has_krx_creds = bool(os.getenv("KRX_ID", "").strip() and os.getenv("KRX_PW", "").strip())
@@ -152,13 +152,11 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             stock = None
         else:
             try:
-                probe = stock.get_index_ohlcv_by_date(start_date, end_date, "1001")
-                if probe is None or probe.empty or "종가" not in probe:
-                    raise ValueError("KRX 지수 응답이 비어 있습니다.")
-                krx_probe_kospi = _quote_from_closes(probe["종가"], include_sma20=True)
+                raw_probe = stock.get_market_sector_classifications(end_date, "KOSPI")
+                krx_probe_kospi_cls = _clean_classifications(raw_probe)
             except Exception as exc:
                 LOGGER.warning(
-                    "PyKRX 세션 확인 실패(%s) — 30분간 빠른 공개 피드(yfinance·실시간 수급)로 폴백합니다.",
+                    "PyKRX 인증 세션 확인 실패(%s) — 30분간 빠른 공개 피드(yfinance·실시간 수급)로 폴백합니다.",
                     exc,
                 )
                 _PYKRX_UNAVAILABLE_UNTIL = now_mono + _PYKRX_COOLDOWN_SECONDS
@@ -181,8 +179,6 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             return None
 
     def _fetch_krx_index(name: str, ticker: str, yf_fallback: str | None = None) -> MarketQuote | None:
-        if ticker == "1001" and krx_probe_kospi is not None:
-            return krx_probe_kospi
         if stock is not None:
             try:
                 history = stock.get_index_ohlcv_by_date(start_date, end_date, ticker)
@@ -214,6 +210,8 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             return None
 
     def _fetch_classification(market: str) -> pd.DataFrame | None:
+        if market == "KOSPI" and krx_probe_kospi_cls is not None:
+            return krx_probe_kospi_cls
         if stock is None:
             return None
         try:
