@@ -3,7 +3,7 @@
 # Run on ubuntu@52.79.142.80 ONLY when explicitly approved by the owner.
 #
 # Configures:
-#   1. UFW OS-level firewall (default deny incoming; allow 22, 80, 443, 8501)
+#   1. UFW OS-level firewall (default deny incoming; allow 22, 80, 443; 8501 only via Tailscale)
 #   2. fail2ban automatic SSH brute-force IP banning (5 fails -> 1h ban)
 #   3. Strict 600/700 file permissions on .env and data/ ledgers
 #   4. systemd NoNewPrivileges=true & PrivateTmp=true on minho-playground.service
@@ -31,7 +31,7 @@ sudo ufw default allow outgoing
 sudo ufw allow 22/tcp comment 'SSH'
 sudo ufw allow 80/tcp comment 'HTTP'
 sudo ufw allow 443/tcp comment 'HTTPS'
-sudo ufw allow 8501/tcp comment 'MinhoView Streamlit'
+sudo ufw allow in on tailscale0 to any port 8501 proto tcp comment 'Streamlit via Tailscale only'
 sudo ufw --force enable
 sudo ufw status verbose
 
