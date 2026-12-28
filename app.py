@@ -6623,6 +6623,7 @@ def _render_streamlit_app() -> None:
 
     # 4. Sleek Primary Workspace Tabs (Lazy On-Demand Loading — Only Active Tab Runs)
     (
+        home_tab,
         superchart_tab,
         screener_tab,
         kr_bot_tab,
@@ -6632,6 +6633,7 @@ def _render_streamlit_app() -> None:
         ai_tab,
     ) = st.tabs(
         [
+            "📊 통합 홈",
             "📈 차트 · 종목분석",
             "🔍 주식 검색기",
             "🇰🇷 한국주식 봇",
@@ -6643,6 +6645,109 @@ def _render_streamlit_app() -> None:
         key="mv_main_tab",
         on_change="rerun",
     )
+
+    with home_tab:
+        if home_tab.open:
+            st.markdown("## 세 봇 성과 한눈에 보기")
+            st.caption("계좌별 통화 기준 누적 성과입니다. 기간과 거래 수가 다르므로 수익률을 단순 합산하지 않습니다.")
+            overview_rows = [
+                {
+                    "시장": "🇰🇷 한국주식",
+                    "누적 수익률": kr_summary["return_pct"],
+                    "평가손익": _format_money(kr_summary["pnl"], "KRW", signed=True),
+                    "완료 거래": kr_summary["closed_count"],
+                    "보유": kr_summary["holdings_count"],
+                    "전략 주기": "2~5 거래일 스윙",
+                },
+                {
+                    "시장": "🇺🇸 미국주식",
+                    "누적 수익률": us_summary["return_pct"],
+                    "평가손익": _format_money(us_summary["pnl"], "USD", signed=True),
+                    "완료 거래": us_summary["closed_count"],
+                    "보유": us_summary["holdings_count"],
+                    "전략 주기": "2~8주 스윙",
+                },
+                {
+                    "시장": "🪙 코인",
+                    "누적 수익률": coin_summary["return_pct"],
+                    "평가손익": _format_money(coin_summary["pnl"], "KRW", signed=True),
+                    "완료 거래": coin_summary["closed_count"],
+                    "보유": coin_summary["holdings_count"],
+                    "전략 주기": "현재 하이브리드 초단타",
+                },
+            ]
+            overview_df = pd.DataFrame(overview_rows)
+            st.dataframe(
+                overview_df,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "누적 수익률": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "완료 거래": st.column_config.NumberColumn(format="%d건"),
+                    "보유": st.column_config.NumberColumn(format="%d종목"),
+                },
+            )
+
+            st.markdown("### AI 모델 성과 비교")
+            gpt_api_configured = bool(os.getenv("OPENAI_API_KEY", "").strip())
+            gemini_model_now = resolve_gemini_model()
+            ai_compare_df = pd.DataFrame(
+                [
+                    {
+                        "봇": "🇰🇷 한국주식",
+                        "현재 판단": "Gemini / 퀀트 필터",
+                        "GPT 판단": "비교 대기",
+                        "비교 결과": "GPT 연결 후 동일 신호로 모의 비교",
+                    },
+                    {
+                        "봇": "🇺🇸 미국주식",
+                        "현재 판단": "Gemini / 퀀트 필터",
+                        "GPT 판단": "비교 대기",
+                        "비교 결과": "GPT 연결 후 동일 신호로 모의 비교",
+                    },
+                    {
+                        "봇": "🪙 코인",
+                        "현재 판단": f"Gemini 장세 캐시 ({gemini_model_now})",
+                        "GPT 판단": "비교 대기",
+                        "비교 결과": "GPT 연결 후 동일 신호로 모의 비교",
+                    },
+                ]
+            )
+            st.dataframe(ai_compare_df, hide_index=True, width="stretch")
+            key_status = "서버 설정 확인됨" if gpt_api_configured else "API 키 설정 전"
+            gemini_status = f"연결 모델: {gemini_model_now}"
+            status_cols = st.columns(3)
+            status_cols[0].metric("Gemini", "현재 사용", gemini_status)
+            status_cols[1].metric("GPT API", "비교 대기", key_status)
+            status_cols[2].metric("성과 판정", "데이터 대기", "실측 거래 전까지 승률 미표시")
+            st.info(
+                "GPT 판단은 아직 봇에 연결되지 않았습니다. API 키를 받아도 먼저 그림자 모의 비교로 기록하고, "
+                "수수료·슬리피지 반영 성과가 쌓인 뒤 두 모델을 비교합니다."
+            )
+
+            with st.expander("GPT API 발급 및 월 비용 예상", expanded=False):
+                st.markdown(
+                    "1. [OpenAI API 플랫폼](https://platform.openai.com/)에 로그인하고 API 프로젝트를 만듭니다.\n"
+                    "2. 프로젝트의 API Keys에서 새 비밀 키를 만듭니다. 키 전체 값은 생성 직후에만 보이므로 안전하게 보관합니다.\n"
+                    "3. [API 결제 설정](https://platform.openai.com/settings/organization/billing/overview)에서 결제 수단/크레딧과 사용 한도를 설정합니다.\n"
+                    "4. 키를 채팅이나 코드에 붙이지 말고 서버의 환경변수 `OPENAI_API_KEY`에 등록합니다."
+                )
+                expected_calls = st.slider(
+                    "세 봇 합산 GPT 심사 횟수 (건/일)", 0, 100, 15, 5,
+                    key="home_gpt_daily_calls",
+                )
+                monthly_calls = expected_calls * 22
+                # Estimate uses GPT-6.3 Astra Standard short-context rates, 1,500 input + 250 output tokens per call.
+                monthly_usd = monthly_calls * ((1500 * 8.0 + 250 * 40.0) / 1_000_000)
+                st.caption(
+                    f"월 {monthly_calls:,}회 가정 · 건당 입력 1,500 / 출력 250 토큰 · "
+                    f"GPT-6.3 Astra 표준 단가 기준 약 ${monthly_usd:,.2f}/월. "
+                    "실제 비용은 입력 길이, 출력 길이, 재시도 및 선택 모델에 따라 달라집니다."
+                )
+                st.markdown(
+                    "요금 확인: [OpenAI API 가격표](https://developers.openai.com/api/docs/pricing) · "
+                    "API 키 도움말: [키 관리 안내](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key)"
+                )
 
     with superchart_tab:
         if superchart_tab.open:
