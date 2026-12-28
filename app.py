@@ -1178,6 +1178,9 @@ def _render_swing_podium(st: Any, df: pd.DataFrame, *, is_us: bool) -> None:
         if ml_wp is not None and pd.notna(ml_wp):
             extra_bits.append(f"ML {float(ml_wp):.1f}%")
         extra_html = f' · {" · ".join(extra_bits)}' if extra_bits else ""
+        gpt_score = row.get("GPT 점수")
+        gpt_score_text = f"{int(gpt_score)}점" if pd.notna(gpt_score) else "미평가"
+        gpt_verdict_text = html.escape(str(row.get("GPT 판정", "미평가")))
         top_cls = " podium-gold" if idx == 0 else ""
         cards.append(
             f'<div class="podium-card{top_cls}">'
@@ -1187,6 +1190,7 @@ def _render_swing_podium(st: Any, df: pd.DataFrame, *, is_us: bool) -> None:
             f'    <span class="podium-score">{score}점</span>'
             f'  </div>'
             f'  <div class="podium-name">{name} <span>{ticker}</span></div>'
+            f'  <div class="podium-levels"><strong>Astra 최종판정</strong> {gpt_verdict_text} &nbsp;·&nbsp; <strong>Astra 점수</strong> {gpt_score_text}</div>'
             f'  <div class="podium-price-row">'
             f'    <strong>{price_txt}</strong>'
             f'    <span class="{chg_cls}">{chg:+.2f}%</span>'
@@ -1307,6 +1311,8 @@ def _apply_gpt_primary_screener_review(
     result_frame["GPT 판정"] = "미평가"
     result_frame["GPT 점수"] = pd.NA
     result_frame["GPT 근거"] = ""
+    gpt_front = ["GPT 점수", "GPT 판정", "GPT 근거"]
+    result_frame = result_frame[gpt_front + [column for column in result_frame.columns if column not in gpt_front]]
     if not os.getenv("OPENAI_API_KEY", "").strip():
         result_frame["GPT 판정"] = "키 미설정 · 보류"
         st.warning("OPENAI_API_KEY가 없어 검색 후보를 GPT 최종 심사하지 못했습니다. GPT 점수는 미산정입니다.")
@@ -1350,6 +1356,8 @@ def _apply_gpt_primary_screener_review(
         na_position="last",
         kind="stable",
     ).drop(columns=["_gpt_approved_rank"]).reset_index(drop=True)
+    gpt_front = [column for column in ("GPT 점수", "GPT 판정", "GPT 근거") if column in result_frame.columns]
+    result_frame = result_frame[gpt_front + [column for column in result_frame.columns if column not in gpt_front]]
     st.caption("GPT 판정이 최종 AI 후보 우선순위입니다. 기존 기술·퀀트 조건은 후보군을 좁히는 선별 단계이며, GPT 보류 종목은 아래에 이유와 함께 표시합니다. 상위 5개만 심사해 호출 한도를 보호하며, 이 결과는 자동 주문을 실행하지 않습니다.")
     st.session_state[f"{key}_gpt_primary_cache"] = {"key": cache_key, "frame": result_frame.copy()}
     return result_frame
@@ -1593,6 +1601,7 @@ def _render_kr_3day_scanner_tab(
     if st.session_state.get("kr_fast_relaxed"):
         st.info("설정한 엄격 기준을 통과한 종목이 없어, 현재 시점 3일 스윙 점수 상위 5개 참고 후보를 표시합니다.")
     kr_res = kr_res.drop(columns=["Half-Kelly(%)", "추천 주수", "추천 금액"], errors="ignore")
+    kr_res = _apply_gpt_primary_screener_review(st, kr_res, market="KRX", key="kr_fast_swing")
 
     m1, m2, m3 = st.columns(3, gap="small")
     m1.metric("3일 스윙 후보", f"{len(kr_res)}개")
@@ -1612,10 +1621,14 @@ def _render_kr_3day_scanner_tab(
         for _, row in kr_res.iterrows():
             chg = float(row["등락률(%)"])
             chg_cls = "flow-positive" if chg > 0 else ("flow-negative" if chg < 0 else "flow-neutral")
+            gpt_score = row.get("GPT 점수")
+            gpt_score_text = f"{int(gpt_score)}점" if pd.notna(gpt_score) else "미평가"
+            gpt_verdict_text = html.escape(str(row.get("GPT 판정", "미평가")))
             st.markdown(
                 f"""
                 <article class="scan-card">
                   <div><strong>{html.escape(str(row['종목명']))}</strong> <span style="color:#94A3B8;">{html.escape(str(row['티커']))} · {html.escape(str(row['섹터']))}</span> <span class="soft-pill" style="float:right;">3일 {int(row['3일 점수'])}점 · {html.escape(str(row['셋업 유형']))}</span></div>
+                  <div class="podium-levels"><strong>Astra 최종판정</strong> {gpt_verdict_text} &nbsp;·&nbsp; <strong>Astra 점수</strong> {gpt_score_text}</div>
                   <div class="scan-card-grid">
                     <div>현재가<br><strong>{int(row['현재가']):,}원</strong></div>
                     <div>등락률<br><strong class="{chg_cls}">{chg:+.2f}%</strong></div>
@@ -1637,6 +1650,9 @@ def _render_kr_3day_scanner_tab(
             width="stretch",
             hide_index=True,
             column_config={
+                "GPT 점수": st.column_config.NumberColumn("Astra 점수", format="%d점", width="small"),
+                "GPT 판정": st.column_config.TextColumn("Astra 최종판정", width="small"),
+                "GPT 근거": st.column_config.TextColumn("Astra 판단 근거", width="large"),
                 "현재가": st.column_config.NumberColumn("현재가", format="%,d원", width="small"),
                 "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
                 "3일 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
@@ -1849,8 +1865,8 @@ def _render_us_scanner_tab(st: Any) -> None:
             chg_cls = "flow-positive" if chg > 0 else ("flow-negative" if chg < 0 else "flow-neutral")
             tv_score = int(row["TV 점수"])
             gpt_score = row.get("GPT 점수")
-            gpt_text = html.escape(str(row.get("GPT 판정", "미평가")))
-            gpt_score_text = f" · GPT {int(gpt_score)}점" if pd.notna(gpt_score) else ""
+            gpt_verdict_text = html.escape(str(row.get("GPT 판정", "미평가")))
+            gpt_score_text = f"{int(gpt_score)}점" if pd.notna(gpt_score) else "미평가"
             setup = html.escape(str(row.get("셋업 유형", "")))
             rsi2 = float(row.get("RSI(2)", row["RSI14"]))
             rvol = float(row["RVOL"])
@@ -1861,7 +1877,8 @@ def _render_us_scanner_tab(st: Any) -> None:
             st.markdown(
                 f"""
                 <article class="scan-card">
-                  <div><strong>{name}</strong> <span style="color:#94A3B8;">{ticker} · {sector}</span> <span class="soft-pill" style="float:right;">GPT {gpt_text}{gpt_score_text} · {tv_score}점 · {setup}</span></div>
+                  <div><strong>{name}</strong> <span style="color:#94A3B8;">{ticker} · {sector}</span> <span class="soft-pill" style="float:right;">{tv_score}점 · {setup}</span></div>
+                  <div class="podium-levels"><strong>Astra 최종판정</strong> {gpt_verdict_text} &nbsp;·&nbsp; <strong>Astra 점수</strong> {gpt_score_text}</div>
                   <div class="scan-card-grid">
                     <div>현재가<br><strong>${price:,.2f}</strong></div>
                     <div>등락률<br><strong class="{chg_cls}">{chg:+.2f}%</strong></div>
@@ -1886,9 +1903,9 @@ def _render_us_scanner_tab(st: Any) -> None:
                 "현재가($)": st.column_config.NumberColumn("현재가", format="$%,.2f", width="small"),
                 "등락률(%)": st.column_config.NumberColumn("등락률", format="%+.2f%%", width="small"),
                 "TV 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
-                "GPT 판정": st.column_config.TextColumn("GPT Astra 최종판정", width="small"),
-                "GPT 점수": st.column_config.NumberColumn("GPT 점수", format="%d점", width="small"),
-                "GPT 근거": st.column_config.TextColumn("GPT 최종 근거", width="large"),
+                "GPT 점수": st.column_config.NumberColumn("Astra 점수", format="%d점", width="small"),
+                "GPT 판정": st.column_config.TextColumn("Astra 최종판정", width="small"),
+                "GPT 근거": st.column_config.TextColumn("Astra 판단 근거", width="large"),
                 "셋업 유형": st.column_config.TextColumn("셋업", width="medium"),
                 "SEPA": st.column_config.TextColumn("SEPA", width="small"),
                 "ML 승률(%)": st.column_config.NumberColumn("ML 승률", format="%.1f%%", width="small"),
