@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -13,6 +15,8 @@ LOGGER = logging.getLogger(__name__)
 MARKETS = ("KOSPI", "KOSDAQ")
 SECTOR_COLUMNS = ("종목명", "업종명", "등락률", "시가총액")
 NET_BUY_COLUMN = "순매수거래대금"
+_PYKRX_UNAVAILABLE_UNTIL: float = 0.0
+_PYKRX_COOLDOWN_SECONDS: float = 1800.0
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,7 @@ def _log_data_failure(label: str, exc: Exception) -> None:
 
 def fetch_market_briefing(end_date: str) -> MarketBriefing:
     """Fetch independent daily market indicators concurrently, retaining partial results."""
+    global _PYKRX_UNAVAILABLE_UNTIL
     try:
         from pykrx import stock
     except Exception as exc:
@@ -137,31 +142,56 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
     end = datetime.strptime(end_date, "%Y%m%d")
     start_date = (end - timedelta(days=75)).strftime("%Y%m%d")
 
-    def _fetch_krx_index(name: str, ticker: str) -> MarketQuote | None:
-        if stock is None:
-            return None
-        try:
-            history = stock.get_index_ohlcv_by_date(start_date, end_date, ticker)
-            return _quote_from_closes(history["종가"], include_sma20=True)
-        except Exception as exc:
-            _log_data_failure(name, exc)
-            return None
+    # Avoid 16x repeated failed PyKRX logins (16+ sec hang) on real PyKRX when credentials fail/missing
+    is_real_pykrx = stock is not None and bool(getattr(stock, "__file__", None))
+    krx_probe_kospi: MarketQuote | None = None
+    if is_real_pykrx:
+        now_mono = time.monotonic()
+        has_krx_creds = bool(os.getenv("KRX_ID", "").strip() and os.getenv("KRX_PW", "").strip())
+        if not has_krx_creds or now_mono < _PYKRX_UNAVAILABLE_UNTIL:
+            stock = None
+        else:
+            try:
+                probe = stock.get_index_ohlcv_by_date(start_date, end_date, "1001")
+                if probe is None or probe.empty or "종가" not in probe:
+                    raise ValueError("KRX 지수 응답이 비어 있습니다.")
+                krx_probe_kospi = _quote_from_closes(probe["종가"], include_sma20=True)
+            except Exception as exc:
+                LOGGER.warning(
+                    "PyKRX 세션 확인 실패(%s) — 30분간 빠른 공개 피드(yfinance·실시간 수급)로 폴백합니다.",
+                    exc,
+                )
+                _PYKRX_UNAVAILABLE_UNTIL = now_mono + _PYKRX_COOLDOWN_SECONDS
+                stock = None
 
-    def _fetch_yf_quote(name: str, symbol: str) -> MarketQuote | None:
+    def _fetch_yf_quote(name: str, symbol: str, *, include_sma20: bool = False) -> MarketQuote | None:
         try:
             import yfinance as yf
 
             history = yf.Ticker(symbol).history(
-                period="1mo",
+                period="3mo" if include_sma20 else "1mo",
                 interval="1d",
                 auto_adjust=False,
             )
             if "Close" not in history:
                 raise ValueError("종가 데이터 열이 없습니다.")
-            return _quote_from_closes(history["Close"])
+            return _quote_from_closes(history["Close"], include_sma20=include_sma20)
         except Exception as exc:
             _log_data_failure(name, exc)
             return None
+
+    def _fetch_krx_index(name: str, ticker: str, yf_fallback: str | None = None) -> MarketQuote | None:
+        if ticker == "1001" and krx_probe_kospi is not None:
+            return krx_probe_kospi
+        if stock is not None:
+            try:
+                history = stock.get_index_ohlcv_by_date(start_date, end_date, ticker)
+                return _quote_from_closes(history["종가"], include_sma20=True)
+            except Exception as exc:
+                _log_data_failure(name, exc)
+        if yf_fallback and is_real_pykrx:
+            return _fetch_yf_quote(name, yf_fallback, include_sma20=True)
+        return None
 
     def _fetch_flow(investor: str) -> float | None:
         if stock is None:
@@ -195,8 +225,8 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
 
     with ThreadPoolExecutor(max_workers=9) as pool:
         quote_futures = {
-            "kospi": pool.submit(_fetch_krx_index, "코스피", "1001"),
-            "kosdaq": pool.submit(_fetch_krx_index, "코스닥", "2001"),
+            "kospi": pool.submit(_fetch_krx_index, "코스피", "1001", "^KS11"),
+            "kosdaq": pool.submit(_fetch_krx_index, "코스닥", "2001", "^KQ11"),
             "usdkrw": pool.submit(_fetch_yf_quote, "원/달러 환율", "KRW=X"),
             "nasdaq": pool.submit(_fetch_yf_quote, "나스닥", "^IXIC"),
         }

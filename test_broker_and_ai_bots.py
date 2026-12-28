@@ -6,11 +6,14 @@ import pytest
 import ai_decider
 from broker_adapters import (
     KISBrokerAdapter,
+    KiwoomBrokerAdapter,
     OrderGuard,
     RiskGuardConfig,
     UpbitBrokerAdapter,
     encode_hs256_jwt,
+    resolve_stock_broker,
 )
+from kiwoom_adapter import KiwoomAdapter
 from paper_trader import update_account as update_kr_account
 from upbit_paper_trader import update_account as update_coin_account
 from us_paper_trader import update_account as update_us_account
@@ -265,6 +268,86 @@ def test_kis_live_paper_vts_order_calls_official_endpoints():
     assert res.dry_run is False
     assert res.order_id == "00012345"
     assert calls[1][1]["tr_id"] == "VTTC0802U"
+
+
+def test_kiwoom_rest_adapter_token_kr_us_orders_balance_and_async_facade(monkeypatch):
+    monkeypatch.delenv("STOCK_BROKER", raising=False)
+    assert resolve_stock_broker() == "KIWOOM"
+    assert resolve_stock_broker("kis") == "KIS"
+
+    # 1. Safe DRY RUN and risk guard enforcement
+    dry_guard = OrderGuard(RiskGuardConfig(live_trading=False, max_order_krw=300_000, max_order_usd=500))
+    kw_dry = KiwoomBrokerAdapter("", "", is_paper=True, guard=dry_guard)
+    assert kw_dry.is_configured is False
+    dry_kr = kw_dry.submit_kr_order(ticker="5930", side="BUY", quantity=2, price=80_000)
+    assert dry_kr.accepted is True and dry_kr.dry_run is True and dry_kr.symbol == "005930"
+    assert dry_kr.raw["trde_tp"] == "0" and dry_kr.raw["dmst_stex_tp"] == "KRX"
+
+    dry_us = kw_dry.submit_us_order(ticker="nvda", side="SELL", quantity=1, price=145.5, exchange="NYSE")
+    assert dry_us.accepted is True and dry_us.dry_run is True and dry_us.raw["stex_tp"] == "NY"
+
+    # 2. Live OAuth2 token caching + KR/US orders & balance via mockapi.kiwoom.com
+    calls = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def post(self, url, headers=None, json=None, timeout=10):
+            calls.append((url, headers, json))
+            if url.endswith("/oauth2/token"):
+                return FakeResp({"token": "kw-tok-999", "expires_dt": "20991231235959", "return_code": 0})
+            if url.endswith("/api/dostk/acnt"):
+                return FakeResp({"return_code": "0", "return_msg": "국내잔고 정상조회"})
+            if url.endswith("/api/us/acnt"):
+                return FakeResp({"return_code": "0", "return_msg": "미국잔고 정상조회"})
+            if url.endswith("/api/dostk/ordr"):
+                return FakeResp({"return_code": "0", "return_msg": "키움 국내주문 완료", "ord_no": "KW-KR-001"})
+            if url.endswith("/api/us/ordr"):
+                return FakeResp({"return_code": "0", "return_msg": "키움 미국주문 완료", "ord_no": "KW-US-002"})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    live_guard = OrderGuard(RiskGuardConfig(live_trading=True, max_order_krw=500_000, max_order_usd=500))
+    kw_live = KiwoomBrokerAdapter(
+        "kw-app-key",
+        "kw-app-secret",
+        "8012-3456",
+        is_paper=True,
+        guard=live_guard,
+        session=FakeSession(),
+    )
+    assert kw_live.is_configured is True
+    assert kw_live.base_url == "https://mockapi.kiwoom.com"
+
+    kr_bal = kw_live.get_kr_balance()
+    assert kr_bal["return_code"] == "0"
+    us_bal = kw_live.get_us_balance()
+    assert us_bal["return_code"] == "0"
+
+    kr_res = kw_live.submit_kr_order(ticker="005930", side="BUY", quantity=1, price=80_000)
+    assert kr_res.accepted is True and kr_res.dry_run is False and kr_res.order_id == "KW-KR-001"
+
+    us_res = kw_live.submit_us_order(ticker="NVDA", side="BUY", quantity=1, price=140.0)
+    assert us_res.accepted is True and us_res.dry_run is False and us_res.order_id == "KW-US-002"
+
+    # Async facade delegates cleanly for both KR and US
+    facade = KiwoomAdapter(client=kw_live)
+    async_res = asyncio.run(facade.submit_order("SELL", "005930", 160_000.0, price=80_000.0))
+    assert async_res.accepted is True and async_res.order_id == "KW-KR-001"
+
+    # OAuth2 token endpoint must be called ONLY ONCE (cached across all 5 subsequent requests)
+    token_calls = [c for c in calls if c[0].endswith("/oauth2/token")]
+    assert len(token_calls) == 1
+    assert token_calls[0][1]["api-id"] == "au10001"
+    api_ids = [c[1]["api-id"] for c in calls]
+    assert api_ids == ["au10001", "kt00018", "ust21070", "kt10000", "ust20000", "kt10001"]
 
 
 def test_gemini_latest_models_vertex_express_routing_fallback_and_multi_agent(monkeypatch):

@@ -19,5 +19,9 @@ data/broker_order_ledger.json
 data/broker_order_ledger.json.lock
 data/gemini_quota_ledger.json
 data/gemini_quota_ledger.json.lock
+data/security_state.json
+data/security_state.json.lock
+data/security_audit.jsonl
+data/security_audit.jsonl.lock
 data/*.tmp
 data/quant_models/

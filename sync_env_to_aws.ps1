@@ -69,12 +69,15 @@ import os
 from dotenv import load_dotenv
 load_dotenv(".env", override=True)
 from ai_decider import is_ai_enabled
-from broker_adapters import KISBrokerAdapter, UpbitBrokerAdapter
+from broker_adapters import KISBrokerAdapter, KiwoomBrokerAdapter, UpbitBrokerAdapter
 gemini_ok = bool(os.getenv("GEMINI_API_KEY", "").strip())
+kw = KiwoomBrokerAdapter()
 print("=== AWS 연결 상태 요약 ===")
 print("Gemini AI 봇 필터:", "가동 중" if (is_ai_enabled() and gemini_ok) else ("키 연결됨(OFF)" if gemini_ok else "키 미설정"))
 print("업비트 Open API :", "키 연결됨" if UpbitBrokerAdapter().is_configured else "키 미설정")
-print("한국투자증권(KIS):", "키 연결됨" if KISBrokerAdapter().is_configured else "키 미설정")
+print("키움증권 REST API:", f"키 연결됨 ({'모의투자' if kw.is_paper else '실전'})" if kw.is_configured else "키 미설정")
+if KISBrokerAdapter().is_configured:
+    print("한국투자증권(KIS): 키 연결됨 (보조)")
 PY
 
 '@

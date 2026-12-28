@@ -27,14 +27,23 @@ from ai_decider import (
 )
 from broker_adapters import (
     KISBrokerAdapter,
+    KiwoomBrokerAdapter,
     OrderGuard,
     RiskGuardConfig,
     UpbitBrokerAdapter,
+    resolve_stock_broker,
 )
 from live_executor import (
     execute_signal_order,
     get_execution_status,
     set_ui_kill_switch,
+)
+from security_guard import (
+    append_security_event,
+    check_auth_lockout,
+    get_recent_security_events,
+    record_auth_failure,
+    reset_auth_failures,
 )
 from kr_fast_scanner import (
     KR_LEADER_UNIVERSE,
@@ -473,7 +482,12 @@ _SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AQ\.[A-Za-z0-9_.\-]{10,}"), "[REDACTED_GEMINI_KEY]"),
     (re.compile(r"AIza[A-Za-z0-9_\-]{16,}"), "[REDACTED_API_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9_.\-+/=]{12,}"), r"\1[REDACTED_TOKEN]"),
-    (re.compile(r"(?i)((?:appkey|appsecret|secret|api[_-]?key|x-goog-api-key|token|password)\s*[:=]\s*)([^\s,;\"'&]+)"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)((?:appkey|appsecret|secretkey|access[_-]?key|secret[_-]?key|secret|api[_-]?key|x-goog-api-key|token|password)\s*[:=]\s*)([^\s,;\"'&]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
 )
 
 
@@ -517,17 +531,30 @@ def _evaluate_security_posture() -> list[dict[str, str]]:
         {
             "보안 항목": "대시보드 접속 비밀번호 (APP_ACCESS_PASSWORD)",
             "상태": "✅ 잠금 ON" if has_login_pw else "⚠️ 미설정 (공개 접속)",
-            "권장 조치": "8자 이상 비밀번호 적용됨" if has_login_pw else ".env에 APP_ACCESS_PASSWORD 설정 권장 (외부 무단접속 차단)",
+            "권장 조치": "8자 이상 비밀번호 + 서버 영구 브루트포스 잠금 활성" if has_login_pw else ".env에 APP_ACCESS_PASSWORD(8자+) 설정 필수 권장",
         },
         {
             "보안 항목": "민감 작업 관리자 PIN (APP_ADMIN_PIN)",
-            "상태": "✅ 보호 ON" if has_admin_pin else "ℹ️ 선택 미설정",
-            "권장 조치": "계좌초기화·킬스위치·실주문 PIN 보호 활성" if has_admin_pin else "실주문 전환 전 .env에 APP_ADMIN_PIN(4자+) 추가 권장",
+            "상태": "✅ 보호 ON" if has_admin_pin else "⚠️ 미설정",
+            "권장 조치": "계좌초기화·킬스위치·잔고점검·실주문 PIN 보호 활성" if has_admin_pin else "실주문 전환 전 .env에 APP_ADMIN_PIN(4자+) 추가 필수",
+        },
+        {
+            "보안 항목": "일일 누적 주문한도 · 10분 폭주 · 연속오류 자동킬",
+            "상태": "✅ 다중 서킷브레이커 ON",
+            "권장 조치": (
+                f"일일 누적 ₩{exec_st['daily_max_notional_krw']:,.0f} / ${exec_st['daily_max_notional_usd']:,.0f} · "
+                f"10분 {exec_st['max_orders_per_10min']}회 · 연속오류 {exec_st['max_consecutive_order_errors']}회 자동 킬스위치"
+            ),
+        },
+        {
+            "보안 항목": "실주문 잠금 강제 가드 (LIVE_TRADING_REQUIRE_DASHBOARD_LOCK)",
+            "상태": "✅ 강제 ON" if exec_st.get("require_dashboard_lock_for_live") else "⚠️ 비활성",
+            "권장 조치": "비밀번호·PIN 미설정 시 수동 실주문 원천 차단" if exec_st.get("require_dashboard_lock_for_live") else "실주문 시 true 유지 권장",
         },
         {
             "보안 항목": "TradingView 웹훅 인증 (HMAC 상수시간 + 킬스위치)",
-            "상태": "✅ 강함 (32자+)" if wh_strong else "⚠️ 약함/미설정",
-            "권장 조치": "상수시간 검증 및 킬스위치 연동 활성" if wh_strong else "웹훅 사용 시 32자 이상 랜덤 WEBHOOK_SECRET 설정 필요",
+            "상태": "✅ 강함 (32자+)" if wh_strong else "⚠️ 약함/차단(503)",
+            "권장 조치": "상수시간 검증 및 킬스위치 연동 활성" if wh_strong else "32자 미만이라 현재 웹훅 자동 차단 중 (사용 시 32자+ 랜덤키 설정)",
         },
         {
             "보안 항목": "FastAPI 문서 차단 & 보안 헤더",
@@ -537,12 +564,12 @@ def _evaluate_security_posture() -> list[dict[str, str]]:
         {
             "보안 항목": "실주문 리스크 가드 & 킬스위치",
             "상태": "🚨 킬스위치 정지" if exec_st["kill_switch"] else ("🟡 LIVE ON" if exec_st["live_trading"] else "✅ DRY RUN 안전"),
-            "권장 조치": f"1회 한도 ₩{exec_st['max_order_krw']:,.0f} / ${exec_st['max_order_usd']:,.0f}",
+            "권장 조치": f"1회 한도 ₩{exec_st['max_order_krw']:,.0f} / ${exec_st['max_order_usd']:,.0f} (오늘 ₩{exec_st['daily_notional_krw_used']:,.0f} / ${exec_st['daily_notional_usd_used']:,.0f})",
         },
         {
-            "보안 항목": "Streamlit XSRF 보호 · 에러 상세 숨김 · Git 제외",
+            "보안 항목": "Streamlit XSRF · 시크릿 마스킹 · Git 제외 · 감사로그",
             "상태": "✅ 적용됨" if (xsrf_ok and env_ignored) else "⚠️ 일부 미적용",
-            "권장 조치": "XSRF/CORS 활성, 트레이스백 숨김, .env·계좌 JSON Git 제외 완료",
+            "권장 조치": "XSRF 활성, 에러 키 마스킹, .env·보안로그 Git 제외 및 0600 권한",
         },
     ]
 
@@ -689,20 +716,22 @@ async def tradingview_webhook(event: WebhookEvent) -> OrderResult:
 
     if env_bool("LIVE_TRADING"):
         sym_clean = event.symbol.strip().upper()
+        stock_broker = resolve_stock_broker()
+        stock_ready = KiwoomBrokerAdapter().is_configured if stock_broker == "KIWOOM" else KISBrokerAdapter().is_configured
         if sym_clean.startswith("KRW-"):
             wh_market = "UPBIT"
             broker_ready = UpbitBrokerAdapter().is_configured
         elif sym_clean.isdigit() and len(sym_clean) == 6:
             wh_market = "KRX"
-            broker_ready = KISBrokerAdapter().is_configured
+            broker_ready = stock_ready
         else:
             wh_market = "US"
-            broker_ready = KISBrokerAdapter().is_configured
+            broker_ready = stock_ready
         if not broker_ready:
             return OrderResult(
                 accepted=False,
                 dry_run=False,
-                reason="Live orders are disabled until Upbit/KIS API keys (or Kiwoom API adapter) are configured",
+                reason="Live orders are disabled until Upbit/Kiwoom/KIS API keys (or Kiwoom API adapter) are configured",
             )
         ref_price = float(event.price) if event.price and event.price > 0 else 1.0
         rec = execute_signal_order(
@@ -2009,11 +2038,18 @@ def _render_paper_dashboard(
         else '<span class="soft-pill">대기/종가 기준</span>'
     )
     exec_st = get_execution_status()
-    broker_ready_here = exec_st["upbit_configured"] if chart_exchange == "UPBIT" else exec_st["kis_configured"]
+    broker_ready_here = exec_st["upbit_configured"] if chart_exchange == "UPBIT" else exec_st["stock_broker_configured"]
     if exec_st["kill_switch"]:
         broker_pill = '<span class="soft-pill" style="color:#F43F5E;border-color:rgba(244,63,94,0.4);">🚨 킬스위치 정지</span>'
     elif exec_st["live_trading"] and broker_ready_here:
-        mode_lbl = "🟡 한투 모의(VTS) 실주문 ON" if (chart_exchange != "UPBIT" and exec_st["kis_is_paper"]) else "🟢 브로커 실주문 ON"
+        if chart_exchange != "UPBIT" and exec_st["stock_broker_is_paper"]:
+            mode_lbl = (
+                "🟡 키움 모의(MOCK) 실주문 ON"
+                if exec_st.get("stock_broker") == "KIWOOM"
+                else "🟡 한투 모의(VTS) 실주문 ON"
+            )
+        else:
+            mode_lbl = "🟢 브로커 실주문 ON"
         broker_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{mode_lbl}</span>'
     else:
         broker_pill = '<span class="soft-pill">🔒 브로커 DRY RUN · 시그널 매도 ON</span>'
@@ -2181,10 +2217,12 @@ def _render_paper_dashboard(
     kpis[3].metric("보유 종목", f"{len(holdings)} / 5", f"현금 {cash_ratio:.1f}%", delta_color="off", delta_arrow="off")
 
     tab_overview, tab_logs, tab_settings = st.tabs(
-        ["📊 자산 · 보유종목", "📋 거래 · 체결 로그", "⚙️ 전략 · 계좌 관리"]
+        ["📊 자산 · 보유종목", "📋 거래 · 체결 로그", "⚙️ 전략 · 계좌 관리"],
+        key=f"mv_bot_subtab_{account_id}",
+        on_change="rerun",
     )
 
-    with tab_overview:
+    def _render_sub_overview() -> None:
         if history:
             frame = pd.DataFrame(history)
             frame["date"] = pd.to_datetime(frame["date"], format="%Y%m%d")
@@ -2385,7 +2423,7 @@ def _render_paper_dashboard(
                 unsafe_allow_html=True,
             )
 
-    with tab_logs:
+    def _render_sub_logs() -> None:
         st.markdown('<div class="sub-label">완료된 거래 내역</div>', unsafe_allow_html=True)
         if trades:
             pnl_label = f"실현손익({equity_unit})"
@@ -2509,7 +2547,7 @@ def _render_paper_dashboard(
             )
             st.dataframe(bo_df, width="stretch", hide_index=True)
 
-    with tab_settings:
+    def _render_sub_settings() -> None:
         if supports_tv_mode or supports_scalp_mode or supports_mid_long_mode:
             st.markdown('<div class="sub-label">매매 전략 모드</div>', unsafe_allow_html=True)
             mode_options: dict[str, str] = {}
@@ -2615,6 +2653,16 @@ def _render_paper_dashboard(
             except Exception as exc:
                 LOGGER.exception("가상계좌 초기화 실패")
                 st.error(f"가상계좌 초기화에 실패했습니다: {_sanitize_error_message(exc)}")
+
+    with tab_overview:
+        if tab_overview.open:
+            _render_sub_overview()
+    with tab_logs:
+        if tab_logs.open:
+            _render_sub_logs()
+    with tab_settings:
+        if tab_settings.open:
+            _render_sub_settings()
 
 
 def _build_tv_pro_chart(
@@ -3223,7 +3271,7 @@ def _render_superchart_terminal(
                 rec_side = "BUY" if int(assessment["buy_score"]) >= int(assessment.get("sell_score", 0)) else "SELL"
                 sig_badge = (
                     "🟢 브로커 실주문 연동"
-                    if (exec_now["live_trading"] and (exec_now["upbit_configured"] if act_exch == "UPBIT" else exec_now["kis_configured"]))
+                    if (exec_now["live_trading"] and (exec_now["upbit_configured"] if act_exch == "UPBIT" else exec_now["stock_broker_configured"]))
                     else "🧪 DRY RUN 안전검증 (키 입력 시 실주문)"
                 )
                 with st.container(border=True):
@@ -3489,8 +3537,14 @@ def _render_ai_center_tab(st: Any) -> None:
     has_gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
     gemini_model = resolve_gemini_model()
     guard_cfg = RiskGuardConfig.from_environment()
+    stock_broker_code = resolve_stock_broker()
+    is_kiwoom_broker = stock_broker_code == "KIWOOM"
+    stock_broker_title = "키움증권 REST API" if is_kiwoom_broker else "한국투자증권 Open API"
+    stock_broker_short = "키움 REST" if is_kiwoom_broker else "한투 KIS"
     upbit_adapter = UpbitBrokerAdapter(guard=OrderGuard(guard_cfg))
+    kiwoom_adapter = KiwoomBrokerAdapter(guard=OrderGuard(guard_cfg))
     kis_adapter = KISBrokerAdapter(guard=OrderGuard(guard_cfg))
+    active_stock_adapter: Any = kiwoom_adapter if is_kiwoom_broker else kis_adapter
 
     saved_reports = {m: load_saved_ml_report(m) for m in ("US", "KRX", "UPBIT")}
     trained_markets_cnt = sum(1 for r in saved_reports.values() if r is not None)
@@ -3503,7 +3557,7 @@ def _render_ai_center_tab(st: Any) -> None:
             <span class="section-kicker" style="margin:0;">AFML PURGED-CV · QLIB {lgbm_badge} · {html.escape(gemini_model.upper())} MULTI-AGENT</span>
             <span class="pill-chip">VERIFIED QUANT STANDARDS · RISK GUARD ACTIVE</span>
           </div>
-          <h3>검증된 퀀트 AI 학습 스튜디오 &amp; 브로커 API(업비트·한국투자증권) 통합 센터</h3>
+          <h3>검증된 퀀트 AI 학습 스튜디오 &amp; 브로커 API(업비트·{html.escape(stock_broker_short)}) 통합 센터</h3>
           <p>검증된 오픈소스·기관 표준(Marcos López de Prado AFML, Microsoft Qlib LightGBM + 거시 42팩터, FreqAI, TradingAgents 3역할 합의)으로 시장별 ML 모델을 누수 없이 학습·검증하고 매매 심사에 실시간 결합합니다.</p>
         </div>
         """,
@@ -3529,9 +3583,9 @@ def _render_ai_center_tab(st: Any) -> None:
         delta_arrow="off",
     )
     diag[2].metric(
-        "한국투자증권(KIS)",
-        "키 연결됨" if kis_adapter.is_configured else "키 미설정",
-        "모의투자(VTS)" if kis_adapter.is_paper else "실전투자",
+        stock_broker_title,
+        "키 연결됨" if active_stock_adapter.is_configured else "키 미설정",
+        ("모의투자(MOCK)" if is_kiwoom_broker else "모의투자(VTS)") if active_stock_adapter.is_paper else "실전투자",
         delta_color="off",
         delta_arrow="off",
     )
@@ -3543,16 +3597,15 @@ def _render_ai_center_tab(st: Any) -> None:
         delta_arrow="off",
     )
 
-    # Free-Tier Gemini Daily/RPM Quota Monitor
+    # Gemini Daily/RPM Quota Monitor
     q_stat = get_gemini_quota_status()
     q_pct = min(1.0, q_stat["daily_used"] / max(1, q_stat["daily_limit"]))
-    q_mode_lbl = "🆓 무료 API 일일 한도 모드 ON" if q_stat["free_tier_mode"] else "⚙️ 사용자 지정 API 한도"
     q_cool_txt = f" · ⏳ {q_stat['rate_limit_reason']}" if q_stat["cooldown_sec"] > 0 else ""
     with st.container(border=True):
         qc1, qc2 = st.columns([2.2, 1.0], vertical_alignment="center")
         with qc1:
             st.markdown(
-                f"**{q_mode_lbl}** — 오늘 사용 **{q_stat['daily_used']} / {q_stat['daily_limit']}회** "
+                f"오늘 사용 **{q_stat['daily_used']} / {q_stat['daily_limit']}회** "
                 f"(잔여 **{q_stat['daily_remaining']}회** · 3개 봇 전용 예약 **{q_stat['bot_reserve']}회** · "
                 f"웹 테스트 잔여 **{q_stat['ui_remaining']}회**){q_cool_txt}"
             )
@@ -3947,7 +4000,7 @@ def _render_ai_center_tab(st: Any) -> None:
 
     with broker_col:
         exec_status = get_execution_status()
-        st.subheader("🔌 업비트 · 한투(KIS) 실주문 자동연동 & 킬스위치")
+        st.subheader(f"🔌 업비트 · {stock_broker_short} 실주문 자동연동 & 킬스위치")
         ks_col1, ks_col2 = st.columns([1.4, 1.0], vertical_alignment="center")
         with ks_col1:
             scalp_cap_txt = (
@@ -3975,30 +4028,50 @@ def _render_ai_center_tab(st: Any) -> None:
                     st.rerun()
 
         readiness_rows = [
-            {"항목": "① 3개 봇 매수·시그널 매도 브로커 직결", "상태": "✅ 완료", "내용": "한국(KIS) · 미국(KIS) · 코인(업비트) + 중복주문 방지 원장"},
+            {"항목": "① 3개 봇 매수·시그널 매도 브로커 직결", "상태": "✅ 완료", "내용": f"한국({stock_broker_short}) · 미국({stock_broker_short}) · 코인(업비트) + 중복주문 방지 원장"},
             {"항목": "② AI 매수 심사 필터 (AFML·Qlib ML)", "상태": "✅ 활성" if ai_enabled else "⚠️ 비활성", "내용": "AI_ENABLED=true 시 학습 ML + OOS 가드 자동 심사"},
-            {"항목": "③ 업비트 / 한투(KIS) API 키 연결", "상태": "✅ 연결" if (exec_status["upbit_configured"] or exec_status["kis_configured"]) else "⬜ 키 미입력", "내용": "로컬 .env에 키 입력 후 sync_env_to_aws.ps1 실행"},
+            {"항목": f"③ 업비트 / {stock_broker_short} API 키 연결", "상태": "✅ 연결" if (exec_status["upbit_configured"] or exec_status["stock_broker_configured"]) else "⬜ 키 미입력", "내용": "로컬 .env에 키 입력 후 sync_env_to_aws.ps1 실행"},
             {"항목": "④ 실계좌 자동주문 스위치 (LIVE_TRADING)", "상태": "🟢 LIVE ON" if exec_status["live_trading"] else "🔒 DRY RUN", "내용": f"1회 한도 ₩{exec_status['max_order_krw']:,.0f} / ${exec_status['max_order_usd']:,.0f}"},
         ]
         st.dataframe(pd.DataFrame(readiness_rows), width="stretch", hide_index=True)
 
-        with st.expander("🛡️ 실시간 보안 점검 현황 (Security Audit)", expanded=False):
+        with st.expander("🛡️ 실시간 보안 점검 현황 & 감사 로그 (Security Audit)", expanded=False):
             st.dataframe(pd.DataFrame(_evaluate_security_posture()), width="stretch", hide_index=True)
+            sec_events = get_recent_security_events(limit=15)
+            if sec_events:
+                st.caption("📋 최근 보안 감사 로그 (로그인·PIN·킬스위치·차단 이력)")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "시각(KST)": e.get("timestamp", "").replace("T", " "),
+                                "등급": e.get("severity", "INFO"),
+                                "이벤트": e.get("event", ""),
+                                "상세": e.get("detail", ""),
+                            }
+                            for e in sec_events
+                        ]
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
 
+        broker_kr_lbl = "🇰🇷 키움 국내" if is_kiwoom_broker else "🇰🇷 한투 국내"
+        broker_us_lbl = "🇺🇸 키움 미국" if is_kiwoom_broker else "🇺🇸 한투 미국"
         broker_pick = st.segmented_control(
             "브로커 선택",
-            options=["upbit", "kis_kr", "kis_us"],
-            format_func=lambda k: "🪙 업비트" if k == "upbit" else ("🇰🇷 KIS 국내" if k == "kis_kr" else "🇺🇸 KIS 미국"),
-            default="kis_kr",
+            options=["upbit", "stock_kr", "stock_us"],
+            format_func=lambda k: "🪙 업비트" if k == "upbit" else (broker_kr_lbl if k == "stock_kr" else broker_us_lbl),
+            default="stock_kr",
             label_visibility="collapsed",
             key="broker_test_seg",
-        ) or "kis_kr"
+        ) or "stock_kr"
 
         b1, b2, b3 = st.columns(3)
         with b1:
             b_sym = st.text_input(
                 "종목",
-                value="KRW-BTC" if broker_pick == "upbit" else ("005930" if broker_pick == "kis_kr" else "NVDA"),
+                value="KRW-BTC" if broker_pick == "upbit" else ("005930" if broker_pick == "stock_kr" else "NVDA"),
                 key=f"b_sym_{broker_pick}",
             )
         with b2:
@@ -4022,6 +4095,11 @@ def _render_ai_center_tab(st: Any) -> None:
                     max_order_usd=guard_cfg.max_order_usd,
                     daily_max_orders=guard_cfg.daily_max_orders,
                 ))
+                safe_stock = (
+                    KiwoomBrokerAdapter(guard=safe_guard)
+                    if is_kiwoom_broker
+                    else KISBrokerAdapter(guard=safe_guard)
+                )
                 if broker_pick == "upbit":
                     resp = UpbitBrokerAdapter(guard=safe_guard).submit_market_order(
                         market=b_sym.strip().upper(),
@@ -4030,15 +4108,15 @@ def _render_ai_center_tab(st: Any) -> None:
                         volume=0.001 if b_side == "SELL" else None,
                         estimated_price=100_000_000.0,
                     )
-                elif broker_pick == "kis_kr":
-                    resp = KISBrokerAdapter(guard=safe_guard).submit_kr_order(
+                elif broker_pick == "stock_kr":
+                    resp = safe_stock.submit_kr_order(
                         ticker=b_sym.strip(),
                         side=b_side,
                         quantity=int(b_amt),
                         price=80_000.0,
                     )
                 else:
-                    resp = KISBrokerAdapter(guard=safe_guard).submit_us_order(
+                    resp = safe_stock.submit_us_order(
                         ticker=b_sym.strip().upper(),
                         side=b_side,
                         quantity=int(b_amt),
@@ -4050,7 +4128,12 @@ def _render_ai_center_tab(st: Any) -> None:
                 else:
                     st.error(resp.message)
         with btn_bal:
-            if st.button("📡 브로커 실연결(잔고) 점검", width="stretch", key="test_broker_bal_btn"):
+            if st.button(
+                "📡 브로커 실연결(잔고) 점검",
+                width="stretch",
+                key="test_broker_bal_btn",
+                disabled=not _is_admin_unlocked(st),
+            ):
                 try:
                     if broker_pick == "upbit":
                         if not upbit_adapter.is_configured:
@@ -4058,12 +4141,21 @@ def _render_ai_center_tab(st: Any) -> None:
                         else:
                             accounts = upbit_adapter.get_accounts()
                             st.success(f"업비트 API 연결 성공! 보유 화폐 {len(accounts)}종")
+                    elif is_kiwoom_broker:
+                        if not kiwoom_adapter.is_configured:
+                            st.info("`.env`에 `KIWOOM_APP_KEY`, `KIWOOM_APP_SECRET`를 설정하고 키움 REST API(openapi.kiwoom.com)에 AWS IP(`52.79.142.80`)를 등록하세요. 기본값은 모의투자(MOCK)입니다.")
+                        elif broker_pick == "stock_kr":
+                            bal = kiwoom_adapter.get_kr_balance()
+                            st.success(f"키움 {'모의투자(MOCK)' if kiwoom_adapter.is_paper else '실전'} 국내 API 연결 성공! ({bal.get('return_msg', 'OK')})")
+                        else:
+                            bal = kiwoom_adapter.get_us_balance()
+                            st.success(f"키움 {'모의투자(MOCK)' if kiwoom_adapter.is_paper else '실전'} 미국 API 연결 성공! ({bal.get('return_msg', 'OK')})")
                     else:
                         if not kis_adapter.is_configured:
-                            st.info("`.env`에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO`(8+2자리)를 설정하세요. 기본값은 모의투자(VTS)입니다.")
+                            st.info("`.env`에 `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO`(8자리+2자리)를 설정하세요. 기본값은 모의투자(VTS)입니다.")
                         else:
                             bal = kis_adapter.get_kr_balance()
-                            st.success(f"KIS {'모의투자' if kis_adapter.is_paper else '실전'} API 연결 성공! ({bal.get('msg1', 'OK')})")
+                            st.success(f"한투 {'모의투자(VTS)' if kis_adapter.is_paper else '실전'} API 연결 성공! ({bal.get('msg1', 'OK')})")
                 except Exception as exc:
                     st.error(f"브로커 연결 확인 실패: {_sanitize_error_message(exc)}")
 
@@ -4079,7 +4171,11 @@ def _render_ai_center_tab(st: Any) -> None:
                             "종목": o.get("symbol", ""),
                             "수량": o.get("quantity", 0),
                             "금액": o.get("notional", 0),
-                            "모드": "DRY" if o.get("dry_run") else ("VTS" if o.get("paper_account") else "LIVE"),
+                            "모드": (
+                                "DRY"
+                                if o.get("dry_run")
+                                else (("MOCK" if o.get("broker") == "KIWOOM" else "VTS") if o.get("paper_account") else "LIVE")
+                            ),
                             "결과": "✅" if o.get("accepted") else "⛔",
                             "메시지": o.get("message", ""),
                         }
@@ -4132,7 +4228,7 @@ def _render_streamlit_app() -> None:
     st.markdown(
         """
         <style>
-        @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
+        @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-dynamic-subset.min.css');
         @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
         :root {
@@ -6126,43 +6222,44 @@ def _render_streamlit_app() -> None:
         unsafe_allow_html=True,
     )
 
-    # Optional Dashboard Access Password Gate (activated when APP_ACCESS_PASSWORD is set in .env)
+    # Optional Dashboard Access Password Gate (persistent server-side brute-force lockout)
     required_pw = os.getenv("APP_ACCESS_PASSWORD", "").strip()
     if required_pw and not st.session_state.get("mv_authenticated", False):
-        lockout_until = float(st.session_state.get("mv_auth_lockout_until", 0.0))
-        now_ep = time.time()
+        is_locked, rem_sec = check_auth_lockout("dashboard_login")
         st.markdown(
             """
             <div class="login-gate-card">
               <span class="brand-icon" style="margin:0 auto;">M</span>
               <h2>MINHOVIEW Security Gate</h2>
-              <p>대시보드 접근 비밀번호를 입력하세요. (5회 실패 시 60초 자동 잠금)</p>
+              <p>대시보드 접근 비밀번호를 입력하세요. (5회 실패 시 서버 단위 5~30분 자동 잠금)</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
         _, gate_mid, _ = st.columns([1.2, 1.3, 1.2])
         with gate_mid:
-            if now_ep < lockout_until:
-                st.error(f"🔒 연속 로그인 실패로 {int(lockout_until - now_ep) + 1}초 후 다시 시도할 수 있습니다.")
+            if is_locked:
+                st.error(f"🔒 연속 로그인 실패로 서버 단위 보안 잠금 중입니다. ({rem_sec}초 후 재시도 가능)")
             else:
                 with st.form("mv_login_form", clear_on_submit=True):
                     pw_input = st.text_input("접속 비밀번호", type="password", placeholder="APP_ACCESS_PASSWORD 입력")
                     submitted = st.form_submit_button("🔓 로그인", type="primary", width="stretch")
                 if submitted:
                     if _constant_time_equals(pw_input.strip(), required_pw):
+                        reset_auth_failures("dashboard_login")
+                        append_security_event("DASHBOARD_LOGIN_SUCCESS", "대시보드 비밀번호 인증 성공")
                         st.session_state["mv_authenticated"] = True
-                        st.session_state["mv_auth_fails"] = 0
                         st.rerun()
                     else:
-                        fails = int(st.session_state.get("mv_auth_fails", 0)) + 1
-                        st.session_state["mv_auth_fails"] = fails
-                        if fails >= 5:
-                            st.session_state["mv_auth_lockout_until"] = time.time() + 60.0
-                            st.session_state["mv_auth_fails"] = 0
-                            st.error("🔒 5회 연속 실패하여 60초간 로그인이 차단되었습니다.")
+                        fail_res = record_auth_failure("dashboard_login")
+                        if fail_res["locked"]:
+                            st.error(
+                                f"🔒 {fail_res['max_attempts']}회 연속 실패하여 {fail_res['remaining_sec'] // 60}분간 로그인이 차단되었습니다."
+                            )
                         else:
-                            st.error(f"비밀번호가 일치하지 않습니다. ({fails}/5)")
+                            st.error(
+                                f"비밀번호가 일치하지 않습니다. ({fail_res['fails']}/{fail_res['max_attempts']})"
+                            )
         return
 
     @st.cache_data(ttl=900, show_spinner=False)
@@ -6173,23 +6270,78 @@ def _render_streamlit_app() -> None:
             LOGGER.warning("CNN Fear & Greed 조회 실패: %s", exc)
             return None, f"{type(exc).__name__}: {exc}"
 
-    @st.cache_data(ttl=600, show_spinner=False)
+    @st.cache_data(ttl=900, show_spinner=False)
     def _cached_market_briefing(end_date: str) -> MarketBriefing:
         return fetch_market_briefing(end_date)
 
-    @st.cache_data(ttl=30, show_spinner=False)
+    @st.cache_data(ttl=45, show_spinner=False)
     def _cached_realtime_kr_flows() -> RealtimeKRFlows:
         return fetch_realtime_kr_flows()
 
-    @st.cache_data(ttl=30, show_spinner=False)
+    @st.cache_data(ttl=60, show_spinner=False)
     def _cached_live_bot_prices(chart_exchange: str, tickers_key: tuple[str, ...]) -> dict[str, LiveQuote]:
         return fetch_live_bot_prices(chart_exchange, list(tickers_key))
 
-    @st.cache_data(ttl=45, show_spinner=False)
+    @st.cache_data(ttl=60, show_spinner=False)
+    def _cached_all_bot_live_prices(
+        kr_tickers: tuple[str, ...],
+        us_tickers: tuple[str, ...],
+        coin_tickers: tuple[str, ...],
+    ) -> tuple[dict[str, LiveQuote], dict[str, LiveQuote], dict[str, LiveQuote]]:
+        """Fetch live quotes for KR, US, and Coin holdings concurrently."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        jobs: dict[str, tuple[str, list[str]]] = {}
+        if kr_tickers:
+            jobs["KRX"] = ("KRX", list(kr_tickers))
+        if us_tickers:
+            jobs["US"] = ("US", list(us_tickers))
+        if coin_tickers:
+            jobs["UPBIT"] = ("UPBIT", list(coin_tickers))
+        if not jobs:
+            return {}, {}, {}
+        results: dict[str, dict[str, LiveQuote]] = {"KRX": {}, "US": {}, "UPBIT": {}}
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futs = {
+                key: pool.submit(fetch_live_bot_prices, exch, tks)
+                for key, (exch, tks) in jobs.items()
+            }
+            for key, fut in futs.items():
+                try:
+                    results[key] = fut.result()
+                except Exception as exc:
+                    LOGGER.warning("%s 실시간 보유 시세 병렬 조회 실패: %s", key, exc)
+        return results["KRX"], results["US"], results["UPBIT"]
+
+    @st.cache_data(ttl=120, show_spinner=False)
     def _cached_ticker_ribbon() -> list[Any]:
         return fetch_live_ticker_ribbon()
 
     @st.cache_data(ttl=120, show_spinner=False)
+    def _cached_header_market_bundle() -> tuple[list[Any], tuple[float, str, str] | None]:
+        """Fetch top ticker ribbon and CNN Fear & Greed concurrently to cut cold-start latency."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _safe_ribbon() -> list[Any]:
+            try:
+                return fetch_live_ticker_ribbon()
+            except Exception as exc:
+                LOGGER.warning("상단 티커 리본 조회 실패: %s", exc)
+                return []
+
+        def _safe_cnn() -> tuple[float, str, str] | None:
+            try:
+                return _fetch_cnn_fear_and_greed()
+            except Exception as exc:
+                LOGGER.warning("CNN Fear & Greed 조회 실패: %s", exc)
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_ribbon = pool.submit(_safe_ribbon)
+            f_cnn = pool.submit(_safe_cnn)
+            return f_ribbon.result(), f_cnn.result()
+
+    @st.cache_data(ttl=300, show_spinner=False)
     def _cached_sector_heatmap(market_code: str) -> pd.DataFrame:
         return fetch_sector_heatmap_data(market_code)
 
@@ -6229,7 +6381,7 @@ def _render_streamlit_app() -> None:
             f'<div class="sidebar-health-card">'
             f'  <div class="sidebar-health-row"><span>실주문 모드</span><strong>{html.escape(sb_live_txt)}</strong></div>'
             f'  <div class="sidebar-health-row"><span>코인 1초 데몬</span><strong>{html.escape(sb_ws_txt)}</strong></div>'
-            f'  <div class="sidebar-health-row"><span>Gemini 무료 한도</span><strong>{quota_sb["daily_remaining"]}/{quota_sb["daily_limit"]} 잔여</strong></div>'
+            f'  <div class="sidebar-health-row"><span>Gemini 일일 한도</span><strong>{quota_sb["daily_remaining"]}/{quota_sb["daily_limit"]} 잔여</strong></div>'
             f'  <div class="sidebar-health-row"><span>보안 상태</span><strong>{html.escape(sb_lock_txt)}</strong></div>'
             f'</div>',
             unsafe_allow_html=True,
@@ -6241,14 +6393,24 @@ def _render_streamlit_app() -> None:
                     st.session_state["mv_admin_unlocked"] = False
                     st.rerun()
             else:
-                with st.form("sb_admin_pin_form", clear_on_submit=True):
-                    pin_in = st.text_input("관리자 PIN 해제", type="password", placeholder="APP_ADMIN_PIN")
-                    if st.form_submit_button("🔓 PIN 해제", width="stretch"):
-                        if _constant_time_equals(pin_in.strip(), admin_pin_env):
-                            st.session_state["mv_admin_unlocked"] = True
-                            st.rerun()
-                        else:
-                            st.error("관리자 PIN이 일치하지 않습니다.")
+                pin_locked, pin_rem = check_auth_lockout("admin_pin")
+                if pin_locked:
+                    st.error(f"🔒 PIN 연속 실패 잠금 중 ({pin_rem}초 남음)")
+                else:
+                    with st.form("sb_admin_pin_form", clear_on_submit=True):
+                        pin_in = st.text_input("관리자 PIN 해제", type="password", placeholder="APP_ADMIN_PIN")
+                        if st.form_submit_button("🔓 PIN 해제", width="stretch"):
+                            if _constant_time_equals(pin_in.strip(), admin_pin_env):
+                                reset_auth_failures("admin_pin")
+                                append_security_event("ADMIN_PIN_UNLOCKED", "관리자 PIN 잠금 해제 성공")
+                                st.session_state["mv_admin_unlocked"] = True
+                                st.rerun()
+                            else:
+                                pin_fail = record_auth_failure("admin_pin")
+                                if pin_fail["locked"]:
+                                    st.error(f"🔒 PIN {pin_fail['max_attempts']}회 실패 — {pin_fail['remaining_sec'] // 60}분간 차단")
+                                else:
+                                    st.error(f"관리자 PIN 불일치 ({pin_fail['fails']}/{pin_fail['max_attempts']})")
         if required_pw:
             if st.button("🚪 로그아웃", width="stretch", key="sb_logout_btn"):
                 st.session_state["mv_authenticated"] = False
@@ -6280,8 +6442,8 @@ def _render_streamlit_app() -> None:
             unsafe_allow_html=True,
         )
 
-    # 1. Zero-iframe Native Live Market Ticker Ribbon
-    ribbon_items = _cached_ticker_ribbon()
+    # 1. Zero-iframe Native Live Market Ticker Ribbon + CNN Fear & Greed (Concurrent Cache)
+    ribbon_items, cnn_reading = _cached_header_market_bundle()
     if ribbon_items:
         item_spans = []
         for tk in ribbon_items:
@@ -6304,7 +6466,6 @@ def _render_streamlit_app() -> None:
         )
 
     # 2. ELDO Top Minimal Navigation Bar + Editorial Hero Stage
-    cnn_reading, _ = _cached_cnn_index()
     if cnn_reading is None:
         cnn_score_text, cnn_rating_text, cnn_meter_width, cnn_cls = "—", "연결 확인", "0%", "tv-flat"
     else:
@@ -6371,9 +6532,11 @@ def _render_streamlit_app() -> None:
     us_raw_acct = _summarize_bot_account(load_us_account, default_initial=float(US_INITIAL_CAPITAL), currency="USD")
     coin_raw_acct = _summarize_bot_account(load_upbit_account, default_initial=float(INITIAL_CAPITAL), currency="KRW")
 
-    kr_live_q = _cached_live_bot_prices("KRX", kr_raw_acct["holdings_tickers"]) if kr_raw_acct["holdings_tickers"] else {}
-    us_live_q = _cached_live_bot_prices("US", us_raw_acct["holdings_tickers"]) if us_raw_acct["holdings_tickers"] else {}
-    coin_live_q = _cached_live_bot_prices("UPBIT", coin_raw_acct["holdings_tickers"]) if coin_raw_acct["holdings_tickers"] else {}
+    kr_live_q, us_live_q, coin_live_q = _cached_all_bot_live_prices(
+        kr_raw_acct["holdings_tickers"],
+        us_raw_acct["holdings_tickers"],
+        coin_raw_acct["holdings_tickers"],
+    )
 
     kr_summary = _summarize_bot_account(load_account, default_initial=float(INITIAL_CAPITAL), currency="KRW", live_quotes=kr_live_q)
     us_summary = _summarize_bot_account(load_us_account, default_initial=float(US_INITIAL_CAPITAL), currency="USD", live_quotes=us_live_q)
@@ -6428,7 +6591,7 @@ def _render_streamlit_app() -> None:
         unsafe_allow_html=True,
     )
 
-    # 4. Sleek Primary Workspace Tabs
+    # 4. Sleek Primary Workspace Tabs (Lazy On-Demand Loading — Only Active Tab Runs)
     (
         superchart_tab,
         screener_tab,
@@ -6446,31 +6609,41 @@ def _render_streamlit_app() -> None:
             "🪙 코인 봇",
             "🌍 시장 · 히트맵",
             "🧠 AI · Pine",
-        ]
+        ],
+        key="mv_main_tab",
+        on_change="rerun",
     )
 
     with superchart_tab:
-        _render_superchart_terminal(
-            st,
-            components,
-            kr_summary=kr_summary,
-            us_summary=us_summary,
-            coin_summary=coin_summary,
-        )
+        if superchart_tab.open:
+            _render_superchart_terminal(
+                st,
+                components,
+                kr_summary=kr_summary,
+                us_summary=us_summary,
+                coin_summary=coin_summary,
+            )
 
     with screener_tab:
-        kr_scan_sub, us_scan_sub = st.tabs(["🇰🇷 한국주식 검색기 (3일 스윙)", "🇺🇸 미국주식 검색기 (3일 스윙)"])
-        with kr_scan_sub:
-            _render_kr_3day_scanner_tab(
-                st,
-                scan_date,
-                min_market_cap_eok,
-                min_trade_value_eok,
-                supply_days,
-                rsi_pullback_max,
+        if screener_tab.open:
+            kr_scan_sub, us_scan_sub = st.tabs(
+                ["🇰🇷 한국주식 검색기 (3일 스윙)", "🇺🇸 미국주식 검색기 (3일 스윙)"],
+                key="mv_scan_subtab",
+                on_change="rerun",
             )
-        with us_scan_sub:
-            _render_us_scanner_tab(st)
+            with kr_scan_sub:
+                if kr_scan_sub.open:
+                    _render_kr_3day_scanner_tab(
+                        st,
+                        scan_date,
+                        min_market_cap_eok,
+                        min_trade_value_eok,
+                        supply_days,
+                        rsi_pullback_max,
+                    )
+            with us_scan_sub:
+                if us_scan_sub.open:
+                    _render_us_scanner_tab(st)
 
     def _render_live_kr_flow_fragment(key_prefix: str, compact: bool = False) -> None:
         @st.fragment
@@ -6553,68 +6726,75 @@ def _render_streamlit_app() -> None:
 
         _live_flow_box()
 
+    def _clear_all_live_quotes() -> None:
+        _cached_live_bot_prices.clear()
+        _cached_all_bot_live_prices.clear()
+
     with kr_bot_tab:
-        _render_live_kr_flow_fragment("kr_bot", compact=True)
-        _render_paper_dashboard(
-            st,
-            account_id="krx",
-            title="🇰🇷 한국주식 봇",
-            subtitle="한국장 특성 맞춤 단기스윙 (2~5거래일 · 외인·기관 쌍끌이 수급 + 본절·5일 방어)",
-            accent_color="#3182F6",
-            start_date_label="2026.01.01",
-            chart_exchange="KRX",
-            currency="KRW",
-            initial_capital=float(INITIAL_CAPITAL),
-            account_loader=load_account,
-            update_runner=run_daily_update,
-            reset_runner=reset_account,
-            bot_position_badge="⚡ 한국장 단기스윙 (2~5일)",
-            live_quotes_provider=_cached_live_bot_prices,
-            clear_live_quotes=_cached_live_bot_prices.clear,
-        )
+        if kr_bot_tab.open:
+            _render_live_kr_flow_fragment("kr_bot", compact=True)
+            _render_paper_dashboard(
+                st,
+                account_id="krx",
+                title="🇰🇷 한국주식 봇",
+                subtitle="한국장 특성 맞춤 단기스윙 (2~5거래일 · 외인·기관 쌍끌이 수급 + 본절·5일 방어)",
+                accent_color="#3182F6",
+                start_date_label="2026.01.01",
+                chart_exchange="KRX",
+                currency="KRW",
+                initial_capital=float(INITIAL_CAPITAL),
+                account_loader=load_account,
+                update_runner=run_daily_update,
+                reset_runner=reset_account,
+                bot_position_badge="⚡ 한국장 단기스윙 (2~5일)",
+                live_quotes_provider=_cached_live_bot_prices,
+                clear_live_quotes=_clear_all_live_quotes,
+            )
 
     with us_bot_tab:
-        _render_paper_dashboard(
-            st,
-            account_id="us",
-            title="🇺🇸 미국주식 봇",
-            subtitle="미국 대표 30대 주도주 중장기 포지션 스윙 (2~8주 · Minervini SEPA · SPY RS · 50일선 트레일링)",
-            accent_color="#D4AF63",
-            start_date_label="2026.01.01",
-            chart_exchange="US",
-            currency="USD",
-            initial_capital=float(US_INITIAL_CAPITAL),
-            account_loader=load_us_account,
-            update_runner=run_us_daily_update,
-            reset_runner=reset_us_account,
-            supports_tv_mode=True,
-            supports_mid_long_mode=True,
-            bot_position_badge="📈 중장기 포지션 스윙 (2~8주)",
-            live_quotes_provider=_cached_live_bot_prices,
-            clear_live_quotes=_cached_live_bot_prices.clear,
-        )
+        if us_bot_tab.open:
+            _render_paper_dashboard(
+                st,
+                account_id="us",
+                title="🇺🇸 미국주식 봇",
+                subtitle="미국 대표 30대 주도주 중장기 포지션 스윙 (2~8주 · Minervini SEPA · SPY RS · 50일선 트레일링)",
+                accent_color="#D4AF63",
+                start_date_label="2026.01.01",
+                chart_exchange="US",
+                currency="USD",
+                initial_capital=float(US_INITIAL_CAPITAL),
+                account_loader=load_us_account,
+                update_runner=run_us_daily_update,
+                reset_runner=reset_us_account,
+                supports_tv_mode=True,
+                supports_mid_long_mode=True,
+                bot_position_badge="📈 중장기 포지션 스윙 (2~8주)",
+                live_quotes_provider=_cached_live_bot_prices,
+                clear_live_quotes=_clear_all_live_quotes,
+            )
 
     with coin_bot_tab:
-        _render_paper_dashboard(
-            st,
-            account_id="upbit",
-            title="🪙 코인 봇",
-            subtitle="업비트 거래대금 상위 20종목 · 하이브리드 실시간 초단타 (1초 WebSocket 청산 · 1분봉+호가·체결강도 진입 · Gemini 장세캐시/건별심사 전환)",
-            accent_color="#00C48C",
-            start_date_label="2026.01.01",
-            chart_exchange="UPBIT",
-            currency="KRW",
-            initial_capital=float(INITIAL_CAPITAL),
-            account_loader=load_upbit_account,
-            update_runner=run_upbit_daily_update,
-            reset_runner=reset_upbit_account,
-            supports_tv_mode=True,
-            supports_scalp_mode=True,
-            live_quotes_provider=_cached_live_bot_prices,
-            clear_live_quotes=_cached_live_bot_prices.clear,
-        )
+        if coin_bot_tab.open:
+            _render_paper_dashboard(
+                st,
+                account_id="upbit",
+                title="🪙 코인 봇",
+                subtitle="업비트 거래대금 상위 20종목 · 하이브리드 실시간 초단타 (1초 WebSocket 청산 · 1분봉+호가·체결강도 진입 · Gemini 장세캐시/건별심사 전환)",
+                accent_color="#00C48C",
+                start_date_label="2026.01.01",
+                chart_exchange="UPBIT",
+                currency="KRW",
+                initial_capital=float(INITIAL_CAPITAL),
+                account_loader=load_upbit_account,
+                update_runner=run_upbit_daily_update,
+                reset_runner=reset_upbit_account,
+                supports_tv_mode=True,
+                supports_scalp_mode=True,
+                live_quotes_provider=_cached_live_bot_prices,
+                clear_live_quotes=_clear_all_live_quotes,
+            )
 
-    with market_tab:
+    def _render_market_tab_body() -> None:
         st.markdown('<div class="section-kicker">LIVE KOREAN INVESTOR FLOW</div>', unsafe_allow_html=True)
         _render_live_kr_flow_fragment("market_tab", compact=False)
 
@@ -6799,8 +6979,13 @@ def _render_streamlit_app() -> None:
                     config={"displayModeBar": False},
                 )
 
+    with market_tab:
+        if market_tab.open:
+            _render_market_tab_body()
+
     with ai_tab:
-        _render_ai_center_tab(st)
+        if ai_tab.open:
+            _render_ai_center_tab(st)
 
     st.markdown(
         """
@@ -6809,7 +6994,7 @@ def _render_streamlit_app() -> None:
           <div class="eldo-foot-right">
             <span>AFML PURGED-CV</span>
             <span>QLIB ALPHA30</span>
-            <span>KIS · UPBIT BRIDGE</span>
+            <span>KIWOOM · UPBIT BRIDGE</span>
             <span>AWS SEOUL</span>
           </div>
         </div>

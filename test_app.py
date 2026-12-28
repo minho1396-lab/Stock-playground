@@ -91,6 +91,9 @@ def test_duplicate_event_is_rejected():
 
 def test_live_orders_are_blocked(monkeypatch):
     monkeypatch.setenv("LIVE_TRADING", "true")
+    monkeypatch.delenv("KIWOOM_APP_KEY", raising=False)
+    monkeypatch.delenv("KIWOOM_APP_SECRET", raising=False)
+    monkeypatch.delenv("KIWOOM_SECRET_KEY", raising=False)
     monkeypatch.delenv("KIS_APP_KEY", raising=False)
     monkeypatch.delenv("KIS_APP_SECRET", raising=False)
     monkeypatch.delenv("KIS_ACCOUNT_NO", raising=False)
@@ -248,16 +251,17 @@ def test_error_sanitizer_and_security_posture():
     assert _constant_time_equals("abc123", "abc123") is True
     assert _constant_time_equals("abc123", "abc124") is False
 
-    raw = "HTTP 401 Bearer eyJhbGciOiJIUzI1NiJ9.abcdef with AQ.Ab8RN6JxdVfFTQDN054fQJnZ and appsecret=mySecret999"
+    raw = "HTTP 401 Bearer eyJhbGciOiJIUzI1NiJ9.abcdef with AQ.FakeTestDummyKey0000000000 and appsecret=mySecret999 secretkey=kwSecret888"
     cleaned = _sanitize_error_message(raw)
     assert "eyJhbGci" not in cleaned
-    assert "AQ.Ab8RN6" not in cleaned
+    assert "AQ.FakeTest" not in cleaned
     assert "mySecret999" not in cleaned
+    assert "kwSecret888" not in cleaned
     assert "[REDACTED_TOKEN]" in cleaned
     assert "[REDACTED_GEMINI_KEY]" in cleaned
 
     posture = _evaluate_security_posture()
-    assert len(posture) == 6
+    assert len(posture) == 8
     assert all({"보안 항목", "상태", "권장 조치"}.issubset(row.keys()) for row in posture)
 
     cfg = (Path(__file__).with_name(".streamlit") / "config.toml").read_text(encoding="utf-8")
@@ -265,8 +269,51 @@ def test_error_sanitizer_and_security_posture():
     assert "showErrorDetails = false" in cfg
 
     gi = Path(__file__).with_name(".gitignore").read_text(encoding="utf-8")
-    for sensitive in (".env", "data/us_paper.json", "data/upbit_realtime_status.json", "data/upbit_regime_cache.json"):
+    for sensitive in (
+        ".env",
+        "data/us_paper.json",
+        "data/upbit_realtime_status.json",
+        "data/upbit_regime_cache.json",
+        "data/security_state.json",
+        "data/security_audit.jsonl",
+    ):
         assert sensitive in gi
+
+
+def test_persistent_security_guard_lockout_and_audit_log(tmp_path):
+    from security_guard import (
+        append_security_event,
+        check_auth_lockout,
+        get_recent_security_events,
+        record_auth_failure,
+        reset_auth_failures,
+    )
+
+    state_p = tmp_path / "sec_state.json"
+    audit_p = tmp_path / "sec_audit.jsonl"
+
+    assert check_auth_lockout("dashboard_login", now=1000.0, state_path=state_p) == (False, 0)
+    for i in range(4):
+        res = record_auth_failure("dashboard_login", max_attempts=5, now=1000.0 + i, state_path=state_p, audit_path=audit_p)
+        assert res["locked"] is False
+        assert res["fails"] == i + 1
+
+    # 5th failure triggers persistent 5-minute (300s) lockout across sessions
+    res5 = record_auth_failure("dashboard_login", max_attempts=5, now=1010.0, state_path=state_p, audit_path=audit_p)
+    assert res5["locked"] is True
+    assert res5["remaining_sec"] == 300
+    locked, rem = check_auth_lockout("dashboard_login", now=1020.0, state_path=state_p)
+    assert locked is True
+    assert rem == 290
+
+    # After reset, lockout clears cleanly
+    reset_auth_failures("dashboard_login", state_path=state_p)
+    assert check_auth_lockout("dashboard_login", now=1025.0, state_path=state_p) == (False, 0)
+
+    append_security_event("CUSTOM_TEST", "정상 테스트 기록", audit_path=audit_p)
+    events = get_recent_security_events(limit=10, audit_path=audit_p)
+    assert events[0]["event"] == "CUSTOM_TEST"
+    assert any(e["event"] == "DASHBOARD_LOGIN_LOCKOUT" for e in events)
 
 
 def test_streamlit_app_discovery_keeps_script_mode():
@@ -313,4 +360,27 @@ def test_app_py_has_no_undefined_global_names():
         and node.id not in defined
     }
     assert missing == set(), f"Undefined names in app.py: {sorted(missing)}"
+
+
+def test_quota_label_removed_and_lazy_tabs_enabled():
+    from pathlib import Path
+
+    src = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+    assert "무료 API 일일 한도 모드" not in src
+    assert "오늘 사용 **{q_stat['daily_used']} / {q_stat['daily_limit']}회**" in src
+    assert 'key="mv_main_tab"' in src
+    assert 'on_change="rerun"' in src
+    for tab_check in (
+        "if superchart_tab.open:",
+        "if screener_tab.open:",
+        "if kr_bot_tab.open:",
+        "if us_bot_tab.open:",
+        "if coin_bot_tab.open:",
+        "if market_tab.open:",
+        "if ai_tab.open:",
+        "if tab_overview.open:",
+        "if tab_logs.open:",
+        "if tab_settings.open:",
+    ):
+        assert tab_check in src, f"Missing lazy tab guard: {tab_check}"
 
