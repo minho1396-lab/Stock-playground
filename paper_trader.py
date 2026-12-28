@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from ai_decider import evaluate_trade_candidate_sync
+from ai_decider import evaluate_gpt_exit_candidate_sync, evaluate_trade_candidate_sync
 from trade_logging import record_trade_event
 
 INITIAL_CAPITAL = 10_000_000
@@ -402,11 +402,26 @@ def update_account(
                     if prices["시가"] > float(position["target_price"])
                     else float(position["target_price"])
                 )
-                if enable_partial_tp and not position.get("tp1_taken") and int(position["shares"]) >= 2:
+                exit_check = evaluate_gpt_exit_candidate_sync(
+                    market="KRX", symbol=ticker, name=str(position.get("name", ticker)),
+                    price=fill_price, buy_price=float(position["buy_price"]),
+                    exit_signal="Astra가 승인한 매수 당시 목표가 도달",
+                    tv_score=position.get("tv_score"), ohlcv=(held_frames or {}).get(ticker),
+                    caller_source="KR_PAPER_EXIT",
+                )
+                account.setdefault("ai_decisions", []).append({
+                    "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
+                    "ticker": ticker, "name": str(position.get("name", ticker)),
+                    "action": "SELL", "approved": exit_check.approved,
+                    "score": exit_check.score, "reason": exit_check.reason,
+                    "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                })
+                account["ai_decisions"] = account["ai_decisions"][-100:]
+                if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and int(position["shares"]) >= 2:
                     closed_info = _partial_close_position(
                         account, ticker, position, date_key, fill_price, prices["종가"]
                     )
-                else:
+                elif exit_check.approved:
                     closed_info = _close_position(
                         account,
                         ticker,
@@ -416,6 +431,8 @@ def update_account(
                         "목표익절",
                         detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else None,
                     )
+                else:
+                    position["current_price"] = prices["종가"]
             else:
                 sig_exit, sig_reason = (False, "")
                 if enable_signal_exit:
@@ -432,15 +449,27 @@ def update_account(
 
                         sig_exit, sig_reason = evaluate_chart_sell_signal(kr_frame)
                 if sig_exit:
-                    closed_info = _close_position(
-                        account,
-                        ticker,
-                        position,
-                        date_key,
-                        prices["종가"],
-                        "시그널 매도",
-                        detail_reason=sig_reason,
+                    exit_check = evaluate_gpt_exit_candidate_sync(
+                        market="KRX", symbol=ticker, name=str(position.get("name", ticker)),
+                        price=prices["종가"], buy_price=float(position["buy_price"]),
+                        exit_signal=sig_reason, tv_score=position.get("tv_score"),
+                        ohlcv=kr_frame, caller_source="KR_PAPER_EXIT",
                     )
+                    account.setdefault("ai_decisions", []).append({
+                        "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
+                        "ticker": ticker, "name": str(position.get("name", ticker)),
+                        "action": "SELL", "approved": exit_check.approved,
+                        "score": exit_check.score, "reason": exit_check.reason,
+                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                    })
+                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    if exit_check.approved:
+                        closed_info = _close_position(
+                            account, ticker, position, date_key, prices["종가"],
+                            "시그널 매도", detail_reason=sig_reason,
+                        )
+                    else:
+                        position["current_price"] = prices["종가"]
                 else:
                     position["current_price"] = prices["종가"]
             if closed_info is not None and broker_executor is not None:
@@ -505,6 +534,8 @@ def update_account(
                         f"외인={candidate.get('외인(억)', 0)}억, "
                         f"기관={candidate.get('기관(억)', 0)}억, RSI={candidate.get('RSI14', '')}"
                     ),
+                    "deep_analysis": True,
+                    "caller_source": "KR_PAPER_BOT",
                 }
                 if ai_evaluator is None:
                     ai_kwargs["allow_local_fallback"] = True
@@ -520,11 +551,13 @@ def update_account(
                             "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
                             "ticker": ticker,
                             "name": name,
+                            "action": "BUY",
                             "approved": ai_check.approved,
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
                             "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
                             "entry_price": close_price,
                             "stop_price": stop_price,
                             "target_price": target_price,
@@ -534,6 +567,9 @@ def update_account(
                     if not ai_check.approved:
                         LOGGER.info("AI 필터 거절(%s %s): %s", ticker, name, ai_check.reason)
                         continue
+                else:
+                    LOGGER.warning("Astra 판정이 생략되어 KRX 신규 진입을 보류합니다: %s", ticker)
+                    continue
 
                 account["cash"] = round(float(account["cash"]) - notional - buy_fee, 2)
                 holding_record: dict[str, Any] = {

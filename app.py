@@ -19,12 +19,11 @@ from fastapi import FastAPI, HTTPException, Request
 from plotly.subplots import make_subplots
 
 from ai_decider import (
-    DEEP_GEMINI_MODEL,
     evaluate_trade_candidate_sync,
     evaluate_gpt_swing_screener_candidate_sync,
     get_gemini_quota_status,
+    get_gpt_quota_status,
     resolve_gemini_model,
-    should_execute,
 )
 from broker_adapters import (
     KISBrokerAdapter,
@@ -105,10 +104,8 @@ from upbit_paper_trader import (
     run_daily_update as run_upbit_daily_update,
 )
 from upbit_realtime_scalper import (
-    get_effective_scalp_ai_mode,
     load_realtime_status,
     run_hybrid_once_sync,
-    set_scalp_ai_mode,
 )
 from us_paper_trader import (
     INITIAL_CAPITAL as US_INITIAL_CAPITAL,
@@ -123,7 +120,7 @@ from us_stock_scanner import (
     format_us_scan_alert,
     run_us_scanner,
 )
-from strategy_feedback import summarize_gpt_shadow_outcomes, suggest_gpt_score_threshold
+from strategy_feedback import summarize_gpt_shadow_outcomes
 
 MODERN_PINE_PATH = (
     Path(__file__).parent
@@ -707,10 +704,26 @@ async def tradingview_webhook(event: WebhookEvent) -> OrderResult:
             oldest_key = min(processed_events, key=lambda item: processed_events[item])
             del processed_events[oldest_key]
 
-    if env_bool("AI_ENABLED"):
-        approved, reason = await should_execute(event.action, event.symbol, event.price)
-        if not approved:
-            return OrderResult(accepted=False, dry_run=False, reason=reason)
+    if event.price is None or not math.isfinite(float(event.price)) or float(event.price) <= 0:
+        return OrderResult(accepted=False, dry_run=not env_bool("LIVE_TRADING"), reason="Astra 심사에 필요한 유효 가격이 없어 주문을 보류했습니다.")
+    market = "UPBIT" if event.symbol.upper().startswith("KRW-") else ("KRX" if event.symbol.isdigit() else "US")
+    decision = evaluate_trade_candidate_sync(
+        market=market,
+        action=event.action,
+        symbol=event.symbol,
+        name=event.symbol,
+        price=float(event.price),
+        force=True,
+        extra_context=f"TradingView 웹훅 신호 · source={event.source}",
+        deep_analysis=True,
+        caller_source="TRADINGVIEW_WEBHOOK",
+    )
+    if decision.skipped or not decision.approved:
+        return OrderResult(
+            accepted=False,
+            dry_run=not env_bool("LIVE_TRADING"),
+            reason=f"GPT Astra 최종판정 보류: {decision.reason}",
+        )
 
     daily_limit = int(os.getenv("DAILY_MAX_ORDER_COUNT", "5"))
     if order_count >= daily_limit:
@@ -745,7 +758,7 @@ async def tradingview_webhook(event: WebhookEvent) -> OrderResult:
             quantity=1.0,
             krw_amount=float(os.getenv("MAX_ORDER_KRW", "100000")) if wh_market == "UPBIT" else None,
             source="WEBHOOK",
-            signal_reason=f"TradingView Webhook {event.action}",
+            signal_reason=f"Astra 승인 {decision.score}점 · TradingView Webhook {event.action} · {decision.reason}",
             idempotency_key=f"WEBHOOK:{key}",
         )
         if rec.get("accepted"):
@@ -753,7 +766,7 @@ async def tradingview_webhook(event: WebhookEvent) -> OrderResult:
         return OrderResult(
             accepted=bool(rec.get("accepted")),
             dry_run=bool(rec.get("dry_run")),
-            reason=str(rec.get("message") or ""),
+            reason=f"Astra 승인 {decision.score}점 · {rec.get('message') or ''}",
             duplicate=bool(rec.get("duplicate", False)),
         )
 
@@ -1298,6 +1311,26 @@ def _apply_gpt_primary_screener_review(
     st: Any, frame: pd.DataFrame, *, market: str, key: str, holding_days: int = 5
 ) -> pd.DataFrame:
     """Make GPT the final AI gate for a bounded shortlist and expose its score on scan rows."""
+    def show_verdict_summary(reviewed: pd.DataFrame) -> None:
+        if "GPT 판정" not in reviewed.columns:
+            return
+        approved = reviewed[reviewed["GPT 판정"] == "승인"]
+        if not approved.empty:
+            st.success(f"Astra 승인 {len(approved)}개 · 점수는 승률 예측치가 아니라 셋업 품질 점수입니다.")
+            return
+        scored = reviewed.dropna(subset=["GPT 점수"]) if "GPT 점수" in reviewed.columns else pd.DataFrame()
+        if scored.empty:
+            return
+        best = scored.sort_values("GPT 점수", ascending=False).iloc[0]
+        ticker = str(best.get("티커", ""))
+        name = str(best.get("종목명", ticker))
+        reason = str(best.get("GPT 근거", ""))
+        st.info(
+            f"Astra 승인 후보는 0개입니다. 참고 검토 1순위: {name} ({ticker}) · "
+            f"{int(best['GPT 점수'])}점 · 최종판정 {best['GPT 판정']}. "
+            f"이 표시는 GPT 승인이 아니며, 점수는 승률 예측치가 아닙니다. 근거: {reason}"
+        )
+
     cache_key = (market, tuple(
         (str(row.get("티커", "")), str(row.get("현재가", row.get("현재가($)", ""))),
          str(row.get("3일 점수", row.get("TV 점수", ""))))
@@ -1306,7 +1339,9 @@ def _apply_gpt_primary_screener_review(
     cached_review = st.session_state.get(f"{key}_gpt_primary_cache")
     if isinstance(cached_review, dict) and cached_review.get("key") == cache_key:
         st.caption("GPT Astra가 최종 AI 후보 우선순위로 표시됩니다. 상위 5개 후보를 심사하며, 이 결과는 자동 주문을 실행하지 않습니다.")
-        return cached_review["frame"].copy()
+        cached_frame = cached_review["frame"].copy()
+        show_verdict_summary(cached_frame)
+        return cached_frame
     result_frame = frame.copy()
     result_frame["GPT 판정"] = "미평가"
     result_frame["GPT 점수"] = pd.NA
@@ -1359,6 +1394,7 @@ def _apply_gpt_primary_screener_review(
     gpt_front = [column for column in ("GPT 점수", "GPT 판정", "GPT 근거") if column in result_frame.columns]
     result_frame = result_frame[gpt_front + [column for column in result_frame.columns if column not in gpt_front]]
     st.caption("GPT 판정이 최종 AI 후보 우선순위입니다. 기존 기술·퀀트 조건은 후보군을 좁히는 선별 단계이며, GPT 보류 종목은 아래에 이유와 함께 표시합니다. 상위 5개만 심사해 호출 한도를 보호하며, 이 결과는 자동 주문을 실행하지 않습니다.")
+    show_verdict_summary(result_frame)
     st.session_state[f"{key}_gpt_primary_cache"] = {"key": cache_key, "frame": result_frame.copy()}
     return result_frame
 
@@ -2163,10 +2199,9 @@ def _render_paper_dashboard(
 
     scalp_pill = ""
     rt_status: dict[str, Any] = {}
-    eff_scalp_ai_mode = "regime_cache"
+    eff_scalp_ai_mode = "per_trade"
     if supports_scalp_mode:
         rt_status = load_realtime_status()
-        eff_scalp_ai_mode = get_effective_scalp_ai_mode()
         if rt_status.get("is_live"):
             ws_tag = "WS 연결" if rt_status.get("ws_connected") else "재연결 중"
             watched_cnt = int(rt_status.get("watched_count") or 0)
@@ -2176,16 +2211,7 @@ def _render_paper_dashboard(
             last_bar_disp = str(account.get("last_scalp_bar") or "").replace("T", " ")[:16]
             scalp_lbl = f"⚡ 하이브리드 초단타 · {last_bar_disp}" if last_bar_disp else "⚡ 하이브리드 초단타 (1초 청산 · 1분봉+호가)"
             scalp_pill = f'<span class="soft-pill" style="color:#E8C67A;border-color:rgba(232,198,122,0.45);">{html.escape(scalp_lbl)}</span>'
-        if eff_scalp_ai_mode == "per_trade":
-            ai_pill_txt = "🧠 AI 건별심사(1~1.5초)"
-        else:
-            reg = rt_status.get("regime") or {}
-            reg_code = str(reg.get("regime") or "").upper()
-            reg_score = reg.get("score")
-            if reg_code and reg_score is not None:
-                ai_pill_txt = f"🧠 AI 장세캐시(0ms) · {reg_code} {reg_score}점"
-            else:
-                ai_pill_txt = "🧠 AI 장세캐시(15~30분 · 0ms)"
+        ai_pill_txt = "🧠 Astra 건별 최종심사 · Gemini/퀀트 자문"
         scalp_pill += f'<span class="soft-pill" style="color:#93C5FD;border-color:rgba(147,197,253,0.4);">{html.escape(ai_pill_txt)}</span>'
         circuit_until = str(account.get("scalp_circuit_until") or "")
         if circuit_until:
@@ -2271,7 +2297,7 @@ def _render_paper_dashboard(
                 if selected_mode == "scalp":
                     bar_txt = str(new_scalp or new_date).replace("T", " ")[:19]
                     closed_diff = max(0, new_closed - prev_closed)
-                    ai_lbl = "장세캐시(0ms)" if eff_scalp_ai_mode == "regime_cache" else "건별심사"
+                    ai_lbl = "Astra 최종 건별심사"
                     cand_cnt = int((hybrid_res or {}).get("candidates_found", 0))
                     st.session_state[feedback_key] = (
                         "success" if (new_count != prev_count or closed_diff > 0 or new_scalp != prev_scalp) else "info",
@@ -2515,13 +2541,9 @@ def _render_paper_dashboard(
             empty_hint = "우측 상단 '↻ 지금 업데이트'를 누르면 최신 시그널 조건을 즉시 스캔합니다."
             if supports_scalp_mode:
                 if rt_status.get("is_live"):
-                    empty_hint = f"1초 실시간 WebSocket 데몬이 거래대금 상위 {int(rt_status.get('watched_count') or 20)}개 코인의 1분봉·호가 돌파를 감시 중입니다."
+                    empty_hint = f"Astra가 최종 진입을 승인할 때만 매수합니다. 1초 WebSocket 데몬이 거래대금 상위 {int(rt_status.get('watched_count') or 20)}개 코인을 감시 중입니다."
                 else:
-                    reg_cur = rt_status.get("regime") or {}
-                    if reg_cur and not reg_cur.get("approved", True):
-                        empty_hint = f"현재 Gemini 장세 캐시가 {reg_cur.get('regime', 'RISK_OFF')}({reg_cur.get('reason', '')})로 신규 진입을 안전 보류 중입니다."
-                    else:
-                        empty_hint = "조건(1분봉 추세 + 실시간 호가 매수우위 + 스프레드 ≤0.25%) 충족 시 자동 진입합니다. '↻ 지금 업데이트'로 즉시 스캔할 수 있습니다."
+                    empty_hint = "후보 조건 충족 후 Gemini·로컬 분석을 Astra에 전달하고, Astra 최종 승인 시에만 진입합니다."
             st.markdown(
                 f'<div class="empty-state-card">'
                 f'  <div class="empty-state-title">현재 보유 중인 종목이 없습니다</div>'
@@ -2617,14 +2639,15 @@ def _render_paper_dashboard(
 
         ai_decisions = account.get("ai_decisions", [])
         if ai_decisions:
-            st.markdown('<div class="sub-label" style="margin-top:14px;">AI (AFML·Qlib ML / Gemini) 매수 심사 로그</div>', unsafe_allow_html=True)
+            st.markdown('<div class="sub-label" style="margin-top:14px;">Astra 최종 매수·매도 판정 로그</div>', unsafe_allow_html=True)
             ai_df = pd.DataFrame(
                 [
                     {
                         "일시": d.get("timestamp", "")[:19].replace("T", " "),
                         "종목": f"{d.get('name', '')} ({d.get('ticker', '')})",
-                        "판정": "✅ 승인" if d.get("approved") else "⛔ 거절",
-                        "AI 점수": d.get("score"),
+                        "주문": "매도" if d.get("action") == "SELL" else "매수",
+                        "Astra 최종판정": "✅ 승인" if d.get("approved") else "⛔ 보류",
+                        "Astra 점수": d.get("score"),
                         "사유": d.get("reason", ""),
                         "모델": d.get("model", ""),
                     }
@@ -2675,32 +2698,8 @@ def _render_paper_dashboard(
             if picked:
                 st.session_state[mode_state_key] = picked
             if supports_scalp_mode:
-                st.markdown('<div class="sub-label" style="margin-top:14px;">🧠 Gemini AI 필터 방식 (실시간 코인 봇)</div>', unsafe_allow_html=True)
-                ai_mode_options = {
-                    "regime_cache": "⚡ 1번: 장세 백그라운드 캐시 (15~30분 · 진입 지연 0ms · 추천)",
-                    "per_trade": "🎯 2번: 진입 직전 건별 최종 심사 (1~1.5초 후 매수)",
-                }
-                picked_ai = st.segmented_control(
-                    "Gemini AI 필터 방식",
-                    options=list(ai_mode_options.keys()),
-                    format_func=lambda k: ai_mode_options[k],
-                    default=eff_scalp_ai_mode,
-                    key=f"seg_scalp_ai_mode_{account_id}",
-                    label_visibility="collapsed",
-                )
-                if picked_ai and picked_ai != eff_scalp_ai_mode:
-                    if not _is_admin_unlocked(st):
-                        st.warning("🔒 관리자 PIN(APP_ADMIN_PIN) 잠금이 활성화되어 있습니다. 좌측 사이드바에서 PIN을 해제한 뒤 변경하세요.")
-                    else:
-                        try:
-                            set_scalp_ai_mode(picked_ai)
-                            st.session_state[feedback_key] = (
-                                "success",
-                                f"🧠 코인 봇 Gemini AI 필터 방식을 '{ai_mode_options[picked_ai]}'(으)로 전환했습니다. (실시간 데몬 즉시 반영)",
-                            )
-                            st.rerun()
-                        except Exception as exc:
-                            st.error(f"AI 필터 모드 저장 실패: {_sanitize_error_message(exc)}")
+                st.markdown('<div class="sub-label" style="margin-top:14px;">🧠 AI 주문 구조</div>', unsafe_allow_html=True)
+                st.info("Astra가 코인 진입과 재량 청산을 건별 최종 승인합니다. Gemini 장세·에이전트와 로컬 퀀트는 참고 근거로만 전달됩니다. 손절선 도달은 지연 방지를 위해 즉시 실행됩니다.")
 
                 reg_info = rt_status.get("regime") or {}
                 daemon_txt = (
@@ -2709,7 +2708,7 @@ def _render_paper_dashboard(
                     else "⏸️ 실시간 WebSocket 데몬 대기 중 (로컬 테스트: `python run_upbit_realtime_bot.py` · AWS 배포 시 `minho-upbit-scalper.service` 자동 실행)"
                 )
                 reg_txt = (
-                    f" · 최근 장세 캐시: **{reg_info.get('regime', '-')}** ({reg_info.get('score', '-')}점 · {reg_info.get('reason', '')})"
+                    f" · Gemini/로컬 장세 자문: **{reg_info.get('regime', '-')}** ({reg_info.get('score', '-')}점 · {reg_info.get('reason', '')})"
                     if reg_info
                     else ""
                 )
@@ -3425,17 +3424,40 @@ def _render_superchart_terminal(
                             disabled=not _is_admin_unlocked(st),
                         ):
                             order_sym = active["data"] if act_exch == "UPBIT" else active["code"]
-                            rec = execute_signal_order(
+                            chart_ai = evaluate_trade_candidate_sync(
                                 market=act_exch,
+                                action=ord_side,
                                 symbol=order_sym,
                                 name=active["name"],
-                                side=ord_side,
                                 price=float(result.close),
-                                quantity=float(ord_size) if not (act_exch == "UPBIT" and ord_side == "BUY") else 0.0,
-                                krw_amount=float(ord_size) if (act_exch == "UPBIT" and ord_side == "BUY") else None,
-                                source="CHART_SIGNAL",
-                                signal_reason=f"차트 {assessment['verdict']} ({assessment['buy_score']}점)",
+                                stop_price=float(result.dynamic_stop) if ord_side == "BUY" else None,
+                                target_price=float(result.dynamic_target) if ord_side == "BUY" else None,
+                                tv_score=int(assessment["buy_score"] if ord_side == "BUY" else assessment["sell_score"]),
+                                extra_context=f"차트 수동주문 심사 · {assessment['verdict']} · 매수 {assessment['buy_score']}점 / 매도 {assessment['sell_score']}점",
+                                force=True,
+                                deep_analysis=True,
+                                caller_source="CHART_MANUAL_ORDER",
                             )
+                            if chart_ai.approved and not chart_ai.skipped:
+                                rec = execute_signal_order(
+                                    market=act_exch,
+                                    symbol=order_sym,
+                                    name=active["name"],
+                                    side=ord_side,
+                                    price=float(result.close),
+                                    quantity=float(ord_size) if not (act_exch == "UPBIT" and ord_side == "BUY") else 0.0,
+                                    krw_amount=float(ord_size) if (act_exch == "UPBIT" and ord_side == "BUY") else None,
+                                    source="CHART_SIGNAL",
+                                    signal_reason=f"Astra 승인 {chart_ai.score}점 · {chart_ai.reason}",
+                                )
+                                rec["message"] = f"Astra 승인 {chart_ai.score}점 · {rec.get('message', '')}"
+                            else:
+                                rec = {
+                                    "symbol": order_sym,
+                                    "accepted": False,
+                                    "dry_run": not env_bool("LIVE_TRADING"),
+                                    "message": f"Astra 최종판정 보류 · {chart_ai.reason}",
+                                }
                             st.session_state["chart_last_order_rec"] = rec
                     last_ord = st.session_state.get("chart_last_order_rec")
                     if last_ord and last_ord.get("symbol") in {active["code"], active["code"].zfill(6), active["data"]}:
@@ -3631,8 +3653,6 @@ def _build_ml_importance_chart(importances: list[dict[str, Any]]) -> go.Figure:
 
 
 def _render_ai_center_tab(st: Any) -> None:
-    ai_enabled = env_bool("AI_ENABLED")
-    has_gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip())
     gemini_model = resolve_gemini_model()
     guard_cfg = RiskGuardConfig.from_environment()
     stock_broker_code = resolve_stock_broker()
@@ -3646,31 +3666,28 @@ def _render_ai_center_tab(st: Any) -> None:
 
     saved_reports = {m: load_saved_ml_report(m) for m in ("US", "KRX", "UPBIT")}
     trained_markets_cnt = sum(1 for r in saved_reports.values() if r is not None)
+    has_openai_key = bool(os.getenv("OPENAI_API_KEY", "").strip())
     lgbm_badge = "LIGHTGBM + MACRO 42F" if HAS_LIGHTGBM else "SKLEARN + MACRO 42F"
 
     st.markdown(
         f"""
         <div class="bot-banner" style="border-left: 3px solid #D4AF63;">
           <div class="bot-banner-top">
-            <span class="section-kicker" style="margin:0;">AFML PURGED-CV · QLIB {lgbm_badge} · {html.escape(gemini_model.upper())} MULTI-AGENT</span>
+            <span class="section-kicker" style="margin:0;">GPT ASTRA FINAL AUTHORITY · GEMINI ADVISOR · AFML PURGED-CV · QLIB {lgbm_badge}</span>
             <span class="pill-chip">VERIFIED QUANT STANDARDS · RISK GUARD ACTIVE</span>
           </div>
           <h3>검증된 퀀트 AI 학습 스튜디오 &amp; 브로커 API(업비트·{html.escape(stock_broker_short)}) 통합 센터</h3>
-          <p>검증된 오픈소스·기관 표준(Marcos López de Prado AFML, Microsoft Qlib LightGBM + 거시 42팩터, FreqAI, TradingAgents 3역할 합의)으로 시장별 ML 모델을 누수 없이 학습·검증하고 매매 심사에 실시간 결합합니다.</p>
+          <p>Astra가 봇의 매수와 재량 매도를 최종 결정합니다. Gemini 3역할 분석, AFML·Qlib ML, 로컬 퀀트는 근거와 신호를 제공합니다. 손절·주문 한도는 실행 안전 가드로 유지합니다.</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
     diag = st.columns(4, gap="small")
-    if ai_enabled and has_gemini_key:
-        ai_stat, ai_sub = "Gemini + ML 가동", f"{gemini_model} · ML {trained_markets_cnt}/3"
-    elif trained_markets_cnt > 0:
-        ai_stat, ai_sub = "학습 ML AI 가동", f"quant-ml-v3 ({len(ALL_MODEL_FEATURES)}F) · {trained_markets_cnt}/3"
-    elif has_gemini_key:
-        ai_stat, ai_sub = "Gemini 키 연결", gemini_model
+    if has_openai_key:
+        ai_stat, ai_sub = "GPT Astra 최종권한", f"Gemini {gemini_model} 자문 · ML {trained_markets_cnt}/3"
     else:
-        ai_stat, ai_sub = "자체 퀀트 AI 가동", "하단에서 시장별 ML 학습 실행 가능"
+        ai_stat, ai_sub = "GPT 키 미설정 · 주문 보류", f"자문 분석만 표시 · 학습 ML {trained_markets_cnt}/3"
 
     diag[0].metric("AI 매매 심사 엔진", ai_stat, ai_sub, delta_color="off", delta_arrow="off")
     diag[1].metric(
@@ -3693,6 +3710,90 @@ def _render_ai_center_tab(st: Any) -> None:
         f"주식 {guard_cfg.daily_max_orders}회 · 스캘핑 무제한",
         delta_color="off",
         delta_arrow="off",
+    )
+
+    gpt_quota = get_gpt_quota_status()
+    gpt_quota_pct = min(1.0, gpt_quota["daily_used"] / max(1, gpt_quota["daily_limit"]))
+    gpt_remaining_label = f"잔여 {gpt_quota['daily_remaining']}회 · 초기화 {gpt_quota['next_reset_kst']}"
+    gpt_call_text = (
+        f"{gpt_quota['daily_used']} / {gpt_quota['daily_limit']}회"
+        if has_openai_key else "키 미설정"
+    )
+    st.markdown(
+        f"""
+        <style>
+          .astra-console {{
+            position: relative; overflow: hidden; margin: 22px 0 24px; padding: 22px 24px 20px;
+            border: 1px solid rgba(212,175,99,.48); border-radius: 22px;
+            background: radial-gradient(ellipse at 12% 0%, rgba(212,175,99,.13), transparent 42%),
+                        linear-gradient(145deg, #151923 0%, #090c12 55%, #12151d 100%);
+            box-shadow: 0 24px 48px rgba(0,0,0,.40), inset 0 1px rgba(255,255,255,.07),
+                        inset 0 -1px rgba(212,175,99,.13);
+            transform: perspective(1400px) rotateX(.55deg); transform-style: preserve-3d;
+          }}
+          .astra-console::after {{ content:""; position:absolute; inset:auto 8% -28px; height:44px;
+            background:rgba(0,0,0,.46); filter:blur(24px); z-index:0; }}
+          .astra-console-head {{ position:relative; z-index:1; display:flex; justify-content:space-between;
+            align-items:center; gap:12px; margin-bottom:17px; }}
+          .astra-console-head strong {{ color:#f4d890; letter-spacing:.16em; font-size:11px; }}
+          .astra-console-head span {{ color:#97a2b4; font-size:12px; }}
+          .astra-flow {{ position:relative; z-index:1; display:grid; grid-template-columns:1fr 1.12fr .9fr;
+            align-items:stretch; gap:13px; }}
+          .astra-node {{ min-height:124px; padding:16px; border:1px solid rgba(160,174,197,.18);
+            border-radius:16px; background:linear-gradient(155deg,rgba(35,42,56,.96),rgba(14,18,26,.98));
+            box-shadow:0 12px 22px rgba(0,0,0,.28),inset 0 1px rgba(255,255,255,.06);
+            transition:transform .22s ease,border-color .22s ease,box-shadow .22s ease;
+            transform:translateZ(8px); }}
+          .astra-node:hover {{ transform:translateY(-4px) translateZ(14px); border-color:rgba(212,175,99,.58);
+            box-shadow:0 18px 28px rgba(0,0,0,.36),inset 0 1px rgba(255,255,255,.09); }}
+          .astra-node small {{ display:block; color:#8e9ab0; font-size:10px; letter-spacing:.13em; margin-bottom:9px; }}
+          .astra-node b {{ display:block; color:#f5f6f9; font-size:17px; margin-bottom:7px; }}
+          .astra-node p {{ color:#aab3c1; margin:0; font-size:12px; line-height:1.55; }}
+          .astra-node.advisors {{ border-top:2px solid #66738b; }}
+          .astra-node.core {{ border-color:rgba(212,175,99,.66);
+            background:radial-gradient(ellipse at 50% 0%,rgba(212,175,99,.18),transparent 55%),
+                       linear-gradient(155deg,#25251f,#12151b 68%);
+            box-shadow:0 18px 30px rgba(0,0,0,.34),0 0 28px rgba(212,175,99,.08),inset 0 1px rgba(255,255,255,.1);
+            text-align:center; }}
+          .astra-node.core b {{ color:#f3d58d; font-size:23px; letter-spacing:.04em; }}
+          .astra-node.route {{ border-top:2px solid #38c9a5; }}
+          .astra-pills {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }}
+          .astra-pills i {{ padding:4px 8px; border:1px solid rgba(173,185,204,.18); border-radius:999px;
+            color:#c2cad5; font-size:10px; font-style:normal; }}
+          .astra-quota {{ position:relative; z-index:1; display:flex; align-items:center; gap:17px;
+            margin-top:15px; padding:12px 15px; border:1px solid rgba(160,174,197,.13); border-radius:13px;
+            background:rgba(7,10,15,.54); }}
+          .astra-quota-main {{ min-width:154px; }} .astra-quota-main small {{ display:block; color:#8995a8;
+            font-size:9px; letter-spacing:.13em; }} .astra-quota-main b {{ display:block; color:#f3d58d; font-size:18px; margin-top:3px; }}
+          .astra-quota-track {{ flex:1; height:7px; overflow:hidden; border-radius:99px; background:#252b36;
+            box-shadow:inset 0 1px 3px rgba(0,0,0,.7); }}
+          .astra-quota-track span {{ display:block; height:100%; border-radius:inherit;
+            background:linear-gradient(90deg,#ac8844,#efd17c); box-shadow:0 0 14px rgba(239,209,124,.35); }}
+          .astra-quota-note {{ color:#929daf; font-size:11px; white-space:nowrap; }}
+          @media(max-width:760px) {{ .astra-console {{ padding:17px 14px; transform:none; }}
+            .astra-flow {{ grid-template-columns:1fr; }} .astra-node {{ min-height:unset; }}
+            .astra-quota {{ align-items:flex-start; flex-direction:column; gap:9px; }}
+            .astra-quota-track {{ width:100%; flex:none; }} .astra-quota-note {{ white-space:normal; }} }}
+        </style>
+        <section class="astra-console" aria-label="GPT Astra decision flow">
+          <div class="astra-console-head"><strong>ASTRA CONTROL DECK · FINAL ORDER AUTHORITY</strong>
+            <span>한 개의 최종 판정 경로 · 주문 안전 가드 적용</span></div>
+          <div class="astra-flow">
+            <div class="astra-node advisors"><small>ADVISOR INPUTS · 보조 분석</small><b>시장 근거를 모읍니다</b>
+              <p>다른 분석기는 후보와 위험 근거를 전달하고, 주문 승인 권한은 갖지 않습니다.</p>
+              <div class="astra-pills"><i>Gemini</i><i>로컬 퀀트 · ML</i><i>가격 · 리스크</i></div></div>
+            <div class="astra-node core"><small>GPT ASTRA · FINAL AUTHORITY</small><b>승인 / 보류 결정</b>
+              <p>진입과 재량 청산을 개별 심사합니다. 승인 조건에 못 미치면 보류합니다.</p></div>
+            <div class="astra-node route"><small>EXECUTION GATE · 주문 전달</small><b>{'DRY RUN' if not guard_cfg.live_trading else 'LIVE SWITCH ON'}</b>
+              <p>{'실주문 OFF · 승인 신호도 모의 경로만 통과' if not guard_cfg.live_trading else '실주문 스위치 ON · 계좌 및 리스크 가드 확인 후 전달'}</p></div>
+          </div>
+          <div class="astra-quota"><div class="astra-quota-main"><small>GPT API CALLS TODAY</small><b>{html.escape(gpt_call_text)}</b></div>
+            <div class="astra-quota-track"><span style="width:{gpt_quota_pct * 100:.1f}%"></span></div>
+            <div class="astra-quota-note">{html.escape(gpt_remaining_label)} · 분당 {gpt_quota['rpm_used']}/{gpt_quota['rpm_limit']}회</div>
+          </div>
+        </section>
+        """,
+        unsafe_allow_html=True,
     )
 
     # Gemini Daily/RPM Quota Monitor
@@ -3954,11 +4055,7 @@ def _render_ai_center_tab(st: Any) -> None:
         with p3:
             sim_target = st.number_input("목표가", min_value=0.0, step=1.0, key="ai_sim_target")
 
-        sim_deep = st.checkbox(
-            f"🧠 심층 프로 합의 모드 ({DEEP_GEMINI_MODEL} · 기본값: {gemini_model})",
-            value=False,
-            key="ai_sim_deep_mode",
-        )
+        st.info("GPT Astra가 최종 매수·매도 판단을 내립니다. Gemini 3역할 분석과 로컬 퀀트·ML은 자문 근거로만 사용합니다.")
 
         if st.button("🧠 AI 구조화 심사 실행", type="primary", width="stretch", key="run_ai_sim"):
             raw_sym = sim_symbol.strip()
@@ -3973,7 +4070,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     mkt_code = "US"
             display_name = resolved["name"] if resolved else raw_sym
             code_val = resolved["code"] if resolved else raw_sym
-            with st.spinner(f"{display_name} 학습 ML + TradingAgents 3역할 합의 심사 중..."):
+            with st.spinner(f"{display_name} Gemini·퀀트 자문을 모아 GPT Astra가 최종 주문 판단 중..."):
                 live_df = None
                 if resolved is not None:
                     try:
@@ -3992,7 +4089,7 @@ def _render_ai_center_tab(st: Any) -> None:
                     ohlcv=live_df,
                     allow_local_fallback=True,
                     budget=float(sim_budget) if sim_budget > 0 else None,
-                    deep_analysis=bool(sim_deep),
+                    deep_analysis=True,
                     caller_source="UI",
                 )
             st.session_state["ai_last_decision"] = decision
@@ -4006,7 +4103,8 @@ def _render_ai_center_tab(st: Any) -> None:
             det = last_dec.details or {}
             if det:
                 am1, am2, am3, am4 = st.columns(4, gap="small")
-                am1.metric("AI 종합 점수", f"{det.get('score', last_dec.score)} / 100", det.get("decision", ""), delta_color="off", delta_arrow="off")
+                am1.metric("Astra 최종 점수", f"{det.get('score', last_dec.score)} / 100", det.get("decision", ""), delta_color="off", delta_arrow="off")
+                st.caption(str(det.get("final_authority") or "최종 권한: GPT Astra"))
                 ml_wp = det.get("ml_win_prob_pct")
                 ml_di = det.get("freqai_di")
                 am2.metric(
@@ -4093,8 +4191,8 @@ def _render_ai_center_tab(st: Any) -> None:
                             )
                 with st.expander("📋 구조화 JSON 응답 보기", expanded=False):
                     st.json({k: v for k, v in det.items() if k not in {"checklist", "minervini_sepa", "ml_top_drivers"}})
-            if not has_gemini_key:
-                st.caption("💡 현재 검증된 AFML·Qlib 학습 ML + 퀀트 기준으로 즉시 심사되었습니다. `.env`에 `GEMINI_API_KEY` 추가 시 Gemini LLM 2차 심사까지 자동 결합됩니다.")
+            if not has_openai_key:
+                st.caption("🧠 GPT Astra가 최종 판정하고, AFML·Qlib ML·퀀트와 Gemini 3역할 의견을 보조 근거로 사용합니다. GPT 사용 불가 시 신규 주문은 승인하지 않습니다.")
 
     with broker_col:
         exec_status = get_execution_status()
@@ -4126,10 +4224,10 @@ def _render_ai_center_tab(st: Any) -> None:
                     st.rerun()
 
         readiness_rows = [
-            {"항목": "① 3개 봇 매수·시그널 매도 브로커 직결", "상태": "✅ 완료", "내용": f"한국({stock_broker_short}) · 미국({stock_broker_short}) · 코인(업비트) + 중복주문 방지 원장"},
-            {"항목": "② AI 매수 심사 필터 (AFML·Qlib ML)", "상태": "✅ 활성" if ai_enabled else "⚠️ 비활성", "내용": "AI_ENABLED=true 시 학습 ML + OOS 가드 자동 심사"},
-            {"항목": f"③ 업비트 / {stock_broker_short} API 키 연결", "상태": "✅ 연결" if (exec_status["upbit_configured"] or exec_status["stock_broker_configured"]) else "⬜ 키 미입력", "내용": "로컬 .env에 키 입력 후 sync_env_to_aws.ps1 실행"},
-            {"항목": "④ 실계좌 자동주문 스위치 (LIVE_TRADING)", "상태": "🟢 LIVE ON" if exec_status["live_trading"] else "🔒 DRY RUN", "내용": f"1회 한도 ₩{exec_status['max_order_krw']:,.0f} / ${exec_status['max_order_usd']:,.0f}"},
+            {"항목": "봇 주문 최종결정", "상태": "GPT Astra" if has_openai_key else "키 미설정 · 신규주문 보류", "내용": "Gemini·로컬 ML은 자문만 제공 · GPT 호출 실패 시 매수·재량매도 보류"},
+            {"항목": "키움 API", "상태": "✅ 연결 설정됨" if exec_status["kiwoom_configured"] else "⬜ 키 미입력", "내용": "모의계좌" if exec_status.get("kiwoom_is_paper") else "실계좌 자격 설정 여부 확인 필요"},
+            {"항목": "Upbit API", "상태": "✅ 연결 설정됨" if exec_status["upbit_configured"] else "⬜ 키 미입력", "내용": "주문 권한은 DRY RUN/LIVE 설정과 주문 가드가 통제"},
+            {"항목": "실계좌 자동주문 스위치 (LIVE_TRADING)", "상태": "🟢 LIVE ON" if exec_status["live_trading"] else "🔒 DRY RUN", "내용": f"1회 한도 ₩{exec_status['max_order_krw']:,.0f} / ${exec_status['max_order_usd']:,.0f}"},
         ]
         st.dataframe(pd.DataFrame(readiness_rows), width="stretch", hide_index=True)
 
@@ -6575,7 +6673,6 @@ def _render_streamlit_app() -> None:
 
     top_exec_st = get_execution_status()
     top_rt_st = load_realtime_status()
-    top_ai_mode = get_effective_scalp_ai_mode()
     if top_exec_st["kill_switch"]:
         safety_nav_pill = '<span class="sess-pill" style="color:#FB7185;border-color:rgba(244,63,94,0.45);"><span class="sess-dot-off" style="background:#F43F5E;"></span>킬스위치 ON</span>'
     elif top_exec_st["live_trading"]:
@@ -6674,7 +6771,7 @@ def _render_streamlit_app() -> None:
             f"</div>"
         )
 
-    coin_ai_short = "장세캐시 0ms" if top_ai_mode == "regime_cache" else "건별심사"
+    coin_ai_short = "Astra 최종심사"
     coin_card_tag = (
         f"@UPBIT · 1초 WS LIVE · {coin_ai_short}"
         if top_rt_st.get("is_live")
@@ -6765,7 +6862,8 @@ def _render_streamlit_app() -> None:
             else:
                 mode_label, mode_detail = "실주문 허용 스위치 ON", "계좌·브로커 설정에 따라 주문"
             gpt_api_configured = bool(os.getenv("OPENAI_API_KEY", "").strip())
-            gpt_shadow_on = env_bool("GPT_SHADOW_COMPARE") and gpt_api_configured
+            gpt_model_now = os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")
+            gpt_quota_now = get_gpt_quota_status()
             mode_cols = st.columns(4)
             mode_cols[0].metric("전역 주문 상태", mode_label, mode_detail)
             broker_name = exec_now.get("stock_broker", "미설정")
@@ -6773,12 +6871,14 @@ def _render_streamlit_app() -> None:
             broker_paper = bool(exec_now.get("stock_broker_is_paper"))
             mode_cols[1].metric("주식 브로커", f"{broker_name} · {'연결 설정됨' if broker_ok else '키 미설정'}", "모의계좌" if broker_paper else "실계좌 자격 설정")
             mode_cols[2].metric("Upbit", "연결 설정됨" if exec_now.get("upbit_configured") else "키 미설정", "초단타 전략 · 별도 성과 추적")
-            mode_cols[3].metric("GPT Astra", "그림자 비교 ON" if gpt_shadow_on else ("키 확인" if gpt_api_configured else "키 미설정"), f"일 최대 {int(os.getenv('GPT_SHADOW_DAILY_LIMIT', '15') or 15)}회 · 주문 권한 없음")
+            mode_cols[3].metric(
+                "GPT Astra · 오늘 API 사용",
+                f"{gpt_quota_now['daily_used']}/{gpt_quota_now['daily_limit']}회" if gpt_api_configured else "키 미설정",
+                f"잔여 {gpt_quota_now['daily_remaining']}회 · {gpt_model_now}",
+            )
 
-            st.markdown("### 🤖 Gemini · GPT 후보 판정 비교")
-            gemini_model_now = resolve_gemini_model()
+            st.markdown("### 🧠 GPT Astra 주문 결정 기록")
             bot_sources = [("🇰🇷 한국주식", load_account), ("🇺🇸 미국주식", load_us_account), ("🪙 코인", load_upbit_account)]
-            comparison_rows: list[dict[str, Any]] = []
             recent_rows: list[dict[str, Any]] = []
             feedback_accounts: list[tuple[str, dict[str, Any]]] = []
             for bot_label, account_loader in bot_sources:
@@ -6789,42 +6889,30 @@ def _render_streamlit_app() -> None:
                 except Exception as exc:
                     LOGGER.warning("AI 비교 데이터 로드 실패(%s): %s", bot_label, exc)
                     decisions = []
-                valid = [d for d in decisions if isinstance(d.get("gpt_shadow"), dict) and d["gpt_shadow"].get("status") == "ok"]
-                agree = sum(bool(d.get("approved")) == bool(d["gpt_shadow"].get("approved")) for d in valid)
-                comparison_rows.append({"봇": bot_label, "Gemini 기준": gemini_model_now, "GPT 모델": os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra"), "GPT 판정 누적": f"{len(valid)}건", "판정 일치": f"{agree}/{len(valid)}건" if valid else "—", "승률 비교": "결과 표본 누적 중"})
-                for decision in decisions[-20:]:
-                    gpt = decision.get("gpt_shadow")
-                    if not isinstance(gpt, dict):
-                        continue
-                    recent_rows.append({"시각": decision.get("timestamp", ""), "봇": bot_label, "종목": decision.get("name") or decision.get("ticker") or decision.get("symbol", ""), "Gemini": "승인" if decision.get("approved") else "거절", "GPT": ("승인" if gpt.get("approved") else "거절") if gpt.get("status") == "ok" else str(gpt.get("status", "대기")), "GPT 점수": gpt.get("score", "—"), "GPT 사유": gpt.get("reason", "")})
-            st.dataframe(pd.DataFrame(comparison_rows), hide_index=True, width="stretch")
-            realized_feedback = summarize_gpt_shadow_outcomes(feedback_accounts)
-            if realized_feedback:
-                st.markdown("#### GPT 판정별 실현 성과")
-                st.dataframe(pd.DataFrame(realized_feedback), hide_index=True, width="stretch")
-                st.caption("Gemini가 진입을 허용해 청산까지 끝난 공통 표본만 집계합니다. GPT 거절 후보의 가상 성과는 포함하지 않습니다.")
-            else:
-                st.caption("Astra 판정이 저장된 포지션이 청산되면 실제 결과를 연결해 이 표에 누적합니다.")
-            threshold_rows = []
-            for market_code, market_label in (("🇰🇷 한국주식", "한국주식"), ("🇺🇸 미국주식", "미국주식"), ("🪙 코인", "코인 초단타")):
-                suggestion = suggest_gpt_score_threshold(feedback_accounts, market=market_code)
-                if suggestion is None:
-                    continue
-                threshold_rows.append({
-                    "시장": market_label,
-                    "후보 GPT 점수 기준": suggestion.get("threshold", "—"),
-                    "검증 상태": "검증 구간 개선" if suggestion.get("status") == "validated_candidate" else ("검증 구간 개선 없음" if suggestion.get("status") == "no_improvement" else "검증 표본 부족"),
-                    "전체 표본": suggestion.get("samples", 0),
-                    "검증 기대수익 개선": f"{suggestion.get('validation_lift_pct_points', 0):+.2f}%p" if suggestion.get("status") != "insufficient_validation" else "—",
-                })
-            if threshold_rows:
-                st.markdown("#### 데이터 기반 Astra 점수 기준 후보")
-                st.dataframe(pd.DataFrame(threshold_rows), hide_index=True, width="stretch")
-                st.caption("시간 순서 70/30 분리 검증에서 40건 이상일 때만 계산합니다. 기준은 제안만 하며, 실전 주문 규칙에는 자동 반영하지 않습니다.")
+                for decision in decisions[-50:]:
+                    advisory = decision.get("gemini_advisory") or {}
+                    recent_rows.append({
+                        "시각": decision.get("timestamp", ""), "봇": bot_label,
+                        "주문": "매도" if decision.get("action") == "SELL" else "매수",
+                        "종목": decision.get("name") or decision.get("ticker") or decision.get("symbol", ""),
+                        "Astra 최종판정": "승인" if decision.get("approved") else "보류",
+                        "Astra 점수": decision.get("score", "—"),
+                        "Gemini 자문": ("승인" if advisory.get("approved") else "보류") if advisory.get("status") == "ok" else str(advisory.get("status", "기록 없음")),
+                        "최종 모델": decision.get("model", ""),
+                        "Astra 근거": decision.get("reason", ""),
+                    })
             if recent_rows:
                 st.dataframe(pd.DataFrame(recent_rows).sort_values("시각", ascending=False), hide_index=True, width="stretch")
-            st.caption("후보 승인 일치율은 수익률이 아닙니다. 거래 청산 결과·수수료·슬리피지를 모아야 모델별 승률과 손익을 비교할 수 있습니다.")
-            st.info("GPT는 동일 후보를 독립 심사해 기록합니다. Gemini 승인 결과와 실제 주문 흐름은 그대로 유지되며, 이 화면에서 실전 승률을 추정하지 않습니다.")
+            else:
+                st.caption("GPT Astra 최종 판정 기록이 아직 없습니다.")
+            realized_feedback = summarize_gpt_shadow_outcomes(feedback_accounts)
+            if realized_feedback:
+                st.markdown("#### Astra 승인 포지션 실현 성과")
+                st.dataframe(pd.DataFrame(realized_feedback), hide_index=True, width="stretch")
+                st.caption("Astra가 승인해 실제 모의 진입하고 청산까지 완료된 포지션을 집계합니다.")
+            else:
+                st.caption("Astra 승인 포지션의 청산 결과가 누적되면 승률·순수익률·손익비가 여기에 표시됩니다.")
+            st.info("Astra가 모든 봇의 신규 매수와 재량 매도를 결정합니다. Gemini·로컬 퀀트는 근거를 제공합니다. GPT 키·호출 한도 문제 시 신규 주문은 보류되고, 손절선은 즉시 실행됩니다.")
 
     with superchart_tab:
         if superchart_tab.open:
@@ -6991,7 +7079,7 @@ def _render_streamlit_app() -> None:
                 st,
                 account_id="upbit",
                 title="🪙 코인 봇",
-                subtitle="업비트 거래대금 상위 20종목 · 하이브리드 실시간 초단타 (1초 WebSocket 청산 · 1분봉+호가·체결강도 진입 · Gemini 장세캐시/건별심사 전환)",
+                subtitle="업비트 거래대금 상위 20종목 · 하이브리드 실시간 초단타 (Astra 매수·재량매도 최종결정 · Gemini/퀀트 자문 · 1초 손절)",
                 accent_color="#00C48C",
                 start_date_label="2026.01.01",
                 chart_exchange="UPBIT",

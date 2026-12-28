@@ -1,4 +1,4 @@
-"""Realized-outcome summaries for shadow AI decisions.
+"""Realized-outcome summaries for GPT Astra decisions.
 
 These summaries are evidence for later policy calibration. They do not change
 orders or GPT prompts automatically.
@@ -11,25 +11,25 @@ from typing import Any
 
 
 def summarize_gpt_shadow_outcomes(accounts: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Group completed Gemini-entered trades by the GPT shadow verdict at entry."""
+    """Group completed trades by Astra's saved entry verdict (legacy field name retained)."""
     grouped: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
         lambda: {"pnl": 0.0, "notional": 0.0, "gpt_score": None, "gpt_approved": False, "chunks": 0}
     )
     for market, account in accounts:
         for trade in account.get("closed_trades", account.get("trades", [])) or []:
-            shadow = trade.get("gpt_shadow")
-            if not isinstance(shadow, dict) or shadow.get("status") != "ok":
+            astra = trade.get("astra_decision") or trade.get("gpt_shadow")
+            if not isinstance(astra, dict) or astra.get("status") != "ok":
                 continue
             key = (
                 market,
                 str(trade.get("learning_id") or f"{trade.get('ticker')}:{trade.get('buy_date')}:{trade.get('buy_price')}"),
-                "승인" if shadow.get("approved") else "거절",
+                "승인" if astra.get("approved") else "거절",
             )
             row = grouped[key]
             row["pnl"] += float(trade.get("realized_pnl") or 0.0)
             row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
-            row["gpt_score"] = shadow.get("score")
-            row["gpt_approved"] = bool(shadow.get("approved"))
+            row["gpt_score"] = astra.get("score")
+            row["gpt_approved"] = bool(astra.get("approved"))
             row["chunks"] += 1
 
     buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -67,11 +67,11 @@ def suggest_gpt_score_threshold(
         if bot_market != market:
             continue
         for trade in account.get("closed_trades", account.get("trades", [])) or []:
-            shadow = trade.get("gpt_shadow")
-            if not isinstance(shadow, dict) or shadow.get("status") != "ok" or shadow.get("score") is None:
+            astra = trade.get("astra_decision") or trade.get("gpt_shadow")
+            if not isinstance(astra, dict) or astra.get("status") != "ok" or astra.get("score") is None:
                 continue
             key = str(trade.get("learning_id") or f"{trade.get('ticker')}:{trade.get('buy_date')}:{trade.get('buy_price')}")
-            row = grouped.setdefault(key, {"pnl": 0.0, "notional": 0.0, "score": int(shadow["score"]), "date": str(trade.get("sell_date", ""))})
+            row = grouped.setdefault(key, {"pnl": 0.0, "notional": 0.0, "score": int(astra["score"]), "date": str(trade.get("sell_date", ""))})
             row["pnl"] += float(trade.get("realized_pnl") or 0.0)
             row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
     samples = [r for r in grouped.values() if r["notional"] > 0]

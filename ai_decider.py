@@ -1,4 +1,4 @@
-"""Gemini AI trade approval filter and structured pre-buy scorer."""
+"""GPT Astra primary trade authority with Gemini and local-quant advisory analysis."""
 
 from __future__ import annotations
 
@@ -393,7 +393,11 @@ async def _evaluate_openai_shadow(
             str(Path(__file__).resolve().parent / "data" / "gpt_shadow_quota_ledger.json"),
         )
     )
-    fingerprint = hashlib.sha256(f"{model}|{prompt}".encode("utf-8")).hexdigest()[:24]
+    instruction_text = instructions_override or (
+        "Review this exact trade candidate independently. Do not copy another model's decision. "
+        "Use conservative risk criteria. Return only the requested JSON."
+    )
+    fingerprint = hashlib.sha256(f"{model}|{instruction_text}|{prompt}".encode("utf-8")).hexdigest()[:24]
     cached = _quota_lookup_cache(ledger_path, fingerprint, cache_ttl)
     if cached is not None and not deep_analysis:
         return {**cached, "cached": True}
@@ -430,10 +434,7 @@ async def _evaluate_openai_shadow(
                 headers={"Authorization": f"Bearer {api_key}"},
                 json={
                     "model": model,
-                    "instructions": instructions_override or (
-                        "Review this exact trade candidate independently. Do not copy another model's decision. "
-                        "Use conservative risk criteria. Return only the requested JSON."
-                    ),
+                    "instructions": instruction_text,
                     "input": prompt,
                     "reasoning": {"effort": "low"},
                     "max_output_tokens": 180,
@@ -450,7 +451,15 @@ async def _evaluate_openai_shadow(
         if response.status_code >= 400:
             LOGGER.warning("GPT shadow call failed: HTTP %s", response.status_code)
             return {"status": "error", "model": model, "reason": f"OpenAI HTTP {response.status_code}"}
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError:
+            LOGGER.warning("GPT response body was not valid JSON (HTTP %s)", response.status_code)
+            return {
+                "status": "error",
+                "model": model,
+                "reason": f"OpenAI 응답 형식 오류(HTTP {response.status_code})",
+            }
         raw_text = str(payload.get("output_text", "") or "").strip()
         if not raw_text:
             chunks: list[str] = []
@@ -485,6 +494,90 @@ async def _evaluate_openai_shadow(
         return {"status": "error", "model": model, "reason": f"GPT 호출 실패({type(exc).__name__})"}
 
 
+async def _evaluate_gpt_primary_trade(
+    *,
+    market: str,
+    action: str,
+    symbol: str,
+    name: str,
+    price: float,
+    stop_price: float | None,
+    target_price: float | None,
+    tv_score: int | None,
+    min_score: int,
+    caller_source: str,
+    quant_decision: AIDecision | None,
+    extra_context: str,
+    gemini_advisory: dict[str, Any] | None = None,
+) -> AIDecision:
+    """Astra owns the final order decision; Gemini and local quant only contribute evidence."""
+    quant_details = dict((quant_decision.details or {}) if quant_decision else {})
+    advisory = {
+        "gemini": gemini_advisory or {"status": "unavailable", "note": "Gemini 의견 없음"},
+        "local_quant": {
+            "score": quant_decision.score if quant_decision else None,
+            "reason": quant_decision.reason if quant_decision else "퀀트 의견 없음",
+            "details": quant_details,
+        },
+    }
+    prompt = (
+        "Make the final decision for this simulated trading bot order. "
+        "For BUY, APPROVE authorizes entry. For SELL, APPROVE authorizes discretionary exit. "
+        "REJECT means do not place that order. Gemini and local quant are advisers; you have final authority. "
+        "Use supplied evidence only, distinguish facts from estimates, and name concrete risks in concise Korean. "
+        f"Market={market}; action={action.upper()}; symbol={symbol}; name={name}; price={price}; "
+        f"stop={stop_price}; target={target_price}; technical_score={tv_score}; "
+        f"extra_context={extra_context or 'none'}\nAdvisory evidence: "
+        f"{json.dumps(advisory, ensure_ascii=False, default=str)[:14000]}"
+    )
+    result = await _evaluate_openai_shadow(
+        prompt,
+        caller_source=f"{caller_source}_ASTRA_PRIMARY",
+        enabled_override=True,
+        instructions_override=(
+            "You are GPT Astra, the final authority for every bot order. Gemini and local models only provide advice. "
+            "Approve BUY only when setup quality and risk are acceptable. Approve SELL when the provided exit signal is valid. "
+            "Do not invent facts or blindly follow adviser votes. Return a Korean reason and the required JSON only."
+        ),
+    )
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        fail_reason = str((result or {}).get("reason") or "GPT Astra 응답 없음")
+        details = quant_details
+        details.update({
+            "gpt_primary": result or {"status": "unavailable"},
+            "final_authority": "GPT Astra · 응답 실패로 주문 보류",
+            "decision": "REJECT",
+            "score": 0,
+            "gemini_advisory": gemini_advisory,
+        })
+        return AIDecision(False, 0, f"Astra 최종심사 실패 · 주문 보류: {fail_reason}", str((result or {}).get("model") or os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")), False, details)
+
+    score = int(result.get("score", 0))
+    approved = bool(result.get("approved")) and score >= min_score
+    reason = str(result.get("reason") or "Astra 최종 판단")
+    if bool(result.get("approved")) and not approved:
+        reason = f"Astra 점수 미달({score}<{min_score}) · {reason}"
+    details = quant_details
+    details.update({
+        "gpt_primary": result,
+        "gpt_shadow": result,
+        "gemini_advisory": gemini_advisory,
+        "final_authority": "GPT Astra · Gemini/로컬 퀀트는 자문",
+        "decision": "APPROVE" if approved else "REJECT",
+        "score": score,
+        "summary": reason,
+        "action": action.upper(),
+    })
+    return AIDecision(
+        approved=approved,
+        score=score,
+        reason=reason,
+        model=str(result.get("model") or os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")),
+        skipped=False,
+        details=details,
+    )
+
+
 async def evaluate_gpt_swing_screener_candidate(
     *, market: str, ticker: str, name: str, metrics: dict[str, Any], holding_days: int = 3,
     primary: bool = False,
@@ -506,7 +599,9 @@ async def evaluate_gpt_swing_screener_candidate(
         instructions_override=(
             "You are GPT Astra, the primary final judge for a stock swing screener. "
             "Independently assess trend quality, liquidity, setup, and risk/reward from supplied data. "
-            "Do not invent missing data. Reject if uncertain or risk is poor. Return only the required JSON."
+            "Score is setup quality from 0 to 100, not win probability. Use a consistent decision rule: APPROVE when score is 65 or higher and there is no explicit hard blocker (poor risk/reward, severe overextension, illiquidity, or contradictory evidence); otherwise REJECT. "
+            "If score is 65 or higher but you reject, name the concrete hard blocker. Do not invent missing data; treat unavailable facts as unknown. "
+            "Write the reason in concise Korean. Return only the required JSON."
             if primary else None
         ),
     )
@@ -557,6 +652,35 @@ def get_gemini_quota_status(ledger_path: str | Path | None = None) -> dict[str, 
         "next_reset_kst": next_reset_kst,
         "cooldown_sec": cooldown_sec,
         "rate_limit_reason": str(data.get("rate_limit_reason") or "") if cooldown_sec > 0 else "",
+        "daily_by_source": dict(data.get("daily_by_source") or {}),
+        "daily_by_model": dict(data.get("daily_by_model") or {}),
+    }
+
+
+def get_gpt_quota_status(ledger_path: str | Path | None = None) -> dict[str, Any]:
+    """Return GPT Astra daily call usage without exposing API credentials."""
+    daily_limit = _env_int("GPT_SHADOW_DAILY_LIMIT", 15, minimum=1)
+    rpm_limit = _env_int("GPT_SHADOW_RPM_LIMIT", 6, minimum=1)
+    path = Path(ledger_path) if ledger_path is not None else Path(
+        os.getenv(
+            "GPT_SHADOW_LEDGER_PATH",
+            str(Path(__file__).resolve().parent / "data" / "gpt_shadow_quota_ledger.json"),
+        )
+    )
+    pt_date, next_reset_kst, _ = _pt_today_and_next_reset()
+    now = time.time()
+    with _quota_lock(path):
+        data = _load_quota_ledger_unlocked(path, pt_date)
+    daily_used = int(data.get("daily_calls", 0))
+    recent = [float(ts) for ts in (data.get("recent_timestamps") or []) if (now - float(ts)) < 60.0]
+    return {
+        "daily_used": daily_used,
+        "daily_limit": daily_limit,
+        "daily_remaining": max(0, daily_limit - daily_used),
+        "rpm_used": len(recent),
+        "rpm_limit": rpm_limit,
+        "cache_hits_today": int(data.get("cache_hits_today", 0)),
+        "next_reset_kst": next_reset_kst,
         "daily_by_source": dict(data.get("daily_by_source") or {}),
         "daily_by_model": dict(data.get("daily_by_model") or {}),
     }
@@ -1127,13 +1251,13 @@ async def evaluate_trade_candidate(
     allow_local_fallback: bool = False,
     budget: float | None = None,
     model_dir: Any | None = None,
-    deep_analysis: bool = False,
+    deep_analysis: bool = True,
     caller_source: str = "BOT",
     quota_ledger_path: str | Path | None = None,
 ) -> AIDecision:
-    """Ask Gemini (with Free-Tier Daily/RPM Quota Guard, 30m Cache & TradingAgents 3-role consensus) or Quant-ML."""
+    """Run Gemini/local analysis as advice and let GPT Astra make the final bot-order decision."""
     model = resolve_gemini_model(deep_analysis=deep_analysis)
-    if not force and not is_ai_enabled():
+    if not force and not deep_analysis and not is_ai_enabled():
         return AIDecision(
             approved=True,
             score=None,
@@ -1161,6 +1285,13 @@ async def evaluate_trade_candidate(
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
+        if deep_analysis:
+            return await _evaluate_gpt_primary_trade(
+                market=market, action=action, symbol=symbol, name=name, price=price,
+                stop_price=stop_price, target_price=target_price, tv_score=tv_score,
+                min_score=min_score, caller_source=caller_source,
+                quant_decision=quant_decision, extra_context=f"{extra_context}; GEMINI_API_KEY 미설정 (Gemini 의견 없음)",
+            )
         if quant_decision is not None:
             return quant_decision
         return AIDecision(
@@ -1175,7 +1306,7 @@ async def evaluate_trade_candidate(
     q_path = _resolve_quota_ledger_path(quota_ledger_path)
 
     # 1. Free-tier quota saver: never spend an API call on structurally invalid stop/target setups
-    if quant_decision is not None and quant_decision.details:
+    if not deep_analysis and quant_decision is not None and quant_decision.details:
         d_pre = quant_decision.details
         pre_rr = d_pre.get("rr_ratio")
         if (quant_decision.score is not None and quant_decision.score <= 25) or (
@@ -1235,6 +1366,15 @@ async def evaluate_trade_candidate(
     )
     if not allowed:
         LOGGER.info("Gemini 무료 한도 가드 발동(%s/%s): %s", caller_source, symbol, block_reason)
+        if deep_analysis:
+            return await _evaluate_gpt_primary_trade(
+                market=market, action=action, symbol=symbol, name=name, price=price,
+                stop_price=stop_price, target_price=target_price, tv_score=tv_score,
+                min_score=min_score, caller_source=caller_source,
+                quant_decision=quant_decision,
+                extra_context=f"{extra_context}; Gemini 자문 제한: {block_reason}",
+                gemini_advisory={"status": "limit", "reason": block_reason},
+            )
         if allow_local_fallback and quant_decision is not None:
             fb_details = dict(quant_decision.details or {})
             fb_details["quota_note"] = block_reason
@@ -1340,10 +1480,26 @@ async def evaluate_trade_candidate(
                 break
 
         if response is None:
+            if deep_analysis:
+                return await _evaluate_gpt_primary_trade(
+                    market=market, action=action, symbol=symbol, name=name, price=price,
+                    stop_price=stop_price, target_price=target_price, tv_score=tv_score,
+                    min_score=min_score, caller_source=caller_source,
+                    quant_decision=quant_decision, extra_context=f"{extra_context}; Gemini 응답 없음",
+                    gemini_advisory={"status": "error", "reason": "Gemini 응답 없음"},
+                )
             return AIDecision(False, 0, "Gemini 응답 없음", used_model)
         response.raise_for_status()
         candidates = response.json().get("candidates", [])
         if not candidates:
+            if deep_analysis:
+                return await _evaluate_gpt_primary_trade(
+                    market=market, action=action, symbol=symbol, name=name, price=price,
+                    stop_price=stop_price, target_price=target_price, tv_score=tv_score,
+                    min_score=min_score, caller_source=caller_source,
+                    quant_decision=quant_decision, extra_context=f"{extra_context}; Gemini 판단 없음",
+                    gemini_advisory={"status": "empty", "reason": "Gemini 판단 후보 없음"},
+                )
             return AIDecision(False, 0, "Gemini 응답 후보 없음", used_model)
         parts = candidates[0].get("content", {}).get("parts", [])
         raw_text = _join_response_parts(parts)
@@ -1353,6 +1509,14 @@ async def evaluate_trade_candidate(
         score_val = max(0, min(100, score_val))
         reason_str = str(parsed.get("reason", "")).strip() or f"Gemini {decision_str}"
         if decision_str not in {"APPROVE", "REJECT"}:
+            if deep_analysis:
+                return await _evaluate_gpt_primary_trade(
+                    market=market, action=action, symbol=symbol, name=name, price=price,
+                    stop_price=stop_price, target_price=target_price, tv_score=tv_score,
+                    min_score=min_score, caller_source=caller_source,
+                    quant_decision=quant_decision, extra_context=f"{extra_context}; Gemini 형식 오류",
+                    gemini_advisory={"status": "invalid", "reason": "Gemini 판단 형식 오류"},
+                )
             return AIDecision(False, 0, "Gemini 판단 형식 오류(안전 거절)", used_model)
         approved = decision_str == "APPROVE" and score_val >= min_score
         if decision_str == "APPROVE" and score_val < min_score:
@@ -1401,59 +1565,16 @@ async def evaluate_trade_candidate(
             }
         )
         if deep_analysis:
-            primary_prompt = (
-                "You are the final authority in a conservative multi-agent trade review. "
-                "Independently judge the trade using the candidate, quant metrics, and the advisory opinions below. "
-                "You have final decision priority: approve only if the setup and risk are acceptable. "
-                "Do not average the votes or defer automatically to Gemini. Return the final ruling as the JSON decision.\n"
-                f"Candidate and risk context:\n{prompt}\n"
-                f"Quant context:\n{quant_ctx}\n"
-                f"Gemini advisory ruling: decision={decision_str}, score={score_val}, reason={reason_str}\n"
-                f"Role opinions: {json.dumps(agent_consensus, ensure_ascii=False)}"
-            )
-            gpt_primary = await _evaluate_openai_shadow(
-                primary_prompt,
-                caller_source=f"{caller_source}_DEEP",
-                enabled_override=True,
-                instructions_override=(
-                    "You are GPT Astra, the final decision maker. Gemini and role agents are advisers only. "
-                    "Review all evidence, independently weigh contradictions, and make the final conservative decision. "
-                    "Reject when evidence is insufficient, risk/reward is poor, or the candidate is overextended. "
-                    "Return only the required JSON object."
-                ),
-            )
-            if not isinstance(gpt_primary, dict) or gpt_primary.get("status") != "ok":
-                failure_reason = str((gpt_primary or {}).get("reason") or "GPT Astra 응답 없음")
-                merged_details["gpt_primary"] = gpt_primary or {"status": "unavailable", "model": os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")}
-                merged_details["decision"] = "REJECT"
-                merged_details["summary"] = f"Astra 최종판정 실패: {failure_reason}"
-                merged_details["final_authority"] = "GPT Astra · 실패 시 안전 보류"
-                return AIDecision(
-                    approved=False,
-                    score=0,
-                    reason=merged_details["summary"],
-                    model=os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra"),
-                    skipped=False,
-                    details=merged_details,
-                )
-            gpt_approved = bool(gpt_primary.get("approved")) and int(gpt_primary.get("score", 0)) >= min_score
-            gpt_reason = str(gpt_primary.get("reason") or "Astra 최종 판단")
-            if bool(gpt_primary.get("approved")) and not gpt_approved:
-                gpt_reason = f"점수 미달({gpt_primary.get('score')}<{min_score}): {gpt_reason}"
-            merged_details["gpt_primary"] = gpt_primary
-            merged_details["gpt_shadow"] = gpt_primary
-            merged_details["gpt_decision"] = "APPROVE" if gpt_approved else "REJECT"
-            merged_details["decision"] = "APPROVE" if gpt_approved else "REJECT"
-            merged_details["score"] = int(gpt_primary.get("score", 0))
-            merged_details["summary"] = gpt_reason
-            merged_details["final_authority"] = "GPT Astra · Gemini/에이전트는 자문"
-            return AIDecision(
-                approved=gpt_approved,
-                score=int(gpt_primary.get("score", 0)),
-                reason=gpt_reason,
-                model=str(gpt_primary.get("model") or os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")),
-                skipped=False,
-                details=merged_details,
+            return await _evaluate_gpt_primary_trade(
+                market=market, action=action, symbol=symbol, name=name, price=price,
+                stop_price=stop_price, target_price=target_price, tv_score=tv_score,
+                min_score=min_score, caller_source=caller_source,
+                quant_decision=quant_decision, extra_context=f"{extra_context}; {quant_ctx}",
+                gemini_advisory={
+                    "status": "ok", "model": used_model,
+                    "approved": approved, "score": score_val, "reason": reason_str,
+                    "role_opinions": agent_consensus,
+                },
             )
 
         gpt_shadow = await _evaluate_openai_shadow(prompt, caller_source=caller_source)
@@ -1469,6 +1590,15 @@ async def evaluate_trade_candidate(
         )
     except Exception as exc:
         LOGGER.warning("Gemini 매매 후보 심사 실패(%s): %s", symbol, exc)
+        if deep_analysis:
+            return await _evaluate_gpt_primary_trade(
+                market=market, action=action, symbol=symbol, name=name, price=price,
+                stop_price=stop_price, target_price=target_price, tv_score=tv_score,
+                min_score=min_score, caller_source=caller_source,
+                quant_decision=quant_decision,
+                extra_context=f"{extra_context}; Gemini 자문 오류: {type(exc).__name__}",
+                gemini_advisory={"status": "error", "reason": f"Gemini {type(exc).__name__}"},
+            )
         if allow_local_fallback and quant_decision is not None:
             fallback_details = dict(quant_decision.details or {})
             fallback_details["gemini_note"] = f"Gemini({model}) 호출 오류({type(exc).__name__})로 자체 퀀트 AI로 대체 심사"
@@ -1502,10 +1632,41 @@ def evaluate_trade_candidate_sync(**kwargs: Any) -> AIDecision:
         return pool.submit(lambda: asyncio.run(evaluate_trade_candidate(**kwargs))).result()
 
 
+def evaluate_gpt_exit_candidate_sync(
+    *,
+    market: str,
+    symbol: str,
+    name: str,
+    price: float,
+    buy_price: float,
+    exit_signal: str,
+    tv_score: int | None = None,
+    ohlcv: Any | None = None,
+    caller_source: str = "BOT_EXIT",
+) -> AIDecision:
+    """Ask Astra to approve a discretionary exit; hard stop-loss execution stays immediate in the bot."""
+    pnl_pct = ((float(price) / float(buy_price)) - 1.0) * 100.0 if buy_price > 0 else 0.0
+    return evaluate_trade_candidate_sync(
+        market=market,
+        action="SELL",
+        symbol=symbol,
+        name=name,
+        price=float(price),
+        tv_score=tv_score,
+        extra_context=(
+            f"보유 포지션의 매도 검토. 보조 로컬 시그널={exit_signal}; "
+            f"평단={buy_price}; 평가손익률={pnl_pct:+.2f}%. APPROVE는 매도, REJECT는 보유 유지."
+        ),
+        force=True,
+        ohlcv=ohlcv,
+        allow_local_fallback=True,
+        deep_analysis=True,
+        caller_source=caller_source,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Crypto Real-Time Scalping: Dual Gemini AI Filter Mode
-#   - "regime_cache" (default, speed-first): 15-30m background market regime cache (0ms entry delay)
-#   - "per_trade": per-entry Gemini final audit (1-1.5s before buy)
+# Crypto Real-Time Scalping: Astra final per-candidate approval; cached regime is advisory.
 # ---------------------------------------------------------------------------
 SCALP_AI_MODE_REGIME_CACHE = "regime_cache"
 SCALP_AI_MODE_PER_TRADE = "per_trade"
@@ -1514,11 +1675,8 @@ DEFAULT_REGIME_CACHE_PATH = Path(__file__).resolve().parent / "data" / "upbit_re
 
 
 def resolve_scalp_ai_mode(override: str | None = None) -> str:
-    """Resolve crypto scalping AI filter mode ('regime_cache' default or 'per_trade')."""
-    raw = (override if override is not None else os.getenv("UPBIT_SCALP_AI_MODE", SCALP_AI_MODE_REGIME_CACHE)).strip().lower()
-    if raw in {"per_trade", "per-trade", "trade", "2", "strict"}:
-        return SCALP_AI_MODE_PER_TRADE
-    return SCALP_AI_MODE_REGIME_CACHE
+    """All crypto entries require Astra per-candidate approval; old cache mode is advisory only."""
+    return SCALP_AI_MODE_PER_TRADE
 
 
 def resolve_regime_cache_minutes(override: int | None = None) -> int:

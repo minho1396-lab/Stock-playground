@@ -6,10 +6,8 @@ Architecture:
   - Hybrid Entry Track (2s loop): combines closed 1-minute candles (EMA9/21, VWAP,
     RSI7, StochF, ADX, 15m MTF bias) with live WebSocket orderbook imbalance and
     30-second aggressive trade strength (체결강도).
-  - Dual Gemini AI Filter Mode (toggleable via env or Streamlit UI):
-      1. ``regime_cache`` (default, speed-first): refreshes overall crypto market regime
-         with Gemini once every 15-30 minutes in the background so entries incur 0ms AI delay.
-      2. ``per_trade``: runs per-candidate Gemini final audit (1-1.5s) right before entry.
+  - GPT Astra makes every entry and discretionary exit decision. Gemini/local regime
+    analysis is advisory; hard stop-losses execute immediately to contain risk.
 """
 
 from __future__ import annotations
@@ -37,6 +35,7 @@ from ai_decider import (
     SCALP_AI_MODE_PER_TRADE,
     SCALP_AI_MODE_REGIME_CACHE,
     evaluate_crypto_regime,
+    evaluate_gpt_exit_candidate_sync,
     evaluate_trade_candidate,
     evaluate_trade_candidate_sync,
     load_cached_crypto_regime,
@@ -331,20 +330,7 @@ def get_effective_scalp_ai_mode(
     *,
     env_override: str | None = None,
 ) -> str:
-    """Read runtime AI filter mode ('regime_cache' default or 'per_trade').
-
-    Persisted user choice in ``upbit_paper.json`` takes precedence over env default so
-    changing the toggle in Streamlit immediately updates the running 24/7 daemon.
-    """
-    if env_override is not None:
-        return resolve_scalp_ai_mode(env_override)
-    try:
-        account = load_account(data_path, persist_migration=False)
-        stored = str(account.get("scalp_ai_mode") or "").strip().lower()
-        if stored in {SCALP_AI_MODE_REGIME_CACHE, SCALP_AI_MODE_PER_TRADE}:
-            return stored
-    except Exception:
-        pass
+    """Astra must approve each entry; cached market regime is an advisory only."""
     return resolve_scalp_ai_mode()
 
 
@@ -352,7 +338,7 @@ def set_scalp_ai_mode(
     mode: str,
     data_path: str | Path = DEFAULT_DATA_PATH,
 ) -> str:
-    """Persist the user's preferred Gemini AI filter mode under account file lock."""
+    """Compatibility setter; per-trade Astra approval is mandatory for every mode."""
     normalized = resolve_scalp_ai_mode(mode)
     path = Path(data_path)
     with _account_lock(path):
@@ -884,6 +870,36 @@ def process_realtime_exits(
                 position["stop_price"] = new_stop
                 dirty = True
 
+            hard_stop_exit = should_exit and side_lbl == "손절"
+            if should_exit and not hard_stop_exit:
+                now_epoch = now.timestamp()
+                next_review = float(position.get("gpt_exit_review_after") or 0.0)
+                if now_epoch < next_review:
+                    should_exit = False
+                else:
+                    exit_check = evaluate_gpt_exit_candidate_sync(
+                        market="UPBIT", symbol=ticker,
+                        name=str(position.get("name", ticker)), price=live_price,
+                        buy_price=float(position["buy_price"]), exit_signal=reason,
+                        tv_score=position.get("tv_score"), ohlcv=frames_1m.get(ticker),
+                        caller_source="UPBIT_REALTIME_EXIT",
+                    )
+                    position["gpt_exit_review_after"] = now_epoch + 120.0
+                    account.setdefault("ai_decisions", []).append({
+                        "timestamp": now.isoformat(timespec="seconds"),
+                        "ticker": ticker, "name": str(position.get("name", ticker)),
+                        "action": "SELL", "approved": exit_check.approved,
+                        "score": exit_check.score, "reason": exit_check.reason,
+                        "model": exit_check.model,
+                        "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                        "exit_signal": reason,
+                    })
+                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    dirty = True
+                    should_exit = exit_check.approved
+                    if not should_exit:
+                        LOGGER.info("업비트 Astra가 재량 청산 보류(%s): %s", ticker, exit_check.reason)
+
             if should_exit:
                 closed_info = _close_position(
                     account,
@@ -992,7 +1008,7 @@ def process_realtime_entries(
     max_holdings: int = HYBRID_MAX_HOLDINGS,
     max_entries_per_cycle: int = HYBRID_MAX_ENTRIES_PER_CYCLE,
 ) -> list[dict[str, Any]]:
-    """Apply hybrid entries under dual Gemini AI filter mode ('regime_cache' default or 'per_trade')."""
+    """Apply hybrid entries only after Astra's per-candidate final approval."""
     if not candidates:
         return []
     now = now_ts or datetime.now(KST)
@@ -1002,13 +1018,7 @@ def process_realtime_entries(
         now = now.astimezone(KST)
 
     path = Path(data_path)
-    effective_mode = resolve_scalp_ai_mode(ai_mode) if ai_mode is not None else get_effective_scalp_ai_mode(path)
-
-    # Mode 1 ('regime_cache'): 0ms entry delay; check cached 15-30m Gemini market regime verdict
-    if effective_mode == SCALP_AI_MODE_REGIME_CACHE:
-        if cached_regime is not None and not cached_regime.skipped and not cached_regime.approved:
-            LOGGER.info("업비트 하이브리드 장세캐시 보류(RISK_OFF): %s", cached_regime.reason)
-            return []
+    # Cached Gemini/local regime is evidence only; Astra owns each candidate's final entry ruling.
 
     date_key = now.strftime("%Y%m%d")
     tick_id = now.strftime("%Y%m%d_%H%M%S")
@@ -1089,65 +1099,58 @@ def process_realtime_entries(
             ai_score_rec: int | None = None
             ai_reason_rec: str = ""
             gpt_shadow_rec: dict[str, Any] | None = None
-            if effective_mode == SCALP_AI_MODE_PER_TRADE:
-                # Mode 2 ('per_trade'): per-entry Gemini final audit before buy
-                ai_kwargs: dict[str, Any] = {
-                    "market": "UPBIT",
-                    "action": "BUY",
-                    "symbol": ticker,
-                    "name": name,
-                    "price": entry_price,
-                    "stop_price": stop_price,
-                    "target_price": target_price,
-                    "tv_score": int(tv_score) if tv_score is not None else None,
-                    "extra_context": f"1m 하이브리드 실시간 스캘핑 · {tv_tags}",
-                    "caller_source": "BOT",
-                }
-                if ai_evaluator is None:
-                    ai_kwargs["ohlcv"] = frames_1m.get(ticker)
-                    ai_kwargs["allow_local_fallback"] = True
-                ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
-                if not ai_check.skipped:
-                    account.setdefault("ai_decisions", []).append(
-                        {
-                            "timestamp": now.isoformat(timespec="seconds"),
-                            "ticker": ticker,
-                            "name": name,
-                            "approved": ai_check.approved,
-                            "score": ai_check.score,
-                            "reason": f"[건별심사] {ai_check.reason}",
-                            "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
-                            "entry_price": entry_price,
-                            "stop_price": stop_price,
-                            "target_price": target_price,
-                        }
-                    )
-                    account["ai_decisions"] = account["ai_decisions"][-100:]
-                    dirty = True
-                    if not ai_check.approved:
-                        LOGGER.info("하이브리드 건별 AI 거절(%s): %s", ticker, ai_check.reason)
-                        continue
-                    ai_score_rec = ai_check.score
-                    ai_reason_rec = ai_check.reason
-                    gpt_shadow_rec = (ai_check.details or {}).get("gpt_shadow")
-            elif cached_regime is not None and not cached_regime.skipped:
-                # Mode 1 ('regime_cache'): 0ms delay, attach cached market regime summary
-                ai_score_rec = cached_regime.score
-                regime_lbl = str((cached_regime.details or {}).get("regime") or "ALLOW")
-                ai_reason_rec = f"장세캐시({regime_lbl}): {cached_regime.reason}"
+            regime_context = (
+                f"BTC/시장 Gemini·로컬 장세 자문: {cached_regime.reason} "
+                f"(score={cached_regime.score}, model={cached_regime.model})"
+                if cached_regime is not None and not cached_regime.skipped
+                else "Gemini/로컬 장세 캐시 없음"
+            )
+            ai_kwargs: dict[str, Any] = {
+                "market": "UPBIT",
+                "action": "BUY",
+                "symbol": ticker,
+                "name": name,
+                "price": entry_price,
+                "stop_price": stop_price,
+                "target_price": target_price,
+                "tv_score": int(tv_score) if tv_score is not None else None,
+                "extra_context": f"1m 하이브리드 실시간 스캘핑 · {tv_tags}; {regime_context}",
+                "caller_source": "UPBIT_REALTIME_SCALPER",
+                "deep_analysis": True,
+            }
+            if ai_evaluator is None:
+                ai_kwargs["ohlcv"] = frames_1m.get(ticker)
+                ai_kwargs["allow_local_fallback"] = True
+            ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
+            if not ai_check.skipped:
                 account.setdefault("ai_decisions", []).append(
                     {
                         "timestamp": now.isoformat(timespec="seconds"),
                         "ticker": ticker,
                         "name": name,
-                        "approved": True,
-                        "score": cached_regime.score,
-                        "reason": f"[장세캐시·0ms] {cached_regime.reason}",
-                        "model": cached_regime.model,
+                        "action": "BUY",
+                        "approved": ai_check.approved,
+                        "score": ai_check.score,
+                        "reason": f"[Astra 최종판정] {ai_check.reason}",
+                        "model": ai_check.model,
+                        "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                        "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
+                        "entry_price": entry_price,
+                        "stop_price": stop_price,
+                        "target_price": target_price,
                     }
                 )
                 account["ai_decisions"] = account["ai_decisions"][-100:]
+                dirty = True
+                if not ai_check.approved:
+                    LOGGER.info("하이브리드 Astra 최종 거절(%s): %s", ticker, ai_check.reason)
+                    continue
+                ai_score_rec = ai_check.score
+                ai_reason_rec = ai_check.reason
+                gpt_shadow_rec = (ai_check.details or {}).get("gpt_shadow")
+            else:
+                LOGGER.warning("Astra 판정이 생략되어 실시간 코인 신규 진입을 보류합니다: %s", ticker)
+                continue
 
             account["cash"] = round(float(account["cash"]) - gross_cost - buy_fee, 2)
             holding_record: dict[str, Any] = {
@@ -1247,7 +1250,7 @@ def process_realtime_entries(
 # 24/7 Async WebSocket Daemon
 # ---------------------------------------------------------------------------
 class UpbitRealtimeScalper:
-    """24/7 WebSocket hybrid scalper: 1s exits + 1m candle/orderbook entries + dual Gemini AI filter."""
+    """24/7 WebSocket hybrid scalper with Astra final entry/exit review and immediate hard stops."""
 
     def __init__(
         self,

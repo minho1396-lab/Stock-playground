@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from ai_decider import evaluate_trade_candidate_sync
+from ai_decider import evaluate_gpt_exit_candidate_sync, evaluate_trade_candidate_sync
 from paper_trader import MAX_HOLDINGS
 from quant_ml_engine import predict_symbol_ml
 from trade_logging import record_trade_event
@@ -824,11 +824,26 @@ def update_account(
                     fill_price = (
                         prices["open"] if prices["open"] > target_price else target_price
                     )
-                    if enable_partial_tp and not position.get("tp1_taken") and float(position["shares"]) >= 0.0004:
+                    exit_check = evaluate_gpt_exit_candidate_sync(
+                        market="US", symbol=ticker, name=str(position.get("name", ticker)),
+                        price=fill_price, buy_price=float(position["buy_price"]),
+                        exit_signal="Astra가 승인한 매수 당시 목표가 도달",
+                        tv_score=position.get("tv_score"), ohlcv=(daily_frames or {}).get(ticker),
+                        caller_source="US_PAPER_EXIT",
+                    )
+                    account.setdefault("ai_decisions", []).append({
+                        "timestamp": datetime.now(NY_TZ).isoformat(timespec="seconds"),
+                        "ticker": ticker, "name": str(position.get("name", ticker)),
+                        "action": "SELL", "approved": exit_check.approved,
+                        "score": exit_check.score, "reason": exit_check.reason,
+                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                    })
+                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and float(position["shares"]) >= 0.0004:
                         closed_info = _partial_close_position(
                             account, ticker, position, date_key, fill_price, prices["close"]
                         )
-                    else:
+                    elif exit_check.approved:
                         closed_info = _close_position(
                             account,
                             ticker,
@@ -838,6 +853,8 @@ def update_account(
                             "목표익절",
                             detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else None,
                         )
+                    else:
+                        position["current_price"] = round(prices["close"], 4)
                 else:
                     sig_exit, sig_reason = (False, "")
                     if enable_signal_exit and daily_frames and ticker in daily_frames:
@@ -853,15 +870,27 @@ def update_account(
 
                             sig_exit, sig_reason = evaluate_chart_sell_signal(daily_frames[ticker])
                     if sig_exit:
-                        closed_info = _close_position(
-                            account,
-                            ticker,
-                            position,
-                            date_key,
-                            prices["close"],
-                            "시그널 매도",
-                            detail_reason=sig_reason,
+                        exit_check = evaluate_gpt_exit_candidate_sync(
+                            market="US", symbol=ticker, name=str(position.get("name", ticker)),
+                            price=prices["close"], buy_price=float(position["buy_price"]),
+                            exit_signal=sig_reason, tv_score=position.get("tv_score"),
+                            ohlcv=(daily_frames or {}).get(ticker), caller_source="US_PAPER_EXIT",
                         )
+                        account.setdefault("ai_decisions", []).append({
+                            "timestamp": datetime.now(NY_TZ).isoformat(timespec="seconds"),
+                            "ticker": ticker, "name": str(position.get("name", ticker)),
+                            "action": "SELL", "approved": exit_check.approved,
+                            "score": exit_check.score, "reason": exit_check.reason,
+                            "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                        })
+                        account["ai_decisions"] = account["ai_decisions"][-100:]
+                        if exit_check.approved:
+                            closed_info = _close_position(
+                                account, ticker, position, date_key, prices["close"],
+                                "시그널 매도", detail_reason=sig_reason,
+                            )
+                        else:
+                            position["current_price"] = round(prices["close"], 4)
                     else:
                         position["current_price"] = round(prices["close"], 4)
                 if closed_info is not None and broker_executor is not None:
@@ -944,6 +973,8 @@ def update_account(
                     "target_price": target_price,
                     "tv_score": int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
                     "extra_context": tv_tags,
+                    "deep_analysis": True,
+                    "caller_source": "US_PAPER_BOT",
                 }
                 if ai_evaluator is None:
                     ai_kwargs["ohlcv"] = (daily_frames or {}).get(ticker)
@@ -955,11 +986,13 @@ def update_account(
                             "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
                             "ticker": ticker,
                             "name": name,
+                            "action": "BUY",
                             "approved": ai_check.approved,
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
                             "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
                             "entry_price": close_price,
                             "stop_price": stop_price,
                             "target_price": target_price,
@@ -969,6 +1002,9 @@ def update_account(
                     if not ai_check.approved:
                         LOGGER.info("미국주식 AI 필터 거절(%s): %s", ticker, ai_check.reason)
                         continue
+                else:
+                    LOGGER.warning("Astra 판정이 생략되어 미국주식 신규 진입을 보류합니다: %s", ticker)
+                    continue
 
                 account["cash"] = round(
                     float(account["cash"]) - gross_cost - buy_fee, 4
