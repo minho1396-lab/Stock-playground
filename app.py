@@ -1319,6 +1319,22 @@ def _render_kr_3day_scanner_tab(
         key="kr_scanner_source_seg",
     ) or "fast_30"
 
+    filter_col1, filter_col2 = st.columns(2, gap="small")
+    with filter_col1:
+        require_ichimoku = st.checkbox(
+            "일목 추세 확인 (전환선>기준선 · 종가>구름)",
+            value=False,
+            key="kr_swing_require_ichimoku",
+            help="일봉 기준입니다. KRX 전종목은 선택일 마감값, 빠른 검색은 당일 잠정값이 들어올 수 있습니다. 현재 날짜에 보이는 구름을 사용합니다.",
+        )
+    with filter_col2:
+        require_dmi_adx = st.checkbox(
+            "DMI 추세 확인 (+DI>-DI · ADX≥18)",
+            value=False,
+            key="kr_swing_require_dmi_adx",
+            help="사진의 +DI 단독 30 이상 대신 방향과 추세 강도를 함께 확인합니다.",
+        )
+
     if kr_source == "krx_all":
         krx_mode = st.segmented_control(
             "전종목 판단 기준",
@@ -1350,6 +1366,8 @@ def _render_kr_3day_scanner_tab(
                         rsi_pullback_max=float(rsi_pullback_max),
                         strategy_mode="swing_3d",
                         min_3day_score=62,
+                        require_ichimoku=bool(require_ichimoku),
+                        require_dmi_adx=bool(require_dmi_adx),
                         request_delay_seconds=0.0,
                     )
                     end_date = scan_date.strftime("%Y%m%d")
@@ -1412,6 +1430,10 @@ def _render_kr_3day_scanner_tab(
                             "3일 점수": st.column_config.NumberColumn("3일 점수", format="%d점", width="small"),
                             "셋업 유형": st.column_config.TextColumn("셋업", width="medium"),
                             "RSI14": st.column_config.NumberColumn("RSI14", format="%.1f", width="small"),
+                            "일목추세": st.column_config.TextColumn("일목추세", width="small"),
+                            "+DI": st.column_config.NumberColumn("+DI", format="%.1f", width="small"),
+                            "-DI": st.column_config.NumberColumn("-DI", format="%.1f", width="small"),
+                            "ADX14": st.column_config.NumberColumn("ADX14", format="%.1f", width="small"),
                             "외인(억)": st.column_config.NumberColumn("외인 수급", format="%+,.0f억", width="small"),
                             "기관(억)": st.column_config.NumberColumn("기관 수급", format="%+,.0f억", width="small"),
                             "추천손절(-2ATR)": st.column_config.NumberColumn("3일 손절", format="%,d원", width="small"),
@@ -1470,6 +1492,8 @@ def _render_kr_3day_scanner_tab(
                 require_positive_flow=bool(kr_pos_flow),
                 sectors=tuple(kr_sectors),
                 budget_krw=float(kr_budget),
+                require_ichimoku=bool(require_ichimoku),
+                require_dmi_adx=bool(require_dmi_adx),
             )
             with st.spinner("한국 주도주 30종목 3거래일 스윙 + SEPA·ML·Half-Kelly·실시간 수급 분석 중..."):
                 kr_res = run_kr_fast_3day_scanner(cfg)
@@ -1480,6 +1504,8 @@ def _render_kr_3day_scanner_tab(
                         require_positive_flow=False,
                         sectors=tuple(kr_sectors),
                         budget_krw=float(kr_budget),
+                        require_ichimoku=bool(require_ichimoku),
+                        require_dmi_adx=bool(require_dmi_adx),
                     )
                     kr_res = run_kr_fast_3day_scanner(relaxed_cfg).head(5)
                     st.session_state["kr_fast_relaxed"] = not kr_res.empty
@@ -1560,6 +1586,10 @@ def _render_kr_3day_scanner_tab(
                 "추천 금액": st.column_config.NumberColumn("추천 금액", format="%,d원", width="small"),
                 "RSI(2)": st.column_config.NumberColumn("RSI(2)", format="%.1f", width="small"),
                 "RVOL": st.column_config.NumberColumn("RVOL", format="%.2fx", width="small"),
+                "일목추세": st.column_config.TextColumn("일목추세", width="small"),
+                "+DI": st.column_config.NumberColumn("+DI", format="%.1f", width="small"),
+                "-DI": st.column_config.NumberColumn("-DI", format="%.1f", width="small"),
+                "ADX14": st.column_config.NumberColumn("ADX14", format="%.1f", width="small"),
                 "3일 기대폭(%)": st.column_config.NumberColumn("3일 기대폭", format="±%.1f%%", width="small"),
                 "3일 외인(억)": st.column_config.NumberColumn("3일 외인", format="%+,.0f억", width="small"),
                 "3일 기관(억)": st.column_config.NumberColumn("3일 기관", format="%+,.0f억", width="small"),

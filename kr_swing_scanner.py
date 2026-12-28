@@ -38,6 +38,8 @@ class ScannerConfig:
     supply_calendar_days: int = 45
     strategy_mode: str = "classic"  # "classic" | "swing_3d"
     min_3day_score: int = 62
+    require_ichimoku: bool = False
+    require_dmi_adx: bool = False
 
     def __post_init__(self) -> None:
         if self.min_market_cap < 0 or self.min_trade_value < 0:
@@ -136,6 +138,10 @@ def find_swing_candidate(
         )
         if res.score < config.min_3day_score:
             return None
+        if config.require_ichimoku and not res.ichimoku_bull:
+            return None
+        if config.require_dmi_adx and not res.dmi_bull:
+            return None
         return {
             "종목명": name,
             "티커": ticker,
@@ -144,6 +150,10 @@ def find_swing_candidate(
             "3일 점수": res.score,
             "셋업 유형": res.setup_type,
             "RSI14": res.rsi14,
+            "일목추세": "통과" if res.ichimoku_bull else "미통과",
+            "+DI": res.plus_di,
+            "-DI": res.minus_di,
+            "ADX14": res.adx14,
             "외인(억)": int(foreign_eok),
             "기관(억)": int(inst_eok),
             "추천손절(-2ATR)": int(round(res.stop_3d)),

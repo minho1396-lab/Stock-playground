@@ -64,6 +64,8 @@ class KRFast3DayConfig:
     period: str = "6mo"
     max_workers: int = 8
     budget_krw: float = 1_000_000.0
+    require_ichimoku: bool = False
+    require_dmi_adx: bool = False
 
 
 def evaluate_kr_3day_stock(
@@ -85,6 +87,10 @@ def evaluate_kr_3day_stock(
         market="KR",
     )
     if res.score < config.min_score:
+        return None
+    if config.require_ichimoku and not res.ichimoku_bull:
+        return None
+    if config.require_dmi_adx and not res.dmi_bull:
         return None
     if res.rvol < config.min_rvol:
         return None
@@ -131,6 +137,10 @@ def evaluate_kr_3day_stock(
         "추천 금액": rec_amount,
         "RSI(2)": res.rsi2,
         "RVOL": res.rvol,
+        "일목추세": "통과" if res.ichimoku_bull else "미통과",
+        "+DI": res.plus_di,
+        "-DI": res.minus_di,
+        "ADX14": res.adx14,
         "3일 기대폭(%)": res.expected_3d_move_pct,
         "3일 외인(억)": round(foreign_3d_eok, 1),
         "3일 기관(억)": round(institution_3d_eok, 1),

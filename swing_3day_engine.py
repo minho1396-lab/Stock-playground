@@ -109,6 +109,14 @@ class Swing3DayResult:
     target_3d: float
     rr_ratio: float
     supertrend_bull: bool
+    ichimoku_tenkan: float
+    ichimoku_kijun: float
+    ichimoku_cloud_top: float
+    ichimoku_bull: bool
+    plus_di: float
+    minus_di: float
+    adx14: float
+    dmi_bull: bool
     tags: tuple[str, ...]
     reason: str
 
@@ -141,6 +149,25 @@ def evaluate_3day_swing(
     sqz_df = compute_squeeze_momentum(df)
     vwap_df = compute_vwap_ribbon(df, vwap_window=20)
 
+    # Use the cloud that is visible on the current date (values calculated 26
+    # sessions earlier), avoiding future-shift lookahead in historical scans.
+    tenkan_s = (high_s.rolling(9, min_periods=9).max() + low_s.rolling(9, min_periods=9).min()) / 2.0
+    kijun_s = (high_s.rolling(26, min_periods=26).max() + low_s.rolling(26, min_periods=26).min()) / 2.0
+    span_a_s = ((tenkan_s + kijun_s) / 2.0).shift(26)
+    span_b_s = ((high_s.rolling(52, min_periods=52).max() + low_s.rolling(52, min_periods=52).min()) / 2.0).shift(26)
+
+    up_move = high_s.diff()
+    down_move = -low_s.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0.0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0.0), 0.0)
+    prev_close_s = close_s.shift(1)
+    tr_s = pd.concat([(high_s - low_s), (high_s - prev_close_s).abs(), (low_s - prev_close_s).abs()], axis=1).max(axis=1)
+    smooth_tr = tr_s.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
+    plus_di_s = 100.0 * plus_dm.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean() / smooth_tr.replace(0.0, np.nan)
+    minus_di_s = 100.0 * minus_dm.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean() / smooth_tr.replace(0.0, np.nan)
+    dx_s = 100.0 * (plus_di_s - minus_di_s).abs() / (plus_di_s + minus_di_s).replace(0.0, np.nan)
+    adx_s = dx_s.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
+
     close = float(close_s.iloc[-1])
     prev_close = float(close_s.iloc[-2])
     open_p = float(open_s.iloc[-1])
@@ -165,6 +192,16 @@ def evaluate_3day_swing(
         as_of=as_of,
     )
     st_bull = int(st_df["supertrend_dir"].iloc[-1]) == 1
+    tenkan = float(tenkan_s.iloc[-1]) if np.isfinite(tenkan_s.iloc[-1]) else float("nan")
+    kijun = float(kijun_s.iloc[-1]) if np.isfinite(kijun_s.iloc[-1]) else float("nan")
+    cloud_a = float(span_a_s.iloc[-1]) if np.isfinite(span_a_s.iloc[-1]) else float("nan")
+    cloud_b = float(span_b_s.iloc[-1]) if np.isfinite(span_b_s.iloc[-1]) else float("nan")
+    cloud_top = max(cloud_a, cloud_b) if np.isfinite(cloud_a) and np.isfinite(cloud_b) else float("nan")
+    plus_di = float(plus_di_s.iloc[-1]) if np.isfinite(plus_di_s.iloc[-1]) else float("nan")
+    minus_di = float(minus_di_s.iloc[-1]) if np.isfinite(minus_di_s.iloc[-1]) else float("nan")
+    adx14 = float(adx_s.iloc[-1]) if np.isfinite(adx_s.iloc[-1]) else float("nan")
+    ichimoku_bull = bool(np.isfinite([tenkan, kijun, cloud_top]).all() and tenkan > kijun and close > cloud_top)
+    dmi_bull = bool(np.isfinite([plus_di, minus_di, adx14]).all() and plus_di > minus_di and adx14 >= 18.0)
     macd_rising = bool(float(macd_hist_s.iloc[-1]) > float(macd_hist_s.iloc[-2]))
 
     change_pct = ((close / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
@@ -346,6 +383,14 @@ def evaluate_3day_swing(
         target_3d=round(target_3d, 4),
         rr_ratio=round(rr_ratio, 2),
         supertrend_bull=st_bull,
+        ichimoku_tenkan=round(tenkan, 4) if np.isfinite(tenkan) else float("nan"),
+        ichimoku_kijun=round(kijun, 4) if np.isfinite(kijun) else float("nan"),
+        ichimoku_cloud_top=round(cloud_top, 4) if np.isfinite(cloud_top) else float("nan"),
+        ichimoku_bull=ichimoku_bull,
+        plus_di=round(plus_di, 2) if np.isfinite(plus_di) else float("nan"),
+        minus_di=round(minus_di, 2) if np.isfinite(minus_di) else float("nan"),
+        adx14=round(adx14, 2) if np.isfinite(adx14) else float("nan"),
+        dmi_bull=dmi_bull,
         tags=top_tags,
         reason=reason,
     )
