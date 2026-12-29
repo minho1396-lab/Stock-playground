@@ -1,0 +1,27 @@
+{
+  "kind": "kr_intraday_paper_v1",
+  "mode": "paper",
+  "trading_day": true,
+  "open": "2026-03-04T09:00:00+09:00",
+  "close": "2026-03-04T15:30:00+09:00",
+  "asof": "2026-03-04T16:10:00+09:00",
+  "fee_bps": 1,
+  "slip_bps": 3,
+  "events": [
+    {
+      "kind": "intraday_candidate",
+      "ticker": "000001",
+      "signal_id": "fixture",
+      "signal_at": "2026-03-04T10:00:00+09:00",
+      "baseline_at": "2026-03-04T08:00:00+09:00",
+      "price_floor": 990,
+      "min_volume": 100
+    }
+  ],
+  "sources": {
+    "price": "synthetic",
+    "volume": "synthetic",
+    "foreign": "synthetic",
+    "institution": "synthetic"
+  }
+}
