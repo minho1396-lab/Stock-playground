@@ -212,10 +212,17 @@ def evaluate(data):
     h, model = winner["h"], winner["model"]
     p = estimate(model, train, test, h, times, gap)
     final = by_regime(test, h, p, winner["threshold"], model not in ("quant", "rank", "meta"))
+    # The original quant rule is fixed before validation and uses the same
+    # evaluation horizon and candidates as the selected model.
+    baseline_scores = estimate("quant", train, test, h, times, gap)
+    baseline = by_regime(test, h, baseline_scores, 0.5, False)
+    delta = {regime: final[regime]["mean"] - stats["mean"] if stats else None
+             for regime, stats in baseline.items()}
     return dict(kind="research_results_v2", strategy=data["strategy"], market=market,
                 unit="minutes" if market == "UPBIT" else "sessions", fee_bps=data["fee_bps"],
                 slip_bps=data["slip_bps"], embargo_bars=gap, excluded=excluded,
-                boundaries=data["boundaries"], validation=comparisons, winner=winner, holdout=final)
+                boundaries=data["boundaries"], validation=comparisons, winner=winner, holdout=final,
+                holdout_quant_baseline=baseline, holdout_mean_delta=delta)
 
 
 if __name__ == "__main__":

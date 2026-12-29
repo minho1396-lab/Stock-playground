@@ -71,6 +71,16 @@ class WalkTest(unittest.TestCase):
             result = json.loads(out.read_text())
             self.assertEqual(set(wf.MODELS), {x["model"] for x in result["validation"]})
             self.assertTrue(result["holdout"]["all"]["n"])
+            horizon = result["winner"]["h"]
+            rows, _, _ = wf.dataset(data)
+            boundary = wf.timestamp(data["boundaries"][-1])
+            holdout = [row for row in rows if row["at"] >= boundary]
+            quant = result["holdout_quant_baseline"]["all"]
+            expected = sum(row["labels"][horizon]["net"] for row in holdout if row["base"])
+            self.assertEqual(quant["n"], len(holdout))
+            self.assertAlmostEqual(quant["mean"], expected / len(holdout))
+            self.assertAlmostEqual(result["holdout_mean_delta"]["all"],
+                                   result["holdout"]["all"]["mean"] - quant["mean"])
             self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
             for q in data["prices"]:
                 if q["at"] > data["boundaries"][-1]:
