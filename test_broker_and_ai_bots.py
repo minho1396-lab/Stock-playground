@@ -44,17 +44,13 @@ class _FakeAsyncClient:
         return _FakeGeminiResp(self._text)
 
 
-def test_structured_ai_candidate_evaluation_approves_and_rejects(monkeypatch):
-    monkeypatch.setenv("AI_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        ai_decider.httpx,
-        "AsyncClient",
-        lambda **kwargs: _FakeAsyncClient(
-            '```json\n{"decision":"APPROVE","score":84,"reason":"수급 및 손익비 우수"}\n```',
-            **kwargs,
-        ),
-    )
+def test_structured_ai_candidate_evaluation_approves_and_rejects(monkeypatch,tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY","offline")
+    monkeypatch.setenv("GPT_SHADOW_LEDGER_PATH",str(tmp_path/"calls.json"))
+    monkeypatch.delenv("GEMINI_API_KEY",raising=False)
+    async def response(*args,**kwargs):
+        return dict(status="ok",approved=True,score=84,reason="수급 및 손익비 우수",model="mock-astra")
+    monkeypatch.setattr(ai_decider,"_evaluate_openai_shadow",response)
 
     approved = asyncio.run(
         ai_decider.evaluate_trade_candidate(
@@ -80,7 +76,7 @@ def test_structured_ai_candidate_evaluation_approves_and_rejects(monkeypatch):
             symbol="NVDA",
             name="엔비디아",
             price=140.0,
-            min_score=90,
+            stop_price=134.0,target_price=152.0,min_score=90,
         )
     )
     assert low_score.approved is False
@@ -103,7 +99,7 @@ def test_quant_ai_structured_works_without_gemini_key(monkeypatch, tmp_path):
         index=dates,
     )
 
-    decision = ai_decider.evaluate_trade_candidate_sync(
+    decision = ai_decider.evaluate_quant_ai_structured(
         market="US",
         action="BUY",
         symbol="NVDA",
@@ -111,9 +107,7 @@ def test_quant_ai_structured_works_without_gemini_key(monkeypatch, tmp_path):
         price=145.0,
         stop_price=139.0,
         target_price=160.0,
-        force=True,
         ohlcv=ohlcv,
-        allow_local_fallback=True,
         model_dir=tmp_path,
     )
     assert decision.model == "quant-ai-v2"
@@ -402,64 +396,32 @@ def test_gemini_latest_models_vertex_express_routing_fallback_and_multi_agent(mo
     monkeypatch.setenv("GEMINI_API_KEY", "AQ.test-express-key")
     monkeypatch.setattr(ai_decider.httpx, "AsyncClient", lambda **kwargs: _FallbackClient())
 
-    dec = asyncio.run(
-        ai_decider.evaluate_trade_candidate(
-            market="US",
-            action="BUY",
-            symbol="NVDA",
-            name="엔비디아",
-            price=140.0,
-            stop_price=133.0,
-            target_price=155.0,
-        )
-    )
-    assert dec.approved is True
-    assert dec.model == "gemini-3-flash-preview"
-    assert len(seen_urls) == 2
-    assert "generativelanguage.googleapis.com" in seen_urls[0]
-    assert dec.details is not None
-    assert len(dec.details["agent_consensus"]) == 3
-    assert dec.details["agent_consensus"][0]["verdict"] == "APPROVE"
+    # Gemini's failure returns control to Astra. It cannot authorize an entry.
+    monkeypatch.delenv("OPENAI_API_KEY",raising=False)
+    dec = asyncio.run(ai_decider.evaluate_trade_candidate(market="US",action="BUY",
+        symbol="NVDA",name="엔비디아",price=140.,stop_price=133.,target_price=155.))
+    assert not dec.approved and dec.details["gpt_primary"]["status"]=="unavailable"
+    assert seen_urls==[]
 
 
-def test_kr_public_fallback_api_and_fast_candidate_adapter():
-    import numpy as np
-    from paper_trader import _KRPublicFallbackAPI, _adapt_fast_candidates_for_paper_bot
-
-    dates = pd.bdate_range("2026-12-10", periods=10)
-    sample = pd.DataFrame(
-        {
-            "open": np.linspace(70000, 79000, 10),
-            "high": np.linspace(71000, 80000, 10),
-            "low": np.linspace(69000, 78000, 10),
-            "close": np.linspace(70500, 79500, 10),
-            "volume": np.full(10, 1_000_000.0),
-        },
-        index=dates,
-    )
-    api = _KRPublicFallbackAPI(fetcher=lambda sym, tf: sample)
-    assert api.latest_trade_date() == dates[-1].strftime("%Y%m%d")
-    day_df = api.get_market_ohlcv("20261215", "20261215", "005930")
-    assert list(day_df.columns) == ["시가", "고가", "저가", "종가"]
-    assert float(day_df["종가"].iloc[-1]) > 0
-
-    adapted = _adapt_fast_candidates_for_paper_bot(
-        pd.DataFrame(
-            [
-                {
-                    "티커": "005930",
-                    "종목명": "삼성전자",
-                    "현재가": 79500,
-                    "추천손절": 75000,
-                    "3일목표가": 86000,
-                    "3일 외인(억)": 150.0,
-                    "3일 기관(억)": 90.0,
-                    "RSI(2)": 22.5,
-                }
-            ]
-        )
-    )
-    assert {"추천손절(-2ATR)", "1차익절(+3ATR)", "외인(억)", "기관(억)", "RSI14"}.issubset(adapted.columns)
+def test_kiwoom_daily_ohlcv_and_signed_flow(monkeypatch,tmp_path):
+    from kiwoom_market import Market,QuoteError
+    monkeypatch.setenv("KIWOOM_APP_KEY","offline")
+    monkeypatch.setenv("KIWOOM_APP_SECRET","offline")
+    q=Market(tmp_path/"quotes")
+    def rows(tr,body,key):
+        if tr=="ka10081":
+            return [dict(dt="20261229",open_pric="-900",low_pric="-890",
+                         high_pric="+920",cur_prc="-910",trde_qty="2400")]
+        assert tr=="ka10059" and body["trde_tp"]=="0" and body["amt_qty_tp"]=="1"
+        return [dict(dt="20261229",frgnr_invsr="-200",orgn="+100")]
+    monkeypatch.setattr(q,"series",rows)
+    assert q.kr_daily("005930","20261229").close.iloc[-1]==910
+    assert q.kr_flow("005930","20261229",["20261229"])==(-2e8,1e8)
+    with pytest.raises(QuoteError):
+        q.kr_daily("005930","20261230")
+    with pytest.raises(QuoteError):
+        q.kr_flow("005930","20261229",["20261228","20261229"])
 
 
 def test_gemini_free_tier_quota_guard_daily_cap_bot_reserve_and_cache(monkeypatch, tmp_path):
@@ -492,69 +454,16 @@ def test_gemini_free_tier_quota_guard_daily_cap_bot_reserve_and_cache(monkeypatc
 
     monkeypatch.setattr(ai_decider.httpx, "AsyncClient", lambda **kwargs: _CountingClient())
 
-    # 1. UI call #1 -> hits API (daily_used = 1/4)
-    d1 = asyncio.run(
-        ai_decider.evaluate_trade_candidate(
-            market="US", action="BUY", symbol="NVDA", name="엔비디아",
-            price=140.0, stop_price=133.0, target_price=156.0,
-            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
-        )
-    )
-    assert d1.approved is True and http_calls["count"] == 1
-
-    # 2. Exact repeat UI call -> served from 30m cache (0 extra API calls!)
-    d1_cached = asyncio.run(
-        ai_decider.evaluate_trade_candidate(
-            market="US", action="BUY", symbol="NVDA", name="엔비디아",
-            price=140.0, stop_price=133.0, target_price=156.0,
-            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
-        )
-    )
-    assert d1_cached.approved is True and http_calls["count"] == 1
-    assert (d1_cached.details or {}).get("cache_hit") is True
-
-    # 3. UI call #2 (distinct symbol) -> hits API (daily_used = 2/4, remaining = 2 == bot_reserve!)
-    d2 = asyncio.run(
-        ai_decider.evaluate_trade_candidate(
-            market="US", action="BUY", symbol="AAPL", name="애플",
-            price=220.0, stop_price=210.0, target_price=245.0,
-            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
-        )
-    )
-    assert d2.approved is True and http_calls["count"] == 2
-
-    # 4. UI call #3 -> BLOCKED by bot_reserve (2 remaining reserved for BOT), gracefully falls back to local Quant!
-    d3_ui_blocked = asyncio.run(
-        ai_decider.evaluate_trade_candidate(
-            market="US", action="BUY", symbol="MSFT", name="마소",
-            price=420.0, stop_price=400.0, target_price=465.0,
-            allow_local_fallback=True, caller_source="UI", quota_ledger_path=ledger,
-        )
-    )
-    assert http_calls["count"] == 2
-    assert "예약 한도" in d3_ui_blocked.reason
-
-    # 5. BOT calls #1 and #2 -> allowed to use the 2 reserved slots (daily_used = 4/4)
-    for sym in ("MSFT", "META"):
-        asyncio.run(
-            ai_decider.evaluate_trade_candidate(
-                market="US", action="BUY", symbol=sym, name=sym,
-                price=300.0, stop_price=285.0, target_price=335.0,
-                allow_local_fallback=True, caller_source="BOT", quota_ledger_path=ledger,
-            )
-        )
-    assert http_calls["count"] == 4
-
-    # 6. BOT call #3 -> BLOCKED by daily_limit (4/4), 0 extra API calls, falls back cleanly!
-    d_cap = asyncio.run(
-        ai_decider.evaluate_trade_candidate(
-            market="US", action="BUY", symbol="GOOGL", name="알파벳",
-            price=180.0, stop_price=171.0, target_price=202.0,
-            allow_local_fallback=True, caller_source="BOT", quota_ledger_path=ledger,
-        )
-    )
-    assert http_calls["count"] == 4
-    assert "일일 한도" in d_cap.reason
+    def advice(ticker,source="UI"):
+        return asyncio.run(ai_decider._fast_advice("risk",{"symbol":ticker},source,ledger))
+    first=advice("NVDA")
+    assert first["status"]=="ok" and http_calls["count"]==1
+    assert advice("NVDA")["note"]==first["note"] and http_calls["count"]==1
+    assert advice("MA")["status"]=="ok" and http_calls["count"]==2
+    assert advice("AMZN")["status"]=="limit" and http_calls["count"]==2
+    assert advice("AMZN","BOT")["status"]=="ok"
+    assert advice("MSFT","BOT")["status"]=="ok"
+    assert advice("GOOGL","BOT")["status"]=="limit" and http_calls["count"]==4
 
     status = ai_decider.get_gemini_quota_status(ledger_path=ledger)
     assert status["daily_used"] == 4

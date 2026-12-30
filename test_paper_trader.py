@@ -235,3 +235,17 @@ def test_kr_partial_tp1_sells_half_and_converts_remainder_to_breakeven_runner(tm
     assert "005930" not in day3["holdings"]
     assert len(day3["closed_trades"]) == 2
     assert day3["closed_trades"][-1]["reason"] == "목표익절"
+
+@pytest.fixture(autouse=True)
+def simulated_approval(monkeypatch):
+    """These tests check accounting, fees and order sequencing after a valid decision."""
+    import paper_trader as paper
+    from ai_decider import AIDecision
+    def approve(**kw):
+        verdict = dict(status="ok",approved=True,score=88)
+        return AIDecision(True,88,"fixture","mock-astra",False,dict(gpt_primary=verdict,gpt_shadow=verdict))
+    monkeypatch.setattr(paper,"evaluate_trade_candidate_sync",approve)
+    monkeypatch.setattr(paper,"evaluate_gpt_exit_candidate_sync",approve)
+
+    from functools import partial
+    monkeypatch.setitem(globals(),"update_account",partial(paper.update_account,ai_evaluator=approve))

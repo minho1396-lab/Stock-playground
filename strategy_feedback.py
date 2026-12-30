@@ -1,7 +1,6 @@
 """Realized-outcome summaries for GPT Astra decisions.
 
-These summaries are evidence for later policy calibration. They do not change
-orders or GPT prompts automatically.
+These summaries are evidence for later policy calibration. Only fully closed positions inform later reviews.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ def summarize_gpt_shadow_outcomes(accounts: list[tuple[str, dict[str, Any]]]) ->
         lambda: {"pnl": 0.0, "notional": 0.0, "gpt_score": None, "gpt_approved": False, "chunks": 0}
     )
     for market, account in accounts:
-        for trade in account.get("closed_trades", account.get("trades", [])) or []:
+        for trade in completed_legs(account):
             astra = trade.get("astra_decision") or trade.get("gpt_shadow")
             if not isinstance(astra, dict) or astra.get("status") != "ok":
                 continue
@@ -26,6 +25,7 @@ def summarize_gpt_shadow_outcomes(accounts: list[tuple[str, dict[str, Any]]]) ->
                 "승인" if astra.get("approved") else "거절",
             )
             row = grouped[key]
+            row["date"] = max(row.get("date", ""), str(trade.get("sell_date", "")))
             row["pnl"] += float(trade.get("realized_pnl") or 0.0)
             row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
             row["gpt_score"] = astra.get("score")
@@ -66,12 +66,13 @@ def suggest_gpt_score_threshold(
     for bot_market, account in accounts:
         if bot_market != market:
             continue
-        for trade in account.get("closed_trades", account.get("trades", [])) or []:
+        for trade in completed_legs(account):
             astra = trade.get("astra_decision") or trade.get("gpt_shadow")
             if not isinstance(astra, dict) or astra.get("status") != "ok" or astra.get("score") is None:
                 continue
             key = str(trade.get("learning_id") or f"{trade.get('ticker')}:{trade.get('buy_date')}:{trade.get('buy_price')}")
             row = grouped.setdefault(key, {"pnl": 0.0, "notional": 0.0, "score": int(astra["score"]), "date": str(trade.get("sell_date", ""))})
+            row["date"] = max(row.get("date", ""), str(trade.get("sell_date", "")))
             row["pnl"] += float(trade.get("realized_pnl") or 0.0)
             row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
     samples = [r for r in grouped.values() if r["notional"] > 0]
@@ -109,3 +110,54 @@ def suggest_gpt_score_threshold(
         "baseline_avg_return_pct": round(baseline, 2),
         "validation_lift_pct_points": round(validated_lift, 2),
     }
+
+def completed_legs(account: dict[str, Any]):
+    """Do not train on the first half of a still open position."""
+    open_ids = {p.get("learning_id") for p in account.get("holdings", {}).values() if p.get("learning_id")}
+    for leg in account.get("closed_trades", account.get("trades", [])) or []:
+        if leg.get("learning_id") not in open_ids:
+            yield leg
+
+
+def outcome_context(market: str, account: dict[str, Any]) -> dict[str, Any]:
+    """Recompute on each review from the locked account, net of fees and partial exits."""
+    import math
+    samples = {}
+    for trade in completed_legs(account):
+        key = trade.get("learning_id")
+        entry = trade.get("gpt_shadow") or {}
+        if not key or not entry.get("approved") or entry.get("status") != "ok":
+            continue
+        if market == "UPBIT" and trade.get("strategy") != "swing":
+            continue
+        cost = float(trade.get("buy_price") or 0) * float(trade.get("shares") or 0)
+        pnl = trade.get("realized_pnl")
+        if cost <= 0 or pnl is None or not math.isfinite(cost + float(pnl)):
+            continue
+        row = samples.setdefault(key, {"cost": 0., "net": 0., "exit": "", "day": "", "score": entry.get("score")})
+        row["cost"] += cost
+        row["net"] += float(pnl)
+        row["day"] = str(trade.get("sell_date", ""))
+        row["exit"] = trade.get("reason") or "기타"
+    recent = sorted(samples.values(), key=lambda x: x["day"])[-100:]
+    out = {"closed": len(recent), "market": market}
+    if len(recent) < 10:
+        return out
+    def stats(rows):
+        return {"n": len(rows), "win_pct": round(100 * sum(t["net"] > 0 for t in rows) / len(rows), 1),
+                "mean_net_pct": round(100 * sum(t["net"]/t["cost"] for t in rows) / len(rows), 2)}
+    out.update(stats(recent))
+    for label, group in [("entry_75plus", [t for t in recent if (t["score"] or 0) >= 75]),
+                         ("entry_below75", [t for t in recent if (t["score"] or 0) < 75])]:
+        if len(group) >= 5:
+            out[label] = stats(group)
+    out["by_exit"] = {label: stats(group) for label in sorted({t["exit"] for t in recent})
+                      if len(group := [t for t in recent if t["exit"] == label]) >= 5}
+    if len(samples) >= 40:
+        data = account
+        if market == "UPBIT":
+            data = {**account, "closed_trades": [t for t in completed_legs(account) if t.get("strategy") == "swing"]}
+        suggestion = suggest_gpt_score_threshold([(market, data)], market=market)
+        if suggestion and suggestion["status"] == "validated_candidate":
+            out["holdout_observation"] = suggestion
+    return out

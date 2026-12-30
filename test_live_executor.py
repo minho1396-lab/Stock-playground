@@ -122,6 +122,10 @@ def test_ui_kill_switch_blocks_all_orders_persistently(monkeypatch, tmp_path):
 
 
 def test_bots_forward_buy_and_sell_to_broker_executor(monkeypatch, tmp_path):
+    from ai_decider import AIDecision
+    for module in ("us_paper_trader","upbit_paper_trader"):
+        for name in ("evaluate_trade_candidate_sync","evaluate_gpt_exit_candidate_sync"):
+            monkeypatch.setattr(module+"."+name,lambda **k:AIDecision(True,85,"fixture","mock-astra"))
     monkeypatch.setenv("AI_ENABLED", "false")
     monkeypatch.setenv("LIVE_TRADING", "false")
     monkeypatch.delenv("STOCK_BROKER", raising=False)

@@ -265,12 +265,12 @@ def test_dual_gemini_ai_filter_regime_cache_and_per_trade(tmp_path: Path) -> Non
         "tv_tags": "1m EMA9>21, 호가매수우위 1.80x, 체결강도 260%",
     }
 
-    # 1. Mode 1 ('regime_cache'): RISK_OFF blocks entry with 0 evaluator calls
+    # A cached opinion cannot override the per-trade review.
     eval_calls: list[str] = []
 
     def _spy_eval(**kwargs: Any) -> AIDecision:
         eval_calls.append(str(kwargs.get("symbol")))
-        return AIDecision(approved=True, score=80, reason="건별 통과", model="gemini-3.5-flash-lite")
+        return AIDecision(approved=len(eval_calls)>1, score=80, reason="건별 심사", model="mock-astra")
 
     risk_off = AIDecision(
         approved=False,
@@ -289,9 +289,9 @@ def test_dual_gemini_ai_filter_regime_cache_and_per_trade(tmp_path: Path) -> Non
         ai_evaluator=_spy_eval,
     )
     assert entries_blocked == []
-    assert eval_calls == []  # 0 per-trade calls
+    assert eval_calls == ["KRW-SOL"]
 
-    # 2. Mode 1 ('regime_cache'): BULL enters immediately with 0 evaluator calls
+    # An explicit approval is still required in a bull market.
     bull_regime = AIDecision(
         approved=True,
         score=76,
@@ -310,10 +310,11 @@ def test_dual_gemini_ai_filter_regime_cache_and_per_trade(tmp_path: Path) -> Non
     )
     assert len(entries_fast) == 1
     assert entries_fast[0]["ticker"] == "KRW-SOL"
-    assert eval_calls == []  # 0ms AI delay!
+    assert eval_calls == ["KRW-SOL","KRW-SOL"]
+    eval_calls.clear()
     acct = load_account(data_path)
     assert "KRW-SOL" in acct["holdings"]
-    assert "[장세캐시·0ms]" in acct["ai_decisions"][-1]["reason"]
+    assert "[Astra 최종판정]" in acct["ai_decisions"][-1]["reason"]
 
     # 3. Mode 2 ('per_trade'): calls evaluator before buying; rejects if AI says REJECT
     cand_xrp = {**cand, "ticker": "KRW-XRP", "name": "리플", "current_price": 3000.0, "stop_price": 2970.0, "target_price": 3060.0}
@@ -340,7 +341,7 @@ def test_dual_gemini_ai_filter_regime_cache_and_per_trade(tmp_path: Path) -> Non
     acct2 = load_account(data_path)
     assert "KRW-XRP" not in acct2["holdings"]
     assert "KRW-ADA" in acct2["holdings"]
-    assert "[건별심사]" in acct2["ai_decisions"][-1]["reason"]
+    assert "[Astra 최종판정]" in acct2["ai_decisions"][-1]["reason"]
 
 
 def test_persisted_ai_mode_toggle_and_heartbeat_status(tmp_path: Path) -> None:
@@ -348,17 +349,17 @@ def test_persisted_ai_mode_toggle_and_heartbeat_status(tmp_path: Path) -> None:
     status_path = tmp_path / "upbit_realtime_status.json"
     _save_account(new_account(), data_path)
 
-    # Default mode is speed-first regime_cache
-    assert resolve_scalp_ai_mode("") == SCALP_AI_MODE_REGIME_CACHE
-    assert get_effective_scalp_ai_mode(data_path) == SCALP_AI_MODE_REGIME_CACHE
+    # Per-trade review is mandatory.
+    assert resolve_scalp_ai_mode("") == SCALP_AI_MODE_PER_TRADE
+    assert get_effective_scalp_ai_mode(data_path) == SCALP_AI_MODE_PER_TRADE
 
     # Toggle to per_trade (2번) and confirm persisted
     assert set_scalp_ai_mode("per_trade", data_path) == SCALP_AI_MODE_PER_TRADE
     assert get_effective_scalp_ai_mode(data_path) == SCALP_AI_MODE_PER_TRADE
 
-    # Toggle back to regime_cache (1번)
-    assert set_scalp_ai_mode("regime_cache", data_path) == SCALP_AI_MODE_REGIME_CACHE
-    assert get_effective_scalp_ai_mode(data_path) == SCALP_AI_MODE_REGIME_CACHE
+    # Legacy settings cannot bypass review.
+    assert set_scalp_ai_mode("regime_cache", data_path) == SCALP_AI_MODE_PER_TRADE
+    assert get_effective_scalp_ai_mode(data_path) == SCALP_AI_MODE_PER_TRADE
 
     # Heartbeat liveness check
     now_epoch = 1_700_000_500.0
@@ -430,7 +431,8 @@ def test_evaluate_crypto_regime_caches_on_disk_and_blocks_btc_dump(
     assert (dec3.details or {}).get("regime") == "RISK_OFF"
 
 
-def test_realtime_exit_triggers_broker_and_updates_account(tmp_path: Path) -> None:
+def test_realtime_exit_triggers_broker_and_updates_account(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("upbit_realtime_scalper.evaluate_gpt_exit_candidate_sync",lambda **k:AIDecision(True,88,"fixture","mock-astra"))
     data_path = tmp_path / "upbit_paper.json"
     now = datetime(2026, 12, 27, 21, 0, tzinfo=KST)
     acct = new_account()
@@ -483,7 +485,8 @@ def test_realtime_exit_triggers_broker_and_updates_account(tmp_path: Path) -> No
     assert updated["closed_trades"][0]["realized_pnl"] > 0
 
 
-def test_fee_aware_anti_overtrading_pacing_and_caps(tmp_path: Path) -> None:
+def test_fee_aware_anti_overtrading_pacing_and_caps(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("upbit_realtime_scalper.evaluate_trade_candidate_sync",lambda **k:AIDecision(True,88,"fixture","mock-astra"))
     data_path = tmp_path / "upbit_paper.json"
     _save_account(new_account(), data_path)
     t0 = datetime(2026, 12, 27, 21, 0, tzinfo=KST)

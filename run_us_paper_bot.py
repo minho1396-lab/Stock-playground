@@ -2,6 +2,9 @@
 
 import logging
 import os
+import sys
+from datetime import datetime,time
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -16,7 +19,18 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    us_mode = os.getenv("US_BOT_MODE", "swing_mid_long").strip().lower() or "swing_mid_long"
+    intraday = "--session" in sys.argv
+    prepare = "--prepare" in sys.argv
+    now = datetime.now(ZoneInfo("America/New_York"))
+    if prepare and not time(6) <= now.time()<time(9,30):
+        return 0
+    if intraday and (now.weekday()>=5 or not time(9,30)<=now.time()<time(16)):
+        return 0
+    from live_executor import load_broker_ledger
+    if (os.getenv("LIVE_TRADING","false").lower() != "false" or
+            os.getenv("TRADING_KILL_SWITCH","false").lower()!="false" or load_broker_ledger().get("kill_switch")):
+        return 1
+    us_mode = "swing_daily"
     logging.info(
         "미국주식 봇 실행 시작: MODE=%s, AI_ENABLED=%s, GEMINI_MODEL=%s",
         us_mode,
@@ -24,7 +38,7 @@ def main() -> int:
         resolve_gemini_model(),
     )
     try:
-        account = run_daily_update(strategy_mode=us_mode)
+        account = run_daily_update(strategy_mode=us_mode,intraday=intraday,prepare=prepare)
     except Exception:
         logging.getLogger(__name__).exception("미국주식 가상투자 일일 업데이트 실패")
         return 1

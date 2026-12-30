@@ -1,8 +1,6 @@
 """Fast parallel 3-trading-day swing scanner for top 30 Korean leading stocks.
 
-Works immediately during market hours without waiting for KRX EOD settlement
-or requiring KRX_ID/KRX_PW login by combining yfinance daily OHLCV with
-real-time 3-day foreign/institutional flows from kr_realtime_flow.
+Kiwoom prices and the last three confirmed foreign/institution flow days.
 """
 
 from __future__ import annotations
@@ -14,7 +12,8 @@ from typing import Any
 
 import pandas as pd
 
-from kr_realtime_flow import fetch_stock_realtime_flow
+from datetime import datetime
+from kiwoom_market import market, KST
 from quant_ml_engine import predict_symbol_ml
 from swing_3day_engine import evaluate_3day_swing
 from us_paper_trader import USMarketDataAPI
@@ -82,8 +81,8 @@ def evaluate_kr_3day_stock(
         return None
     res = evaluate_3day_swing(
         frame,
-        foreign_3d_eok=foreign_3d_eok,
-        institution_3d_eok=institution_3d_eok,
+        foreign_3d_eok=foreign_3d_eok if pd.notna(foreign_3d_eok) else 0.,
+        institution_3d_eok=institution_3d_eok if pd.notna(institution_3d_eok) else 0.,
         market="KR",
     )
     if res.score < config.min_score:
@@ -94,7 +93,7 @@ def evaluate_kr_3day_stock(
         return None
     if res.rvol < config.min_rvol:
         return None
-    if config.require_positive_flow and (foreign_3d_eok + institution_3d_eok) <= 0:
+    if config.require_positive_flow and not (foreign_3d_eok + institution_3d_eok) > 0:
         return None
 
     sepa_label = "—"
@@ -135,7 +134,10 @@ def evaluate_kr_3day_stock(
         "Half-Kelly(%)": kelly_weight_pct,
         "추천 주수": rec_qty,
         "추천 금액": rec_amount,
-        "RSI(2)": res.rsi2,
+        "RSI(2)": res.rsi2, "RSI14":res.rsi14,
+        "기준봉": str(frame.index[-1])[:10], "거래량":float(frame.volume.iloc[-1]),
+        "거래대금 추정":round(res.close*float(frame.volume.iloc[-1])),
+        "RVOL 환산":"장중 추정" if res.rvol_projected else "관측",
         "RVOL": res.rvol,
         "일목추세": "통과" if res.ichimoku_bull else "미통과",
         "+DI": res.plus_di,
@@ -152,26 +154,6 @@ def evaluate_kr_3day_stock(
     }
 
 
-def _estimate_3d_flow_and_price(code: str, fallback_price: float) -> tuple[float, float, float | None]:
-    """Fetch recent 3-trading-day foreign/institution net buy (억원) and live price."""
-    try:
-        stock_flow = fetch_stock_realtime_flow(code, limit=3)
-        live_price = stock_flow.price if (stock_flow.price is not None and stock_flow.price > 0) else None
-        if not stock_flow.rows:
-            return 0.0, 0.0, live_price
-        f_won = sum(r.foreign_qty * (r.close or fallback_price) for r in stock_flow.rows[:3])
-        i_won = sum(r.institution_qty * (r.close or fallback_price) for r in stock_flow.rows[:3])
-        return round(f_won / 100_000_000.0, 1), round(i_won / 100_000_000.0, 1), live_price
-    except Exception:
-        return 0.0, 0.0, None
-
-
-def _estimate_3d_flow_eok(code: str, fallback_price: float) -> tuple[float, float]:
-    """Estimate recent 3-trading-day foreign & institution net buy (억원)."""
-    f_eok, i_eok, _ = _estimate_3d_flow_and_price(code, fallback_price)
-    return f_eok, i_eok
-
-
 def run_kr_fast_3day_scanner(
     config: KRFast3DayConfig | None = None,
     *,
@@ -180,7 +162,11 @@ def run_kr_fast_3day_scanner(
     universe: tuple[tuple[str, str, str, str], ...] = KR_LEADER_UNIVERSE,
 ) -> pd.DataFrame:
     cfg = config or KRFast3DayConfig()
-    provider = api or USMarketDataAPI()
+    provider = api or market()
+    if api is None:
+        day = provider.get_nearest_business_day_in_a_week()
+        dates = provider.index(end=day).tail(3).index.strftime("%Y%m%d").tolist()
+        today = datetime.now(KST).strftime("%Y%m%d")
 
     targets = [
         item for item in universe if not cfg.sectors or item[3] in cfg.sectors
@@ -191,23 +177,20 @@ def run_kr_fast_3day_scanner(
     def _scan_one(item: tuple[str, str, str, str]) -> dict[str, Any] | None:
         code, yf_symbol, name, sector = item
         try:
-            frame = provider.get_daily_ohlcv(yf_symbol, period=cfg.period)
+            frame = (provider.get_daily_ohlcv(yf_symbol,period=cfg.period) if api is not None
+                     else provider.kr_daily(code,today,live=True))
             if frame is None or len(frame) < 40:
                 return None
             frame = frame.copy()
             last_close = float(frame["close"].iloc[-1])
             if flow_estimator is not None:
                 f_eok, i_eok = flow_estimator(code, last_close)
-                live_price = None
+            elif api is None:
+                foreign,inst = provider.kr_flow(code,day,dates)
+                f_eok,i_eok = foreign/1e8,inst/1e8
             else:
-                f_eok, i_eok, live_price = _estimate_3d_flow_and_price(code, last_close)
-            if live_price is not None and live_price > 0:
-                last_idx = frame.index[-1]
-                frame.at[last_idx, "close"] = live_price
-                if live_price > float(frame.at[last_idx, "high"]):
-                    frame.at[last_idx, "high"] = live_price
-                if live_price < float(frame.at[last_idx, "low"]):
-                    frame.at[last_idx, "low"] = live_price
+                f_eok = i_eok = float("nan")
+            # Keep a single OHLCV observation. A newer quote must not rewrite an older bar.
             return evaluate_kr_3day_stock(
                 code,
                 name,

@@ -1204,7 +1204,7 @@ def process_realtime_entries(
                 "price": entry_price,
                 "shares": quantity,
                 "reason": entry_reason,
-                "ai_mode": effective_mode,
+                "ai_mode": resolve_scalp_ai_mode(ai_mode),
             }
             entries.append(entry_summary)
 

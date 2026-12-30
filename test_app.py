@@ -61,7 +61,13 @@ def test_invalid_secret_is_rejected():
     assert response.status_code == 401
 
 
-def test_dry_run_buy_is_accepted():
+@pytest.fixture
+def approved_signal(monkeypatch):
+    from ai_decider import AIDecision
+    monkeypatch.setattr("app.evaluate_trade_candidate_sync",lambda **k:AIDecision(True,88,"fixture","mock-astra"))
+
+
+def test_dry_run_buy_is_accepted(approved_signal):
     response = client.post(
         "/webhook/tradingview",
         json={
@@ -76,7 +82,7 @@ def test_dry_run_buy_is_accepted():
     assert response.json()["dry_run"] is True
 
 
-def test_duplicate_event_is_rejected():
+def test_duplicate_event_is_rejected(approved_signal):
     payload = {
         "secret": "test-secret-for-webhook-tests-123456789",
         "action": "BUY",
@@ -89,7 +95,7 @@ def test_duplicate_event_is_rejected():
     assert second.json()["duplicate"] is True
 
 
-def test_live_orders_are_blocked(monkeypatch):
+def test_live_orders_are_blocked(monkeypatch,approved_signal):
     monkeypatch.setenv("LIVE_TRADING", "true")
     monkeypatch.delenv("KIWOOM_APP_KEY", raising=False)
     monkeypatch.delenv("KIWOOM_APP_SECRET", raising=False)
@@ -367,7 +373,8 @@ def test_quota_label_removed_and_lazy_tabs_enabled():
 
     src = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
     assert "무료 API 일일 한도 모드" not in src
-    assert "오늘 사용 **{q_stat['daily_used']} / {q_stat['daily_limit']}회**" in src
+    assert "astra_ui.quota(st,get_gpt_quota_status())" in src
+    assert "daily_used" in Path(__file__).with_name("astra_ui.py").read_text(encoding="utf-8")
     assert 'key="mv_main_tab"' in src
     assert 'on_change="rerun"' in src
     for tab_check in (

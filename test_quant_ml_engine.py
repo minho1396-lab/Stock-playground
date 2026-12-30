@@ -240,7 +240,8 @@ def test_screeners_and_bots_expose_verified_sepa_ml_and_kelly(monkeypatch, tmp_p
     assert "SEPA" in us_row and "/" in str(us_row["SEPA"])
     assert "Half-Kelly(%)" in us_row and "2차목표($)" in us_row
 
-    # Verify US bot runs local Quant/ML fallback cleanly when AI_ENABLED=true without GEMINI_API_KEY
+    # Local signals alone cannot authorize a trade.
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("AI_ENABLED", "true")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     last_close = float(df["close"].iloc[-1])
@@ -269,7 +270,9 @@ def test_screeners_and_bots_expose_verified_sepa_ml_and_kelly(monkeypatch, tmp_p
         daily_frames={"NVDA": df},
     )
     assert len(acct.get("ai_decisions", [])) == 1
-    assert acct["ai_decisions"][0]["model"] in {"quant-ai-v2", "quant-ml-v3"}
+    assert not acct["ai_decisions"][0]["approved"]
+    assert acct["ai_decisions"][0]["gpt_shadow"]["status"]=="unavailable"
+    assert not acct["holdings"]
     if "NVDA" in acct["holdings"]:
         assert acct["holdings"]["NVDA"]["sepa_score"] == "7/8"
         assert acct["holdings"]["NVDA"]["ml_win_prob"] == 56.5

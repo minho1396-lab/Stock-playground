@@ -68,7 +68,7 @@ class USScannerConfig:
     max_rsi: float = 74.0
     min_rvol: float = 0.6
     sectors: tuple[str, ...] = ()
-    period: str = "5y"
+    period: str = "1y"
     max_workers: int = 8
     budget_usd: float = 1_000.0
 
@@ -151,6 +151,10 @@ def evaluate_us_stock(
             "셋업 유형": res.setup_type,
             **q_extra,
             "RSI(2)": res.rsi2,
+            "기준봉":str(frame.index[-1])[:10], "거래량":float(frame.volume.iloc[-1]),
+            "RVOL 환산":"장중 추정" if res.rvol_projected else "관측",
+            "일목추세":"통과" if res.ichimoku_bull else "미통과",
+            "+DI":res.plus_di, "-DI":res.minus_di, "ADX14":res.adx14,
             "RSI14": res.rsi14,
             "RVOL": res.rvol,
             "3일 기대폭(%)": res.expected_3d_move_pct,
@@ -203,7 +207,7 @@ def evaluate_us_stock(
         "TV 점수": result.confluence_score,
         "셋업 유형": result.grade.split(" ", 1)[0],
         **q_extra,
-        "RSI(2)": round(rsi_val, 1),
+        "기준봉":str(frame.index[-1])[:10], "거래량":float(frame.volume.iloc[-1]),
         "RSI14": round(rsi_val, 1),
         "RVOL": round(rvol_val, 2),
         "3일 기대폭(%)": round(((result.dynamic_target - result.close) / result.close) * 100.0, 1),

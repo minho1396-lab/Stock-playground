@@ -98,7 +98,8 @@ def test_analyze_tv_strategies_handles_korean_columns_and_builds_pro_chart():
 
     fig = _build_tv_pro_chart(result, "NVDA", currency="USD")
     assert len(fig.data) >= 8
-    assert fig.layout.height == 640
+    assert fig.layout.height >= 700
+    assert fig.layout.legend.font.size >= 14
 
 
 def test_extract_numbered_trade_points_marks_buy_and_sell_123():

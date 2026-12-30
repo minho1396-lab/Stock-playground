@@ -17,6 +17,10 @@ import pandas as pd
 
 from ai_decider import evaluate_gpt_exit_candidate_sync, evaluate_trade_candidate_sync
 from trade_logging import record_trade_event
+from strategy_feedback import outcome_context
+import swing_lab as lab
+from astra_research import reprice_buy
+import time
 
 INITIAL_CAPITAL = 10_000_000
 START_DATE = date(2026, 1, 1)
@@ -155,6 +159,7 @@ def _close_position(
 ) -> dict[str, Any]:
     shares = int(position["shares"])
     buy_cost = float(position["buy_price"]) * shares + float(position["buy_fee"])
+    price *= 1-position.get("paper_slip",0)
     gross_proceeds = price * shares
     sell_fee = gross_proceeds * SELL_FEE_RATE
     tax = gross_proceeds * SELL_TAX_RATE
@@ -180,7 +185,7 @@ def _close_position(
     )
     log_reason = detail_reason or ("-2 ATR 손절" if reason == "손절" else ("+3 ATR 목표익절" if reason == "목표익절" else reason))
     record_trade_event(
-        account,
+        account, trade_date=trade_date,
         side=reason,
         ticker=ticker,
         name=str(position["name"]),
@@ -211,6 +216,7 @@ def _partial_close_position(
     sold_buy_fee = round(orig_buy_fee * (sell_shares / orig_shares), 2)
     buy_p = float(position["buy_price"])
     buy_cost = buy_p * sell_shares + sold_buy_fee
+    price *= 1-position.get("paper_slip",0)
     gross_proceeds = price * sell_shares
     sell_fee = gross_proceeds * SELL_FEE_RATE
     tax = gross_proceeds * SELL_TAX_RATE
@@ -236,7 +242,7 @@ def _partial_close_position(
         }
     )
     record_trade_event(
-        account,
+        account, trade_date=trade_date,
         side="분할익절",
         ticker=ticker,
         name=str(position["name"]),
@@ -352,6 +358,7 @@ def update_account(
     enable_signal_exit: bool = False,
     enable_partial_tp: bool = False,
     held_frames: dict[str, pd.DataFrame] | None = None,
+    session: dict | None = None,
     candidate_frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Apply one close's exits, entries, and equity snapshot exactly once."""
@@ -369,14 +376,29 @@ def update_account(
     with _account_lock(path):
         account = load_account(path)
         last_date = account["last_updated_date"]
-        if last_date == date_key:
+        if session:
+            lab.paper_only()
+            broker_executor = None
+            if account.get("session",{}).get("day")!=date_key:
+                account["session"] = {"day":date_key,"reviewed":[]}
+            book = account["session"]
+            book.update(session)
+        if last_date == date_key and not session:
             LOGGER.info("가상계좌 %s 업데이트가 이미 완료되어 생략합니다.", date_key)
             return account
         if last_date and date_key < last_date:
             raise ValueError(f"가상계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요.")
 
         for ticker, position in list(account["holdings"].items()):
-            prices = _ohlc_for_day(api, ticker, date_key)
+            if session:
+                current = _kr_quote(ticker)
+                book.setdefault("held_ticks",{})[ticker] = current.get("timestamp") if current else None
+                if not current:
+                    candidates = candidates.head(0)
+                    continue
+                prices = dict.fromkeys(["시가","고가","저가","종가"],current["close"])
+            else:
+                prices = _ohlc_for_day(api, ticker, date_key)
             low_hit = prices["저가"] <= float(position["stop_price"])
             target_hit = prices["고가"] >= float(position["target_price"])
             closed_info: dict[str, Any] | None = None
@@ -396,6 +418,8 @@ def update_account(
                     "목표익절" if is_profit_stop else "손절",
                     detail_reason="단기스윙 본절/트레일링 익절" if is_profit_stop else None,
                 )
+            elif session and position.get("review_after",0)>time.time():
+                position["current_price"] = prices["종가"]
             elif target_hit:
                 fill_price = (
                     prices["시가"]
@@ -407,16 +431,23 @@ def update_account(
                     price=fill_price, buy_price=float(position["buy_price"]),
                     exit_signal="Astra가 승인한 매수 당시 목표가 도달",
                     tv_score=position.get("tv_score"), ohlcv=(held_frames or {}).get(ticker),
-                    caller_source="KR_PAPER_EXIT",
+                    caller_source="KR_PAPER_EXIT", feedback=outcome_context("KRX",account),
                 )
                 account.setdefault("ai_decisions", []).append({
                     "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
                     "ticker": ticker, "name": str(position.get("name", ticker)),
                     "action": "SELL", "approved": exit_check.approved,
                     "score": exit_check.score, "reason": exit_check.reason,
-                    "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                    "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                 })
-                account["ai_decisions"] = account["ai_decisions"][-100:]
+                lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["종가"])
+                if session:
+                    position["review_after"] = time.time()+1800
+                    latest = _kr_quote(ticker) if exit_check.approved else None
+                    if exit_check.approved:
+                        if not latest or latest["close"]<position["target_price"]:
+                            continue
+                        prices["종가"] = fill_price = latest["close"]
                 if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and int(position["shares"]) >= 2:
                     closed_info = _partial_close_position(
                         account, ticker, position, date_key, fill_price, prices["종가"]
@@ -435,14 +466,16 @@ def update_account(
                     position["current_price"] = prices["종가"]
             else:
                 sig_exit, sig_reason = (False, "")
-                if enable_signal_exit:
+                if enable_signal_exit and (not session or position["buy_date"]!=date_key):
                     kr_frame = (held_frames or {}).get(ticker)
                     kr_exit, kr_reason, new_stop = evaluate_kr_short_swing_exit(
                         position, prices, parsed_date, kr_frame
                     )
                     if new_stop is not None:
                         position["stop_price"] = new_stop
-                    if kr_exit:
+                    if session and kr_frame is not None and sum(kr_frame.index.strftime("%Y%m%d")>=position["buy_date"])>=10:
+                        sig_exit, sig_reason = True,"확정 일봉 10개 경과 · 보유 재심사"
+                    elif kr_exit:
                         sig_exit, sig_reason = True, kr_reason
                     elif kr_frame is not None:
                         from live_executor import evaluate_chart_sell_signal
@@ -453,17 +486,24 @@ def update_account(
                         market="KRX", symbol=ticker, name=str(position.get("name", ticker)),
                         price=prices["종가"], buy_price=float(position["buy_price"]),
                         exit_signal=sig_reason, tv_score=position.get("tv_score"),
-                        ohlcv=kr_frame, caller_source="KR_PAPER_EXIT",
+                        ohlcv=kr_frame, caller_source="KR_PAPER_EXIT", feedback=outcome_context("KRX",account),
                     )
                     account.setdefault("ai_decisions", []).append({
                         "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
                         "ticker": ticker, "name": str(position.get("name", ticker)),
                         "action": "SELL", "approved": exit_check.approved,
                         "score": exit_check.score, "reason": exit_check.reason,
-                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                     })
-                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["종가"])
+                    if session:
+                        position["review_after"] = time.time()+1800
                     if exit_check.approved:
+                        if session:
+                            latest = _kr_quote(ticker)
+                            if not latest:
+                                continue
+                            prices["종가"] = latest["close"]
                         closed_info = _close_position(
                             account, ticker, position, date_key, prices["종가"],
                             "시그널 매도", detail_reason=sig_reason,
@@ -489,30 +529,71 @@ def update_account(
                 account["broker_orders"] = account["broker_orders"][-100:]
 
         if not candidates.empty:
-            sorted_candidates = _rank_kr_short_swing_candidates(candidates)
+            sorted_candidates = candidates if session else _rank_kr_short_swing_candidates(candidates)
+            attempts = 0
+            funnel = book.setdefault("funnel",{}) if session else {}
+            previous = book.setdefault("buy_checks",{}) if session else {}
             for _, candidate in sorted_candidates.iterrows():
+                if session and attempts>=5:
+                    break
                 if len(account["holdings"]) >= MAX_HOLDINGS:
                     break
                 ticker = str(candidate["티커"]).zfill(6)
                 if ticker in account["holdings"]:
                     continue
-                close_price = float(candidate["현재가"])
+                if session:
+                    if any(r.get("ticker")==ticker and r.get("sell_date")==date_key for r in account["closed_trades"]):
+                        continue
+                    last_review = previous.get(ticker)
+                    if last_review and (last_review["count"]>=2 or time.time()-last_review["at"]<5400):
+                        funnel[ticker] = "이전 판정 유지"
+                        continue
+                    if ticker in book["reviewed"] and not last_review:
+                        continue
+                    q = session["tape"].get(ticker) if "tape" in session else _kr_quote(ticker)
+                    if not q or ("timestamp" in q and not 0<=time.time()-q["timestamp"]<=90):
+                        funnel[ticker] = "시세 미확인"
+                        continue
+                    close_price = q["close"]
+                else:
+                    close_price = float(candidate["현재가"])
                 stop_price = float(candidate["추천손절(-2ATR)"])
                 target_price = float(candidate["1차익절(+3ATR)"])
                 if not all(
                     math.isfinite(value) and value > 0
                     for value in (close_price, stop_price, target_price)
                 ) or not stop_price < close_price < target_price:
+                    if session:
+                        funnel[ticker] = "시세가 손절·목표 범위 밖"
                     LOGGER.warning("%s: 유효하지 않은 진입 가격으로 매수를 건너뜁니다.", ticker)
                     continue
 
+                ratio = (target_price-close_price)/(close_price-stop_price)
+                if session:
+                    if ratio<1.15:
+                        funnel[ticker] = "손익비 미달"
+                        continue
+                    if last_review and (close_price>=last_review["price"]*.99 or ratio<last_review["ratio"]+.25):
+                        funnel[ticker] = "가격·손익비 개선 대기"
+                        continue
                 slots_left = MAX_HOLDINGS - len(account["holdings"])
                 allocation = min(
                     float(account["cash"]) / slots_left,
                     INITIAL_CAPITAL * 0.2,
                 )
+                group = lab.group_for("KRX",ticker,candidate)
+                state_name = account.get("session",{}).get("regime","unknown")
+                if session:
+                    allocation = lab.allowance(account,"KRX",date_key,ticker,close_price,stop_price,
+                                               allocation,state_name,group)
+                    allocation *= float(candidate.get("_risk_scale",1))
+                    if allocation<=0:
+                        funnel[ticker] = "리스크 한도"
+                        continue
                 shares = math.floor(allocation / (close_price * (1.0 + BUY_FEE_RATE)))
                 if shares < 1:
+                    if session:
+                        funnel[ticker] = "모의 주문 수량 부족"
                     continue
                 notional = close_price * shares
                 buy_fee = notional * BUY_FEE_RATE
@@ -538,13 +619,48 @@ def update_account(
                     "caller_source": "KR_PAPER_BOT",
                 }
                 if ai_evaluator is None:
-                    ai_kwargs["allow_local_fallback"] = True
+                    ai_kwargs["feedback"] = outcome_context("KRX",account)
                     cand_ohlcv = (candidate_frames or {}).get(ticker)
                     if cand_ohlcv is None and held_frames:
                         cand_ohlcv = held_frames.get(ticker)
-                    if cand_ohlcv is not None:
-                        ai_kwargs["ohlcv"] = cand_ohlcv
+                    if cand_ohlcv is None or cand_ohlcv.empty or pd.Timestamp(cand_ohlcv.index[-1]).strftime("%Y%m%d") != (session["signal_day"] if session else date_key):
+                        if session:
+                            funnel[ticker] = "확정 일봉 누락"
+                        continue
+                    last = cand_ohlcv.iloc[-1]
+                    observed = float(last.get("close",last.get("종가",0)))
+                    if not math.isfinite(observed) or abs(observed-close_price) > close_price * (0.04 if session else 0.002):
+                        if session:
+                            funnel[ticker] = "확정봉 대비 가격 괴리"
+                        continue
+                    ai_kwargs["ohlcv"] = cand_ohlcv
+                if session:
+                    ai_kwargs["regime"] = state_name
+                    ai_kwargs["extra_context"] = f"시장={lab.STYLES[state_name]} · " + ai_kwargs["extra_context"]
+                    if q.get("volume"):
+                        ai_kwargs["extra_context"] += f" · 키움 장중 누적 거래량 {q['volume']:.0f}주"
+                        flow = q.get("flow")
+                        if flow:
+                            ai_kwargs["extra_context"] += (f" · 잠정 수급 {flow['as_of']} (일자 미제공, 참고용) "
+                                f"외인 {flow['foreign']} 기관 {flow['institution']}")
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
+                if session:
+                    status = ((ai_check.details or {}).get("gpt_primary") or {}).get("status")
+                    attempts += 1
+                    if status=="ok":
+                        if ticker not in book["reviewed"]:
+                            book["reviewed"].append(ticker)
+                        previous[ticker] = dict(count=(last_review or {}).get("count",0)+1,at=time.time(),
+                                                price=close_price,ratio=ratio)
+                    funnel[ticker] = "Astra 심사 완료" if status=="ok" else "Astra 심사 보류"
+                    if ai_check.approved:
+                        px,cap = lab.quote_fill("KRX",_kr_quote(ticker),"BUY",allocation)
+                        revised = reprice_buy(px,close_price,stop_price,target_price,cap,BUY_FEE_RATE,0)
+                        if revised:
+                            close_price,shares,notional,buy_fee = revised
+                            shares = int(shares)
+                        else:
+                            ai_check = type(ai_check)(False,ai_check.score,"시세 재확인 실패 · 미체결",ai_check.model,False,ai_check.details)
                 if not ai_check.skipped:
                     account.setdefault("ai_decisions", []).append(
                         {
@@ -556,14 +672,16 @@ def update_account(
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "gpt_shadow": (ai_check.details or {}).get("gpt_primary") or (ai_check.details or {}).get("gpt_shadow"),
                             "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
                             "entry_price": close_price,
                             "stop_price": stop_price,
                             "target_price": target_price,
                         }
                     )
-                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    lab.annotate(account,date_key,state_name,close_price)
+                    if session and status=="limit":
+                        break
                     if not ai_check.approved:
                         LOGGER.info("AI 필터 거절(%s %s): %s", ticker, name, ai_check.reason)
                         continue
@@ -594,6 +712,8 @@ def update_account(
                     holding_record["ai_reason"] = ai_check.reason
                     holding_record["gpt_shadow"] = (ai_check.details or {}).get("gpt_shadow")
                     holding_record["learning_id"] = f"KRX:{ticker}:{date_key}:{close_price:.4f}"
+                if session:
+                    holding_record.update(risk_group=group,regime=state_name,paper_slip=lab.COST["KRX"][2])
                 account["holdings"][ticker] = holding_record
                 entry_reason = (
                     f"스캔 통과 진입 · AI {ai_check.score}점 ({ai_check.reason})"
@@ -601,7 +721,7 @@ def update_account(
                     else "스캔 통과 진입"
                 )
                 record_trade_event(
-                    account,
+                    account, trade_date=date_key,
                     side="매수",
                     ticker=ticker,
                     name=name,
@@ -625,11 +745,24 @@ def update_account(
                     account.setdefault("broker_orders", []).append(b_rec)
                     account["broker_orders"] = account["broker_orders"][-100:]
 
+        if session:
+            book["quotes_seen"] = {}
+            for k,v in account["holdings"].items():
+                ts = book.get("held_ticks",{}).get(k)
+                book["quotes_seen"][k] = (f"{v['current_price']:,.0f}원 · {datetime.fromtimestamp(ts,ZoneInfo('Asia/Seoul')):%H:%M:%S}"
+                                          if ts else "신규 편입 또는 시세 미확인")
+            if book.get("scan_state")=="정상" and not book.get("selection",{}).get("eligible"):
+                book["scan_note"]="매수 검토 가능 후보 없음"
+            else:
+                book["scan_note"] = ("후보별 최근 상태 · "+" · ".join(f"{reason} {n}개" for reason,n in
+                __import__("collections").Counter(book.get("funnel",{}).values()).items())) if book.get("funnel") else "확정 일봉 후보 대기"
         equity = float(account["cash"]) + sum(
             float(position["current_price"]) * int(position["shares"])
             for position in account["holdings"].values()
         )
         initial_capital = float(account["initial_capital"])
+        if account["history"] and account["history"][-1]["date"]==date_key:
+            account["history"].pop()
         account["history"].append(
             {
                 "date": date_key,
@@ -638,87 +771,12 @@ def update_account(
             }
         )
         account["last_updated_date"] = date_key
+        if session:
+            lab.mark(account)
         _save_account(account, path)
+        if session:
+            lab.archive("KRX",account,date_key)
         return account
-
-
-class _KRPublicFallbackAPI:
-    """Public Yahoo/Naver OHLCV adapter used automatically if KRX login fails."""
-
-    def __init__(self, fetcher: Any | None = None) -> None:
-        self._fetcher = fetcher
-        self.frames: dict[str, pd.DataFrame] = {}
-
-    def _load_frame(self, ticker: str) -> pd.DataFrame:
-        code = str(ticker).zfill(6)
-        if code in self.frames:
-            return self.frames[code]
-        fetch_fn = self._fetcher
-        if fetch_fn is None:
-            from live_market_tracker import fetch_live_ohlcv
-
-            fetch_fn = fetch_live_ohlcv
-        last_exc: Exception | None = None
-        for suffix in (".KS", ".KQ"):
-            try:
-                frame = fetch_fn(f"{code}{suffix}", "일봉")
-                if frame is not None and not frame.empty:
-                    self.frames[code] = frame
-                    return frame
-            except Exception as exc:
-                last_exc = exc
-        raise RuntimeError(f"{code} 공용 일봉 데이터를 찾지 못했습니다: {last_exc}")
-
-    def latest_trade_date(self) -> str:
-        frame = self._load_frame("005930")
-        idx = pd.DatetimeIndex(frame.index)
-        return idx[-1].strftime("%Y%m%d")
-
-    def get_market_ohlcv(self, start_day: str, end_day: str, ticker: str) -> pd.DataFrame:
-        del start_day
-        frame = self._load_frame(ticker)
-        df = frame.copy()
-        idx = pd.DatetimeIndex(df.index)
-        if idx.tz is not None:
-            idx = idx.tz_convert(ZoneInfo("Asia/Seoul")).tz_localize(None)
-        df.index = idx.normalize()
-        target_ts = pd.Timestamp(datetime.strptime(end_day, "%Y%m%d"))
-        eligible = df[df.index <= target_ts]
-        if eligible.empty:
-            eligible = df.tail(1)
-        row = eligible.iloc[[-1]]
-        return pd.DataFrame(
-            {
-                "시가": row["open"].to_numpy(dtype=float),
-                "고가": row["high"].to_numpy(dtype=float),
-                "저가": row["low"].to_numpy(dtype=float),
-                "종가": row["close"].to_numpy(dtype=float),
-            },
-            index=row.index,
-        )
-
-
-def _adapt_fast_candidates_for_paper_bot(fast_df: pd.DataFrame) -> pd.DataFrame:
-    """Adapt kr_fast_scanner output columns into paper_trader.update_account() schema."""
-    if fast_df is None or fast_df.empty:
-        return pd.DataFrame()
-    df = fast_df.copy()
-    rename_map = {
-        "추천손절": "추천손절(-2ATR)",
-        "3일목표가": "1차익절(+3ATR)",
-        "3일 외인(억)": "외인(억)",
-        "3일 기관(억)": "기관(억)",
-    }
-    for src, dst in rename_map.items():
-        if src in df.columns and dst not in df.columns:
-            df[dst] = df[src]
-    if "RSI14" not in df.columns:
-        df["RSI14"] = df["RSI(2)"] if "RSI(2)" in df.columns else 50.0
-    if "외인(억)" not in df.columns:
-        df["외인(억)"] = 0.0
-    if "기관(억)" not in df.columns:
-        df["기관(억)"] = 0.0
-    return df
 
 
 def run_daily_update(
@@ -726,117 +784,144 @@ def run_daily_update(
     data_path: str | Path = DEFAULT_DATA_PATH,
     strategy_mode: str = "swing_3d",
 ) -> dict[str, Any]:
-    """Load local KRX credentials, scan candidates, and apply the daily update.
-
-    Automatically falls back to public Yahoo/Naver fast 3-day scanner if KRX login fails.
-    """
+    """Prepare confirmed Kiwoom bars or check the local paper portfolio."""
     from dataclasses import replace
     from dotenv import load_dotenv
 
     from kr_swing_scanner import (
         ScannerConfig,
         _get_stock_api,
-        _require_krx_credentials,
         get_recent_business_day,
         run_scanner,
     )
-    from live_executor import execute_signal_order
-    from live_market_tracker import fetch_live_ohlcv
 
     load_dotenv(Path(__file__).with_name(".env"), override=False)
 
-    api: Any = None
-    effective_date: str | None = None
-    candidates = pd.DataFrame()
-    use_public_fallback = False
-
-    try:
-        _require_krx_credentials()
-        api = _get_stock_api()
-        effective_date = trade_date or get_recent_business_day(api)
-    except Exception as exc:
-        LOGGER.warning("KRX 로그인/세션 실패(%s) — 공용 실시간 스캐너(kr_fast_scanner) 폴백으로 전환합니다.", exc)
-        use_public_fallback = True
-
-    if use_public_fallback:
-        fallback_api = _KRPublicFallbackAPI()
-        api = fallback_api
-        effective_date = trade_date or fallback_api.latest_trade_date()
-
-    assert effective_date is not None
-    parsed_date = datetime.strptime(effective_date, "%Y%m%d").date()
-    if parsed_date < START_DATE:
-        LOGGER.info(
-            "가상투자 시작일(%s) 이전이므로 업데이트를 생략합니다.",
-            START_DATE.isoformat(),
-        )
+    lab.paper_only()
+    tz = ZoneInfo("Asia/Seoul")
+    now = datetime.now(tz)
+    queue = Path(data_path).with_name("kr_swing_signals.json")
+    from session_watch import regular
+    if now.weekday()>=5 or (now.strftime("%Y%m%d") in {"20261231","20270101"}):
         return load_account(data_path)
+    if regular("KRX",now):
+        return _kr_session(data_path,queue,now)
+    if now.date().isoformat()=="2027-01-04" and now.hour==9:
+        return load_account(data_path)
+    if now.hour < 16 and not 6<=now.hour<9:
+        return load_account(data_path)
+
+    api = _get_stock_api()
+    effective_date = trade_date or get_recent_business_day(api)
+    parsed_date = datetime.strptime(effective_date,"%Y%m%d").date()
     account = load_account(data_path)
-    if account["last_updated_date"] == effective_date:
-        LOGGER.info("가상계좌 %s 업데이트가 이미 완료되어 스캔을 생략합니다.", effective_date)
+    if parsed_date < START_DATE or not (parsed_date==now.date() if now.hour>=16 else 0<(now.date()-parsed_date).days<=5):
         return account
-
-    if not use_public_fallback:
+    cfg = replace(ScannerConfig.from_environment(),strategy_mode=strategy_mode,request_delay_seconds=0.0)
+    candidates = run_scanner(cfg,end_date=effective_date,send_alert=False)
+    symbols = set(account["holdings"])
+    if not candidates.empty:
+        candidates = _rank_kr_short_swing_candidates(candidates).head(18)
+        symbols.update(candidates["티커"].astype(str).str.zfill(6))
+    frames = {}
+    for code in sorted(symbols):
         try:
-            scan_cfg = replace(
-                ScannerConfig.from_environment(),
-                strategy_mode=strategy_mode,
-                request_delay_seconds=0.0,
-            )
-            candidates = run_scanner(
-                scan_cfg,
-                end_date=effective_date,
-                send_alert=False,
-            )
+            frames[code] = api.kr_daily(code,effective_date).to_json(orient="split",date_format="iso")
+        except RuntimeError:
+            if code in account["holdings"]:
+                raise
+            LOGGER.warning("Kiwoom daily frame missing %s",code)
+    if symbols and not frames:
+        raise RuntimeError("키움 일봉 전체 누락")
+    index = api.index(end=effective_date)
+    if index.index[-1].date()!=parsed_date:
+        raise RuntimeError("키움 코스피 기준일 확인 필요")
+    state = lab.regime(index)
+    _save_account(dict(day=effective_date,regime=state,benchmark="^KS11",frames=frames,
+                       source="KIWOOM",prepared_for=now.strftime("%Y%m%d") if now.hour<9 else None,
+                       candidates=json.loads(candidates.to_json(orient="records"))),queue)
+    LOGGER.info("KRX next session prepared %s: %s candidates, %s frames, %s",effective_date,len(candidates),len(frames),state)
+    return account
+
+
+def _kr_quote(ticker):
+    from kiwoom_market import market
+    try:
+        return market().kr_quote(ticker)
+    except Exception as exc:
+        LOGGER.warning("Kiwoom KR quote unavailable %s (%s)",ticker,type(exc).__name__)
+        return None
+
+
+def _kr_session(data_path,queue,now):
+    from io import StringIO
+    account = load_account(data_path)
+    book = account.get("session",{})
+    from session_watch import regular
+    scan = regular("KRX",now,entry=True)
+    if not scan and not account["holdings"]:
+        return account
+    KST=ZoneInfo("Asia/Seoul")
+    session = dict(checked=now.isoformat(),source="KIWOOM",regime=book.get("regime","unknown"))
+    frames, candidates = {},pd.DataFrame()
+    session["scan_state"] = "신규 진입 종료" if not scan else "신호 파일 없음"
+    if scan and queue.is_file():
+        try:
+            payload = json.loads(queue.read_text(encoding="utf-8"))
+            day = datetime.strptime(payload["day"],"%Y%m%d").date()
+            session["scan_state"] = "기준일 또는 데이터 출처 불일치"
+            if payload.get("source")=="KIWOOM" and 0 < (now.date()-day).days <= 5 and payload.get("prepared_for") in (None,now.strftime("%Y%m%d")):
+                frames = {k:pd.read_json(StringIO(v),orient="split") for k,v in payload["frames"].items()}
+                for df in frames.values():
+                    df.index = pd.to_datetime(df.index)
+                session.update(scan_state="정상",selection=dict(total=0,with_bars=0,eligible=0,held=0),
+                               signal_day=payload["day"],regime=payload["regime"],benchmark=payload.get("benchmark"),last_scan=now.timestamp())
+                prior = set(book.get("reviewed",[])) if book.get("day")==now.strftime("%Y%m%d") else set()
+                df = pd.DataFrame(payload["candidates"])
+                if not df.empty:
+                    df["티커"] = df["티커"].astype(str).str.zfill(6)
+                    available = df[df["티커"].isin(set(frames)-set(account["holdings"]))]
+                    candidates = lab.rank(available,frames,session["regime"],"티커")
+                    session["selection"] = dict(total=len(df),with_bars=int(df["티커"].isin(frames).sum()),
+                        held=int(df["티커"].isin(account["holdings"]).sum()),eligible=len(candidates))
+                    if not candidates.empty:
+                        # Previously reviewed candidates come after the rest of the list.
+                        prior = set(book.get("reviewed",[])) if book.get("day")==now.strftime("%Y%m%d") else set()
+                        reviewed = candidates["티커"].isin(prior)
+                        candidates = pd.concat([candidates[~reviewed],candidates[reviewed]])
+        except (OSError,ValueError,KeyError,TypeError):
+            session["scan_state"]="신호 파일 해석 실패"
+            frames,candidates = {},pd.DataFrame()
+            LOGGER.warning("KRX cached signals unavailable")
+    from kiwoom_market import market,number,fresh_time
+    feed = {}
+    session.update(tape=feed,flow_state="잠정 수급 대기")
+    if not candidates.empty:
+        codes = candidates["티커"].tolist()
+        try:
+            provider = market()
+            quotes = provider.kr_snapshots(codes)
+            for t,r in quotes.items():
+                try:
+                    ts = fresh_time(r["dt"],r["cntr_tm"],datetime.now(KST),"090000","152000",90)
+                    px,vol = number(r["cur_prc"]),number(r["trde_qty"])
+                    if px and vol:
+                        feed[t]=dict(close=px,volume=vol,timestamp=ts)
+                except (ValueError,RuntimeError,KeyError):
+                    continue
+            if not feed:
+                session["scan_state"]="시세 지연 또는 거래 공백"
+            for t in list(feed):
+                try:
+                    flow=provider.provisional_flow(t,datetime.now(KST))
+                    if flow is not None:
+                        feed[t]["flow"]=flow
+                except Exception as exc:
+                    LOGGER.warning("Kiwoom flow %s %s",t,type(exc).__name__)
+                    break
+            session["flow_state"]=f"장중 잠정 {sum('flow' in v for v in feed.values())}/{len(feed)} · 미확인 시 마감 수급만 사용"
         except Exception as exc:
-            LOGGER.warning("KRX 스캐너 실행 실패(%s) — 공용 실시간 스캐너 폴백으로 전환합니다.", exc)
-            use_public_fallback = True
-            api = _KRPublicFallbackAPI()
-
-    if use_public_fallback:
-        from kr_fast_scanner import KRFast3DayConfig, run_kr_fast_3day_scanner
-
-        fast_df = run_kr_fast_3day_scanner(
-            KRFast3DayConfig(min_score=55, min_rvol=0.5)
-        )
-        candidates = _adapt_fast_candidates_for_paper_bot(fast_df)
-
-    held_frames: dict[str, pd.DataFrame] = {}
-    if strategy_mode in {"swing_3d", "tv_modern"}:
-        for held_ticker in account.get("holdings", {}):
-            code = str(held_ticker).zfill(6)
-            if isinstance(api, _KRPublicFallbackAPI) and code in api.frames:
-                held_frames[held_ticker] = api.frames[code]
-                continue
-            for suffix in (".KS", ".KQ"):
-                try:
-                    held_frames[held_ticker] = fetch_live_ohlcv(f"{code}{suffix}", "일봉")
-                    break
-                except Exception:
-                    continue
-
-    candidate_frames: dict[str, pd.DataFrame] = {}
-    if not candidates.empty and "티커" in candidates.columns:
-        for raw_t in list(candidates["티커"].astype(str).head(8)):
-            code = raw_t.zfill(6)
-            if isinstance(api, _KRPublicFallbackAPI) and code in api.frames:
-                candidate_frames[code] = api.frames[code]
-                continue
-            for suffix in (".KS", ".KQ"):
-                try:
-                    candidate_frames[code] = fetch_live_ohlcv(f"{code}{suffix}", "일봉")
-                    break
-                except Exception:
-                    continue
-
-    return update_account(
-        effective_date,
-        candidates,
-        api,
-        data_path,
-        broker_executor=execute_signal_order,
-        enable_signal_exit=(strategy_mode in {"swing_3d", "tv_modern"}),
-        enable_partial_tp=(strategy_mode in {"swing_3d", "tv_modern"}),
-        held_frames=held_frames,
-        candidate_frames=candidate_frames,
-    )
+            session["scan_state"]="시세 조회 오류 · "+type(exc).__name__
+            LOGGER.warning("Kiwoom snapshot unavailable %s", type(exc).__name__)
+    return update_account(now.date(),candidates,None,data_path,enable_signal_exit=bool(frames),
+                          enable_partial_tp=True,held_frames=frames,candidate_frames=frames,session=session)

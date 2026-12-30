@@ -7,7 +7,7 @@ Git so deployment pulls do not overwrite the server's paper-trading history.
 
 ## Run a daily update
 
-Set `KRX_ID` and `KRX_PW` in the local `.env`, then run:
+Set `KIWOOM_APP_KEY` and `KIWOOM_APP_SECRET` in the server environment. Keep `LIVE_TRADING=false`. `KIWOOM_IS_PAPER` selects the quote host matching the issued key. The local paper order path never submits a broker order. KR/US use Kiwoom quote endpoints. Crypto uses Upbit public market data. Then run:
 
 ```powershell
 .\.venv\Scripts\python.exe .\run_paper_bot.py

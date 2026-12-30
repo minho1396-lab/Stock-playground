@@ -1,0 +1,5 @@
+{"value": 1000, "at": "2026-03-04T09:59:59+09:00", "known_at": "2026-03-04T09:59:59+09:00", "status": "observed", "kind": "kr_point_v1", "source": "synthetic", "ticker": "000001", "field": "price"}
+{"value": 200, "at": "2026-03-04T09:59:59+09:00", "known_at": "2026-03-04T09:59:59+09:00", "status": "observed", "kind": "kr_point_v1", "source": "synthetic", "ticker": "000001", "field": "volume"}
+{"value": 5, "at": "2026-03-04T09:59:00+09:00", "known_at": "2026-03-04T09:59:00+09:00", "status": "provisional", "kind": "kr_point_v1", "source": "synthetic", "ticker": "000001", "field": "foreign"}
+{"value": 10, "at": "2026-03-04T09:59:00+09:00", "known_at": "2026-03-04T09:59:00+09:00", "status": "provisional", "kind": "kr_point_v1", "source": "synthetic", "ticker": "000001", "field": "institution"}
+{"value": 1010, "at": "2026-03-04T10:00:02+09:00", "known_at": "2026-03-04T10:00:02+09:00", "status": "observed", "ticker": "000001", "kind": "kr_point_v1", "source": "synthetic", "field": "price"}

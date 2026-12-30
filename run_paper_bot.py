@@ -20,6 +20,11 @@ def main() -> int:
         is_ai_enabled(),
         resolve_gemini_model(),
     )
+    import os
+    from live_executor import load_broker_ledger
+    if (os.getenv("LIVE_TRADING","false").lower()!="false" or os.getenv("TRADING_KILL_SWITCH","false").lower()!="false"
+            or load_broker_ledger().get("kill_switch")):
+        return 1
     try:
         account = run_daily_update(strategy_mode="swing_3d")
     except Exception:

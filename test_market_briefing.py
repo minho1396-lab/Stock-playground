@@ -56,34 +56,14 @@ def test_top_sectors_use_market_cap_weighted_returns():
 
 
 def test_briefing_keeps_other_indicators_when_sources_fail(monkeypatch):
-    def index_history(*args):
-        ticker = args[2]
-        if ticker == "1001":
-            raise RuntimeError("KOSPI endpoint failed")
-        return pd.DataFrame(
-            {"종가": range(100, 121)},
-            index=pd.date_range("2026-11-01", periods=21),
-        )
+    def index_history(code,day):
+        if code=="001":
+            raise RuntimeError("KOSPI unavailable")
+        return pd.DataFrame({"close":range(100,121)})
 
-    def net_purchases(*args, market, investor):
-        assert len(args) == 2
-        assert market == "ALL"
-        if investor == "외국인":
-            raise RuntimeError("foreign flow endpoint failed")
-        return pd.DataFrame({"순매수거래대금": [100_000_000, 100_000_000]})
-
-    def sector_classifications(*args):
-        market = args[1]
-        if market == "KOSPI":
-            raise RuntimeError("KOSPI classification endpoint failed")
-        return pd.DataFrame(
-            {
-                "종목명": ["A", "B"],
-                "업종명": ["반도체", "은행"],
-                "등락률": [1.0, -1.0],
-                "시가총액": [100_000_000, 100_000_000],
-            }
-        )
+    def sector_classifications(day,saved_only):
+        return pd.DataFrame({"시장":["KOSDAQ","KOSDAQ"],"종목명":["A","B"],
+            "업종명":["반도체","은행"],"등락률":[1.,-1.],"시가총액":[1e8,1e8]})
 
     class FakeTicker:
         def __init__(self, symbol):
@@ -96,12 +76,12 @@ def test_briefing_keeps_other_indicators_when_sources_fail(monkeypatch):
                 index=pd.date_range("2026-12-10", periods=2),
             )
 
-    fake_stock = SimpleNamespace(
-        get_index_ohlcv_by_date=index_history,
-        get_market_net_purchases_of_equities_by_ticker=net_purchases,
-        get_market_sector_classifications=sector_classifications,
-    )
-    monkeypatch.setitem(sys.modules, "pykrx", SimpleNamespace(stock=fake_stock))
+    fake_stock = SimpleNamespace(index=index_history,market_table=sector_classifications)
+    monkeypatch.setattr("market_briefing.get_market",lambda:fake_stock)
+    day=SimpleNamespace(bizdate="20261211")
+    flows=SimpleNamespace(kospi=day,kosdaq=day,total_foreign_eok=None,
+                          total_institution_eok=2.,total_individual_eok=1.)
+    monkeypatch.setattr("market_briefing.fetch_realtime_kr_flows",lambda:flows)
     monkeypatch.setitem(
         sys.modules,
         "yfinance",
@@ -120,16 +100,11 @@ def test_briefing_keeps_other_indicators_when_sources_fail(monkeypatch):
     assert briefing.sectors[0].name == "반도체"
 
 
-def test_briefing_survives_pykrx_import_failure(monkeypatch):
-    import builtins
-
-    real_import = builtins.__import__
-
-    def broken_pykrx_import(name, *args, **kwargs):
-        if name == "pykrx":
-            raise ValueError("KRX login server returned empty body")
-        return real_import(name, *args, **kwargs)
-
+def test_briefing_survives_kiwoom_unavailable(monkeypatch):
+    def missing():
+        raise RuntimeError("offline")
+    monkeypatch.setattr("market_briefing.get_market",missing)
+    monkeypatch.setattr("market_briefing.fetch_realtime_kr_flows",missing)
     class FakeTicker:
         def __init__(self, symbol):
             self.symbol = symbol
@@ -140,7 +115,6 @@ def test_briefing_survives_pykrx_import_failure(monkeypatch):
                 index=pd.date_range("2026-12-23", periods=2),
             )
 
-    monkeypatch.setattr(builtins, "__import__", broken_pykrx_import)
     monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(Ticker=FakeTicker))
 
     briefing = fetch_market_briefing("20261224")

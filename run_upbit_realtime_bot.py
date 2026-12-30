@@ -84,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    import os
+    if os.getenv("UPBIT_BOT_MODE","swing").lower() != "scalp":
+        return 0
     args = _parse_args(argv)
     eff_ai_mode = args.ai_mode or get_effective_scalp_ai_mode()
     logging.info(

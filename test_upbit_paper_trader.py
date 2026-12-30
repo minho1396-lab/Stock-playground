@@ -254,7 +254,7 @@ def test_entry_supports_fractional_quantity_and_persists_buy_log(tmp_path):
     assert account["trade_logs"][0]["fee_tax"] == pytest.approx(holding["buy_fee"])
     assert len(account["trade_logs"]) == 1
     assert account["trade_logs"][0]["side"] == "매수"
-    assert account["trade_logs"][0]["reason"] == "스캔 통과 진입"
+    assert account["trade_logs"][0]["reason"] == "스캔 통과 진입 · AI 88점 (fixture)"
     assert load_account(path)["trade_logs"] == account["trade_logs"]
 
 
@@ -456,7 +456,7 @@ def test_scalp_intraday_multiple_cycles_same_day_cooldown_and_broker(tmp_path):
         ]
     )
     a1 = update_scalp_account(
-        t1, cands1, {}, data_path=path, ai_evaluator=lambda **kw: type("D", (), {"skipped": True})(), broker_executor=_fake_broker
+        t1, cands1, {}, data_path=path, ai_evaluator=None, broker_executor=_fake_broker
     )
     assert "KRW-SOL" in a1["holdings"]
     assert a1["holdings"]["KRW-SOL"]["mode"] == "scalp"
@@ -469,7 +469,7 @@ def test_scalp_intraday_multiple_cycles_same_day_cooldown_and_broker(tmp_path):
         cands1,  # same coin still in candidates -> cooldown must prevent immediate re-entry!
         {"KRW-SOL": {"open": 201_000.0, "high": 205_000.0, "low": 200_500.0, "close": 204_500.0}},
         data_path=path,
-        ai_evaluator=lambda **kw: type("D", (), {"skipped": True})(),
+        ai_evaluator=None,
         broker_executor=_fake_broker,
     )
     assert "KRW-SOL" not in a2["holdings"]
@@ -525,7 +525,7 @@ def test_scalp_low_volatility_sleep_and_3_loss_circuit_breaker(tmp_path):
         ]
     )
     paused = update_scalp_account(
-        t_now, fresh_cand, {}, data_path=path, ai_evaluator=lambda **kw: type("D", (), {"skipped": True})()
+        t_now, fresh_cand, {}, data_path=path, ai_evaluator=None
     )
     assert "KRW-SOL" not in paused["holdings"]
     assert paused.get("scalp_circuit_until") is not None
@@ -533,7 +533,7 @@ def test_scalp_low_volatility_sleep_and_3_loss_circuit_breaker(tmp_path):
     # After 2+ hours pass -> circuit breaker clears and new entries resume cleanly!
     t_later = datetime(2026, 12, 27, 14, 15, tzinfo=KST)
     resumed = update_scalp_account(
-        t_later, fresh_cand, {}, data_path=path, ai_evaluator=lambda **kw: type("D", (), {"skipped": True})()
+        t_later, fresh_cand, {}, data_path=path, ai_evaluator=None
     )
     assert "KRW-SOL" in resumed["holdings"]
     assert resumed.get("scalp_circuit_until") is None
@@ -594,3 +594,14 @@ def test_reset_all_bots_resets_three_accounts_to_2026_01_01_and_preserves_kill_s
     assert lg["kill_switch"] is True
     assert lg["orders"] == []
     assert lg["daily_counts"] == {}
+
+@pytest.fixture(autouse=True)
+def simulated_approval(monkeypatch):
+    """These tests check accounting, fees and order sequencing after a valid decision."""
+    import upbit_paper_trader as paper
+    from ai_decider import AIDecision
+    def approve(**kw):
+        verdict = dict(status="ok",approved=True,score=88)
+        return AIDecision(True,88,"fixture","mock-astra",False,dict(gpt_primary=verdict,gpt_shadow=verdict))
+    monkeypatch.setattr(paper,"evaluate_trade_candidate_sync",approve)
+    monkeypatch.setattr(paper,"evaluate_gpt_exit_candidate_sync",approve)

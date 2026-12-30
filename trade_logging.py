@@ -18,6 +18,7 @@ def record_trade_event(
     realized_pnl: float | None = None,
     return_pct: float | None = None,
     event_time: datetime | None = None,
+    trade_date: str | None = None,
 ) -> None:
     kst = ZoneInfo("Asia/Seoul")
     ts = (
@@ -28,6 +29,7 @@ def record_trade_event(
     account.setdefault("trade_logs", []).append(
         {
             "timestamp": ts.isoformat(timespec="microseconds"),
+            "trade_date": trade_date,
             "side": side,
             "ticker": ticker,
             "name": name,

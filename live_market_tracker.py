@@ -282,6 +282,14 @@ def search_symbol_live(
 def _fetch_krx_live_quote(code: str, session: Any = requests, timeout: float = 4.0) -> LiveQuote | None:
     clean = code.strip().upper().replace("KRX:", "").replace(".KS", "").replace(".KQ", "").zfill(6)
     try:
+        if session is requests:
+            from kiwoom_market import market, number
+            r = market().kr_snapshots([clean])[clean]
+            price = number(r["cur_prc"])
+            if not price:
+                return None
+            return LiveQuote(symbol=clean,price=price,change_pct=number(r["flu_rt"],True),
+                market_status="키움",fetched_at=r["dt"]+" "+r["cntr_tm"])
         resp = session.get(
             NAVER_STOCK_BASIC_URL.format(code=clean),
             headers=NAVER_HEADERS,
@@ -308,6 +316,15 @@ def _fetch_krx_live_quote(code: str, session: Any = requests, timeout: float = 4
 
 
 def _fetch_us_live_quote(ticker: str) -> LiveQuote | None:
+    if not ticker.startswith("^") and "=" not in ticker:
+        from kiwoom_market import market,number
+        try:
+            r = market().us_snapshot(ticker)
+            return LiveQuote(symbol=ticker,price=number(r["cur_prc"]),change_pct=number(r["flu_rt"],True),
+                        market_status="키움",fetched_at=r["dt"]+" "+r["bid_tm"]+" ET")
+        except Exception as exc:
+            LOGGER.warning("Kiwoom US display quote unavailable %s (%s)",ticker,type(exc).__name__)
+            return None
     import yfinance as yf
 
     clean = ticker.strip().upper()
@@ -444,6 +461,19 @@ def fetch_live_ohlcv(
     """Load real OHLCV candles for 15분 / 1시간 / 4시간 / 일봉 / 주봉 across Upbit, KRX, and US."""
     sym = data_symbol.strip()
 
+    if session is requests and timeframe in {"일봉","주봉"} and not sym.startswith("KRW-"):
+        from kiwoom_market import market
+        if sym.endswith((".KS",".KQ")) or sym.isdigit():
+            f = market().kr_daily(sym.split(".")[0],datetime.now(KST).strftime("%Y%m%d"),live=True)
+        elif not sym.startswith("^") and "=" not in sym:
+            f = market().us_daily(sym,"1y")
+        else:
+            f = None
+        if f is not None:
+            if timeframe=="주봉":
+                return f.resample("W-FRI").agg(dict(open="first",high="max",low="min",close="last",volume="sum")).dropna()
+            return f
+
     # 1. Upbit crypto candles (exact native timeframes!)
     if sym.upper().startswith("KRW-"):
         endpoint_map = {
@@ -513,7 +543,7 @@ def fetch_live_ohlcv(
     if df.empty:
         # Fallback to daily if intraday unavailable for a sparse ticker
         if timeframe != "일봉":
-            return fetch_live_ohlcv(sym, "일봉", session=session)
+            raise RuntimeError(f"{sym} {timeframe} 봉이 부족합니다. 일봉을 선택하세요.")
         raise RuntimeError(f"{sym} 시세 데이터를 불러오지 못했습니다.")
 
     if resample_4h:
@@ -523,18 +553,8 @@ def fetch_live_ohlcv(
             .dropna(subset=["open", "high", "low", "close"])
         )
 
-    # Sync latest bar close with live Naver price for KRX stocks so chart matches KRX flow table!
-    if used_sym.endswith((".KS", ".KQ")) and not df.empty:
-        kr_code = used_sym.split(".", 1)[0]
-        live_q = _fetch_krx_live_quote(kr_code, session=session, timeout=3.0)
-        if live_q is not None and live_q.price > 0:
-            last_idx = df.index[-1]
-            df.at[last_idx, "close"] = live_q.price
-            if live_q.price > float(df.at[last_idx, "high"]):
-                df.at[last_idx, "high"] = live_q.price
-            if live_q.price < float(df.at[last_idx, "low"]):
-                df.at[last_idx, "low"] = live_q.price
-
+    # Keep live quote labels separate. Mixing a current tick into a previous or
+    # completed candle distorts the swing signal and its risk levels.
     return df
 
 

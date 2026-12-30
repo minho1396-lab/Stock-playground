@@ -7,6 +7,8 @@ import logging
 import math
 import os
 import tempfile
+import time
+from astra_research import reprice_buy
 from contextlib import contextmanager
 from datetime import date, datetime, time as dt_time
 from pathlib import Path
@@ -16,10 +18,12 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from ai_decider import evaluate_gpt_exit_candidate_sync, evaluate_trade_candidate_sync
+from ai_decider import bar_research, evaluate_gpt_exit_candidate_sync, evaluate_trade_candidate_sync
 from paper_trader import MAX_HOLDINGS
 from quant_ml_engine import predict_symbol_ml
 from trade_logging import record_trade_event
+from strategy_feedback import outcome_context
+import swing_lab as lab
 from tv_strategies import analyze_tv_strategies
 
 INITIAL_CAPITAL = 10_000.0
@@ -200,7 +204,7 @@ def _normalize_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 class USMarketDataAPI:
-    """yfinance-backed public market data provider for US equities."""
+    """Kiwoom US daily prices, with an injectable offline downloader."""
 
     def __init__(self, downloader: Any | None = None) -> None:
         self.downloader = downloader
@@ -211,20 +215,8 @@ class USMarketDataAPI:
     def get_daily_ohlcv(self, ticker: str, period: str = "6mo") -> pd.DataFrame:
         downloader = self.downloader
         if downloader is None:
-            try:
-                import yfinance as yf
-            except ImportError as exc:
-                raise RuntimeError(
-                    "yfinance가 설치되지 않았습니다. requirements.txt를 설치하세요."
-                ) from exc
-            frame = yf.download(
-                ticker,
-                period=period,
-                interval="1d",
-                auto_adjust=True,
-                progress=False,
-                threads=False,
-            )
+            from kiwoom_market import market
+            frame = market().us_daily(ticker,period)
         else:
             frame = downloader(ticker, period=period)
         normalized = _normalize_ohlcv(frame)
@@ -648,6 +640,7 @@ def _close_position(
 ) -> dict[str, Any]:
     quantity = float(position["shares"])
     buy_cost = float(position["buy_price"]) * quantity + float(position["buy_fee"])
+    price *= 1-position.get("paper_slip",0)
     gross_proceeds = price * quantity
     sell_fee = gross_proceeds * SELL_FEE_RATE
     net_proceeds = gross_proceeds - sell_fee
@@ -673,7 +666,7 @@ def _close_position(
     )
     log_reason = detail_reason or ("-2 ATR 손절" if trade_label == "손절" else ("+3 ATR 목표익절" if trade_label == "목표익절" else trade_label))
     record_trade_event(
-        account,
+        account, trade_date=trade_date,
         side=trade_label,
         ticker=ticker,
         name=str(position["name"]),
@@ -698,12 +691,13 @@ def _partial_close_position(
 ) -> dict[str, Any]:
     """Take 50% partial profit at TP1 and convert remaining 50% into a risk-free runner."""
     orig_qty = float(position["shares"])
-    sell_qty = round(orig_qty * 0.5, 4)
+    sell_qty = math.floor(orig_qty * 0.5) if orig_qty>=2 else round(orig_qty * .5,4)
     rem_qty = round(orig_qty - sell_qty, 4)
     orig_buy_fee = float(position["buy_fee"])
     sold_buy_fee = round(orig_buy_fee * (sell_qty / orig_qty), 4)
     buy_p = float(position["buy_price"])
     buy_cost = buy_p * sell_qty + sold_buy_fee
+    price *= 1-position.get("paper_slip",0)
     gross_proceeds = price * sell_qty
     sell_fee = gross_proceeds * SELL_FEE_RATE
     net_proceeds = gross_proceeds - sell_fee
@@ -728,7 +722,7 @@ def _partial_close_position(
         }
     )
     record_trade_event(
-        account,
+        account, trade_date=trade_date,
         side="분할익절",
         ticker=ticker,
         name=str(position["name"]),
@@ -769,6 +763,7 @@ def update_account(
     enable_partial_tp: bool = False,
     exit_style: str = "chart",
     earnings_checker: Any | None = None,
+    session: dict | None = None,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -787,7 +782,20 @@ def update_account(
         if parsed_date < _account_start_date(account):
             return account
         last_date = account["last_updated_date"]
-        same_day_rescan = last_date == date_key and force_rescan
+        same_day_rescan = last_date == date_key and force_rescan and not session
+        if session:
+            lab.paper_only()
+            broker_executor = None
+            if account.get("session",{}).get("day") != date_key:
+                account["session"] = {"day":date_key,"reviewed":[]}
+            book = account["session"]
+            book.update(session)
+            def fresh(ticker):
+                now = datetime.now(NY_TZ)
+                age = now.timestamp() - daily_bars.get(ticker,{}).get("timestamp",0)
+                return (now.date() == parsed_date and dt_time(9,30) <= now.time() < dt_time(16)
+                        and 0 <= age <= 180 and os.getenv("LIVE_TRADING","false").lower()=="false")
+
         if last_date == date_key and not force_rescan:
             LOGGER.info("미국주식 가상계좌 %s 업데이트가 이미 완료되었습니다.", date_key)
             return account
@@ -798,6 +806,9 @@ def update_account(
 
         if not same_day_rescan:
             for ticker, position in list(account["holdings"].items()):
+                if session and not fresh(ticker):
+                    candidates = candidates.head(0)
+                    continue
                 if ticker not in daily_bars:
                     raise RuntimeError(
                         f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다."
@@ -820,6 +831,8 @@ def update_account(
                         "목표익절" if is_profit_stop else "손절",
                         detail_reason="중장기 트레일링 수익확정" if is_profit_stop else None,
                     )
+                elif session and position.get("review_after",0) > datetime.now(NY_TZ).timestamp():
+                    position["current_price"] = round(prices["close"],4)
                 elif prices["high"] >= target_price:
                     fill_price = (
                         prices["open"] if prices["open"] > target_price else target_price
@@ -829,17 +842,28 @@ def update_account(
                         price=fill_price, buy_price=float(position["buy_price"]),
                         exit_signal="Astra가 승인한 매수 당시 목표가 도달",
                         tv_score=position.get("tv_score"), ohlcv=(daily_frames or {}).get(ticker),
-                        caller_source="US_PAPER_EXIT",
+                        caller_source="US_PAPER_EXIT", feedback=outcome_context("US",account),
                     )
                     account.setdefault("ai_decisions", []).append({
                         "timestamp": datetime.now(NY_TZ).isoformat(timespec="seconds"),
                         "ticker": ticker, "name": str(position.get("name", ticker)),
                         "action": "SELL", "approved": exit_check.approved,
                         "score": exit_check.score, "reason": exit_check.reason,
-                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                     })
-                    account["ai_decisions"] = account["ai_decisions"][-100:]
-                    if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and float(position["shares"]) >= 0.0004:
+                    lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
+                    if session:
+                        position["review_after"] = datetime.now(NY_TZ).timestamp() + 1800
+                        position["current_price"] = prices["close"]
+                        if exit_check.approved:
+                            latest = _session_bar(ticker)
+                            if not latest or latest["close"] < target_price or latest["timestamp"]<daily_bars[ticker]["timestamp"]:
+                                continue
+                            daily_bars[ticker] = prices = latest
+                            fill_price = prices["close"]
+                        if not fresh(ticker):
+                            continue
+                    if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and float(position["shares"]) >= 2:
                         closed_info = _partial_close_position(
                             account, ticker, position, date_key, fill_price, prices["close"]
                         )
@@ -868,22 +892,34 @@ def update_account(
                         else:
                             from live_executor import evaluate_chart_sell_signal
 
-                            sig_exit, sig_reason = evaluate_chart_sell_signal(daily_frames[ticker])
-                    if sig_exit:
+                            history = daily_frames[ticker]
+                            sig_exit, sig_reason = evaluate_chart_sell_signal(history)
+                            if session and sum(history.index.strftime("%Y%m%d")>=position["buy_date"])>=10:
+                                sig_exit, sig_reason = True,"확정 일봉 10개 경과 · 보유 재심사"
+                    if sig_exit and (not session or position["buy_date"] != date_key):
                         exit_check = evaluate_gpt_exit_candidate_sync(
                             market="US", symbol=ticker, name=str(position.get("name", ticker)),
                             price=prices["close"], buy_price=float(position["buy_price"]),
                             exit_signal=sig_reason, tv_score=position.get("tv_score"),
-                            ohlcv=(daily_frames or {}).get(ticker), caller_source="US_PAPER_EXIT",
+                            ohlcv=(daily_frames or {}).get(ticker), caller_source="US_PAPER_EXIT", feedback=outcome_context("US",account),
                         )
                         account.setdefault("ai_decisions", []).append({
                             "timestamp": datetime.now(NY_TZ).isoformat(timespec="seconds"),
                             "ticker": ticker, "name": str(position.get("name", ticker)),
                             "action": "SELL", "approved": exit_check.approved,
                             "score": exit_check.score, "reason": exit_check.reason,
-                            "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                            "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                         })
-                        account["ai_decisions"] = account["ai_decisions"][-100:]
+                        lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
+                        if session:
+                            position["review_after"] = datetime.now(NY_TZ).timestamp() + 1800
+                            if exit_check.approved:
+                                latest = _session_bar(ticker)
+                                if not latest or latest["timestamp"]<daily_bars[ticker]["timestamp"]:
+                                    continue
+                                daily_bars[ticker] = prices = latest
+                            if not fresh(ticker):
+                                continue
                         if exit_check.approved:
                             closed_info = _close_position(
                                 account, ticker, position, date_key, prices["close"],
@@ -925,11 +961,17 @@ def update_account(
                 ordered = candidates.sort_values(
                     "dollar_volume", ascending=False, kind="stable"
                 )
+            if session:
+                ordered = candidates
             for _, candidate in ordered.iterrows():
                 if len(account["holdings"]) >= MAX_HOLDINGS:
                     break
                 ticker = str(candidate["ticker"]).upper()
                 if ticker in account["holdings"]:
+                    continue
+                if session and (not fresh(ticker) or
+                                (ticker in book["reviewed"] and not lab_recheck(book,ticker,daily_bars[ticker]["close"])) or
+                                any(t.get("sell_date")==date_key and t["ticker"]==ticker for t in account["closed_trades"])):
                     continue
                 if earnings_checker is not None:
                     near_earn, earn_msg = earnings_checker(ticker, parsed_date)
@@ -951,9 +993,17 @@ def update_account(
                     float(account["cash"]) / slots_left,
                     INITIAL_CAPITAL * 0.2,
                 )
+                group = lab.group_for("US",ticker,candidate)
+                state_name = account.get("session",{}).get("regime","unknown")
+                if session:
+                    allocation = lab.allowance(account,"US",date_key,ticker,close_price,stop_price,
+                                               allocation,state_name,group)
+                    allocation *= float(candidate.get("_risk_scale",1))
+                    if allocation<=0:
+                        continue
                 quantity = math.floor(
-                    allocation / (close_price * (1.0 + BUY_FEE_RATE)) * 10_000
-                ) / 10_000
+                    allocation / (close_price * (1.0 + BUY_FEE_RATE))
+                )
                 if quantity <= 0:
                     continue
                 gross_cost = close_price * quantity
@@ -978,8 +1028,37 @@ def update_account(
                 }
                 if ai_evaluator is None:
                     ai_kwargs["ohlcv"] = (daily_frames or {}).get(ticker)
-                    ai_kwargs["allow_local_fallback"] = True
+                    ai_kwargs["feedback"] = outcome_context("US",account)
+                if session:
+                    ai_kwargs["regime"] = state_name
+                    ai_kwargs["extra_context"] = f"시장={lab.STYLES[state_name]} · " + ai_kwargs["extra_context"]
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
+                if session:
+                    state = ((ai_check.details or {}).get("gpt_primary") or {}).get("status")
+                    if state == "limit":
+                        book["limited"] = True
+                    if state in {"ok","invalid"}:
+                        if ticker not in book["reviewed"]:
+                            book["reviewed"].append(ticker)
+                        entry = book.setdefault("buy_checks",{})
+                        entry[ticker]=dict(at=time.time(),price=close_price,count=entry.get(ticker,{}).get("count",0)+1)
+                    if ai_check.approved:
+                        original = daily_bars[ticker]
+                        latest = _session_bar(ticker)
+                        if latest:
+                            daily_bars[ticker] = latest
+                        px,cap = lab.quote_fill("US",latest,"BUY",allocation)
+                        revised = reprice_buy(px,close_price,stop_price,target_price,cap,BUY_FEE_RATE,0)
+                        if revised and fresh(ticker) and latest["timestamp"] >= original["timestamp"]:
+                            close_price,quantity,gross_cost,buy_fee = revised
+                            quantity = int(quantity)
+                        else:
+                            ai_check = type(ai_check)(False,ai_check.score,"승인 후 시세·가격 범위 재확인 실패 · 미체결",
+                                                     ai_check.model,False,ai_check.details)
+                    verdict = (ai_check.details or {}).get("gpt_primary")
+                    if verdict:
+                        verdict["quote_to_decision_ms"] = round(1000*(time.time()-session["quotes_at"]))
+
                 if not ai_check.skipped:
                     account.setdefault("ai_decisions", []).append(
                         {
@@ -991,14 +1070,16 @@ def update_account(
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "gpt_shadow": (ai_check.details or {}).get("gpt_primary") or (ai_check.details or {}).get("gpt_shadow"),
                             "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
                             "entry_price": close_price,
                             "stop_price": stop_price,
                             "target_price": target_price,
                         }
                     )
-                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    lab.annotate(account,date_key,state_name,close_price)
+                    if session and state=="limit":
+                        break
                     if not ai_check.approved:
                         LOGGER.info("미국주식 AI 필터 거절(%s): %s", ticker, ai_check.reason)
                         continue
@@ -1035,6 +1116,8 @@ def update_account(
                     holding_record["ai_reason"] = ai_check.reason
                     holding_record["gpt_shadow"] = (ai_check.details or {}).get("gpt_shadow")
                     holding_record["learning_id"] = f"US:{ticker}:{date_key}:{close_price:.4f}"
+                if session:
+                    holding_record.update(risk_group=group,regime=state_name,paper_slip=lab.COST["US"][2])
                 account["holdings"][ticker] = holding_record
                 reason_parts = ["스캔 통과 진입"]
                 if tv_score is not None and pd.notna(tv_score) and tv_tags:
@@ -1043,7 +1126,7 @@ def update_account(
                     reason_parts.append(f"AI {ai_check.score}점 ({ai_check.reason})")
                 entry_reason = " · ".join(reason_parts)
                 record_trade_event(
-                    account,
+                    account, trade_date=date_key,
                     side="매수",
                     ticker=ticker,
                     name=name,
@@ -1079,13 +1162,32 @@ def update_account(
                 4,
             ),
         }
-        if same_day_rescan and account["history"] and account["history"][-1].get("date") == date_key:
+        if account["history"] and account["history"][-1].get("date") == date_key:
             account["history"][-1] = snapshot
         else:
             account["history"].append(snapshot)
         account["last_updated_date"] = date_key
+        if session:
+            lab.mark(account)
         _save_account(account, path)
+        if session:
+            lab.archive("US",account,date_key)
         return account
+
+
+def lab_recheck(book,ticker,price):
+    from session_watch import can_review
+    prev=book.get("buy_checks",{}).get(ticker)
+    return bool(prev and can_review(prev,price,time.time()))
+
+
+def _session_bar(symbol):
+    from kiwoom_market import market
+    try:
+        return market().us_quote(symbol)
+    except Exception as exc:
+        LOGGER.warning("Kiwoom US quote unavailable %s (%s)",symbol,type(exc).__name__)
+        return None
 
 
 def run_daily_update(
@@ -1094,11 +1196,15 @@ def run_daily_update(
     as_of: datetime | None = None,
     strategy_mode: str = "classic",
     force_rescan: bool = False,
+    intraday: bool = False,
+    prepare: bool = False,
 ) -> dict[str, Any]:
     from concurrent.futures import ThreadPoolExecutor
 
     provider = api or USMarketDataAPI()
-    fetch_period = "1y" if (api is None and strategy_mode == "swing_mid_long") else "6mo"
+    if api is None:
+        strategy_mode = "swing_daily"
+    fetch_period = "6mo"
 
     def _get_ohlcv(sym: str) -> pd.DataFrame:
         if api is None:
@@ -1106,25 +1212,77 @@ def run_daily_update(
         return provider.get_daily_ohlcv(sym)
 
     now_ny = as_of or datetime.now(NY_TZ)
+    account = load_account(data_path)
+    if api is None:
+        lab.paper_only()
+        if not prepare:
+            intraday = True
+    session = None
+    if prepare and (now_ny.weekday()>=5 or not dt_time(6) <= now_ny.time() < dt_time(9,30)):
+        return account
+    if intraday:
+        if not (now_ny.weekday()<5 and dt_time(9,30)<=now_ny.time()<dt_time(16)):
+            return account
+        from session_watch import regular,quote_marks
+        if not regular("US",now_ny):
+            return account
+        benchmark_ok=bool(_session_bar(SPY_TICKER))
+        session = {"checked":now_ny.isoformat(timespec="seconds"),"source":"KIWOOM"}
+        book = account.get("session",{})
+        if not benchmark_ok:
+            session["scan_note"]="키움 SPY 최신 체결 대기 · 신규 심사 보류"
+            session["candidates"]=None
+            session["regime"] = book.get("regime","unknown")
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                quotes = {t:q for t,q in zip(account["holdings"],pool.map(_session_bar,account["holdings"])) if q}
+            session["quotes_seen"]=quote_marks(account["holdings"],quotes)
+            return update_account(now_ny.date(),pd.DataFrame(),quotes,data_path,force_rescan=True,
+                                  session=session, enable_partial_tp=True)
+        force_rescan = True
     spy_history = closed_us_daily_candles(
         _get_ohlcv(SPY_TICKER),
         as_of=now_ny,
     )
     if spy_history.empty:
         raise RuntimeError("SPY 확정 일봉 데이터를 찾지 못했습니다.")
-    trade_day = spy_history.index[-1].date()
+    signal_day = spy_history.index[-1].date()
+    trade_day = now_ny.date() if intraday or prepare else signal_day
+    if (intraday or prepare) and not 0 < (trade_day-signal_day).days <= 5:
+        raise RuntimeError("미국 기준 일봉 확인 필요")
     trade_date = trade_day.strftime("%Y%m%d")
     account = load_account(data_path)
     if trade_day < _account_start_date(account):
         LOGGER.info("미국주식 봇 시작 기준일 이전이므로 업데이트를 생략합니다.")
         return account
-    if account["last_updated_date"] == trade_date and not (
+    if (account["last_updated_date"] or "") > trade_date:
+        return account
+    if not intraday and account["last_updated_date"] == trade_date and not (
         force_rescan and len(account["holdings"]) < MAX_HOLDINGS
     ):
         LOGGER.info("미국주식 가상계좌 %s 업데이트가 이미 완료되었습니다.", trade_date)
         return account
 
     universe = provider.get_universe()
+    from io import StringIO
+    cache_path = Path(data_path).with_name("us_swing_signals.json")
+    cache = None
+    model = Path(__file__).resolve().parent/"data"/"quant_models"/"model_US.joblib"
+    cache_key = [trade_date,signal_day.isoformat(),strategy_mode,[t["ticker"] for t in universe],
+                 "kiwoom-daily-v4", model.stat().st_mtime_ns if model.exists() else 0]
+    if intraday and cache_path.exists():
+        try:
+            payload = json.loads(cache_path.read_text("utf-8"))
+            if payload.get("key")==cache_key:
+                cache = {t:pd.read_json(StringIO(table),orient="split") for t,table in payload["frames"].items()}
+                for symbol,frame in cache.items():
+                    frame.index = pd.to_datetime(frame.index)
+                    frozen = payload.get("research",{}).get(symbol)
+                    if frozen and abs(float(frame["close"].iloc[-1])-frozen["close"])<1e-5:
+                        frame.attrs["us_bar_research"] = frozen
+                if any(frame.empty or frame.index[-1].date()!=signal_day for frame in cache.values()):
+                    cache = None
+        except (ValueError,TypeError,KeyError,OSError,IndexError):
+            cache = None
     spy_is_bullish = (
         _market_bullish_mid_long(spy_history)
         if strategy_mode == "swing_mid_long"
@@ -1135,6 +1293,8 @@ def run_daily_update(
 
     def _fetch_one(ticker: str) -> tuple[str, pd.DataFrame | None]:
         try:
+            if cache and ticker in cache:
+                return ticker,cache[ticker]
             frame = closed_us_daily_candles(
                 _get_ohlcv(ticker),
                 as_of=now_ny,
@@ -1146,33 +1306,106 @@ def run_daily_update(
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         for ticker, frame in pool.map(_fetch_one, [item["ticker"] for item in universe]):
-            if frame is None or frame.empty or frame.index[-1].date() != trade_day:
+            if frame is None or frame.empty or frame.index[-1].date() != signal_day:
                 continue
             frames[ticker] = frame
             bars[ticker] = frame.iloc[-1].to_dict()
 
     for ticker in account["holdings"]:
         if ticker not in bars:
+            if intraday:
+                continue
             held_frame = closed_us_daily_candles(
                 _get_ohlcv(ticker),
                 as_of=now_ny,
             )
-            if held_frame.empty or held_frame.index[-1].date() != trade_day:
+            if held_frame.empty or held_frame.index[-1].date() != signal_day:
                 raise RuntimeError(
                     f"{ticker} 보유 종목의 미국주식 확정 일봉 데이터를 찾지 못했습니다."
                 )
             frames[ticker] = held_frame
             bars[ticker] = held_frame.iloc[-1].to_dict()
 
-    candidates = scan_candidates(
-        universe,
-        frames,
-        spy_is_bullish,
-        strategy_mode=strategy_mode,
-        spy_frame=spy_history,
-    )
-    from live_executor import execute_signal_order
+    if cache and len(cache)==len(frames) and payload.get("bull")==bool(spy_is_bullish):
+        candidates = pd.DataFrame(payload["candidates"])
+    else:
+        candidates = scan_candidates(universe,frames,spy_is_bullish,strategy_mode=strategy_mode,spy_frame=spy_history)
+        if (prepare or intraday) and frames:
+            research = {}
+            if prepare:
+                to_prepare = set(account["holdings"])
+                if not candidates.empty:
+                    to_prepare.update(candidates["ticker"])
+                for t in sorted(to_prepare.intersection(frames)):
+                    try:
+                        features = bar_research(frames[t], "US")
+                        research[t] = json.loads(json.dumps(features, default=lambda v:v.item(),allow_nan=False))
+                    except (ValueError,TypeError,KeyError,AttributeError,RuntimeError) as exc:
+                        LOGGER.warning("Precompute skipped %s (%s)", t,type(exc).__name__)
+            _save_account(dict(key=cache_key, bull=bool(spy_is_bullish),research=research,
+                               frames={k:v.to_json(orient="split",date_format="iso") for k,v in frames.items()},
+                               candidates=json.loads(candidates.to_json(orient="records"))),cache_path)
+    if prepare:
+        LOGGER.info("Pre-market data prepared: day=%s bars=%s eligible=%s",signal_day,len(frames),len(candidates))
+        return account
 
+    if intraday:
+        session["regime"] = lab.regime(spy_history)
+        candidates = lab.rank(candidates,frames,session["regime"])
+        from session_watch import intraday_frame,can_review
+        # Only use already observed volume. A partially formed day cannot replace confirmed history.
+        fixed = len(candidates)
+        received = {}
+        if api is None:
+            from kiwoom_market import market
+            for ticker in frames:
+                try:
+                    now = datetime.now(NY_TZ)
+                    if now.date()!=trade_day or not regular("US",now):
+                        break
+                    tick = market().us_intraday(ticker)
+                    received[ticker] = intraday_frame(frames[ticker],tick,trade_day)
+                except Exception as exc:
+                    LOGGER.warning("US screening quote %s %s",ticker,type(exc).__name__)
+            live_set = scan_candidates(universe,received,spy_is_bullish,strategy_mode=strategy_mode,spy_frame=spy_history)
+            if not live_set.empty:
+                candidates = pd.concat([candidates,live_set],ignore_index=True).drop_duplicates("ticker")
+                candidates = lab.rank(candidates,frames,session["regime"])
+        seen = set(book.get("reviewed",[])) if book.get("day")==trade_date else set()
+        checks_today = book.get("buy_checks",{}) if book.get("day")==trade_date else {}
+        if not candidates.empty:
+            potential = set(candidates["ticker"])-set(account["holdings"])
+            pending = {t for t in potential if t in seen and t in checks_today and
+                       checks_today[t]["count"]<2 and time.time()-checks_today[t]["at"]>=5400}
+            seen -= pending
+            candidates = pd.concat([candidates[~candidates["ticker"].isin(pending)],candidates[candidates["ticker"].isin(pending)]])
+        session.update(total=len(universe),stream_bars=len(received),daily_pass=fixed,technical=len(candidates))
+        if not candidates.empty:
+            candidates = candidates[~candidates["ticker"].isin(seen | set(account["holdings"]))].copy()
+        if not candidates.empty and strategy_mode=="swing_daily":
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                checks = list(pool.map(lambda t:is_within_earnings_window(t,trade_day),candidates["ticker"]))
+            candidates = candidates.loc[[not c[0] for c in checks]].head(5).copy()
+        symbols = list(account["holdings"]) + (list(candidates["ticker"]) if not candidates.empty else [])
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            bars = {t:b for t,b in zip(symbols,pool.map(_session_bar,symbols)) if b}
+        session.update(last_scan=time.time(),quotes_at=time.time(), signal_day=signal_day.isoformat(), frames=len(frames),
+                       candidates=len(candidates), quotes=len(bars), limited=False)
+        if not candidates.empty:
+            candidates = candidates[candidates["ticker"].isin(bars)].copy()
+            candidates["current_price"] = candidates["ticker"].map(lambda t:bars[t]["close"])
+            candidates = candidates.loc[[t not in checks_today or can_review(checks_today[t],bars[t]["close"],time.time())
+                                         for t in candidates["ticker"]]]
+        session["quotes_seen"] = quote_marks(account["holdings"],bars)
+        session["scan_note"] = (f"기준 일봉 {len(frames)}/{len(universe)} · 키움 장중 가격·거래량 {len(received)}개 · "
+            f"기술 조건 통과 {session['technical']}개 · 실적·보유·재심사 필터 후 시세 확인 {len(candidates)}개")
+        if not received:
+            session["scan_note"] += " · 장중 시세 미확인"
+        elif not session["technical"]:
+            session["scan_note"] += " · 추세·눌림·반등·거래량 조건 동시 충족 없음" if spy_is_bullish else " · SPY 약세"
+        if api is None and not candidates.empty:
+            candidates=candidates[candidates["ticker"].isin(received)].copy()
+        LOGGER.info("US session %s",session)
     return update_account(
         trade_day,
         candidates,
@@ -1180,9 +1413,9 @@ def run_daily_update(
         data_path,
         force_rescan=force_rescan,
         daily_frames=frames,
-        broker_executor=execute_signal_order if api is None else None,
-        enable_signal_exit=(strategy_mode in {"tv_modern", "swing_mid_long"}),
-        enable_partial_tp=(strategy_mode in {"tv_modern", "swing_mid_long"}),
+        broker_executor=None, session=session,
+        enable_signal_exit=(strategy_mode in {"tv_modern", "swing_mid_long","swing_daily"}),
+        enable_partial_tp=(strategy_mode in {"tv_modern", "swing_mid_long","swing_daily"}),
         exit_style="mid_long" if strategy_mode == "swing_mid_long" else "chart",
-        earnings_checker=is_within_earnings_window if (api is None and strategy_mode == "swing_mid_long") else None,
+        earnings_checker=is_within_earnings_window if (not intraday and api is None and strategy_mode == "swing_mid_long") else None,
     )

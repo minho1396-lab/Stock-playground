@@ -1,4 +1,4 @@
-"""Korean stock swing-candidate scanner using PyKRX daily data.
+"""Korean stock swing-candidate scanner using 키움증권 daily data.
 
 This program reports research candidates only. It does not place or route orders.
 """
@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 
 LOGGER = logging.getLogger("kr_swing_scanner")
 OHLCV_COLUMNS = ("시가", "고가", "저가", "종가", "거래량")
-_stock_api: Any | None = None
+
 
 load_dotenv()
 
@@ -149,7 +149,9 @@ def find_swing_candidate(
             "등락률(%)": res.change_pct,
             "3일 점수": res.score,
             "셋업 유형": res.setup_type,
-            "RSI14": res.rsi14,
+            "RSI14": res.rsi14, "RSI(2)":res.rsi2, "RVOL":res.rvol,
+            "RVOL 환산":"장중 추정" if res.rvol_projected else "관측",
+            "기준봉":str(data.index[-1])[:10], "거래량":float(data["거래량"].iloc[-1]),
             "일목추세": "통과" if res.ichimoku_bull else "미통과",
             "+DI": res.plus_di,
             "-DI": res.minus_di,
@@ -203,6 +205,7 @@ def find_swing_candidate(
         "티커": ticker,
         "현재가": close_price,
         "등락률(%)": round(change_pct, 2),
+        "기준봉":str(data.index[-1])[:10], "거래량":float(today["거래량"]),
         "RSI14": round(float(today["RSI14"]), 1),
         "외인(억)": int(foreign_net_value / 100_000_000),
         "기관(억)": int(institution_net_value / 100_000_000),
@@ -215,27 +218,9 @@ def _ticker_set(index: pd.Index) -> set[str]:
     return {str(ticker).zfill(6) for ticker in index}
 
 
-def _get_stock_api() -> Any:
-    global _stock_api
-    if _stock_api is None:
-        try:
-            from pykrx import stock
-        except Exception as exc:
-            raise RuntimeError(
-                "현재 한국거래소(KRX) 서버 점검 중이라 마감 데이터를 불러올 수 없습니다. "
-                "평일 장 마감 후(16:00~20:00) 다시 시도해 주세요."
-            ) from exc
-
-        _stock_api = stock
-    return _stock_api
-
-
-def _require_krx_credentials() -> None:
-    if not os.getenv("KRX_ID") or not os.getenv("KRX_PW"):
-        raise RuntimeError(
-            "현재 PyKRX는 KRX_ID와 KRX_PW 설정이 필요합니다. "
-            ".env에 직접 입력한 뒤 다시 실행하세요. 이 채팅에는 비밀번호를 보내지 마세요."
-        )
+def _get_stock_api():
+    from kiwoom_market import market
+    return market()
 
 
 def get_recent_business_day(api: Any | None = None) -> str:
@@ -249,11 +234,11 @@ def get_recent_supply_start(
     end = datetime.strptime(end_date, "%Y%m%d")
     search_start = (end - timedelta(days=45)).strftime("%Y%m%d")
     stock_api = api or _get_stock_api()
-    trading_days = stock_api.get_market_ohlcv(search_start, end_date, "005930").index
+    trading_days = (stock_api.index(end=end_date).loc[search_start:end_date] if hasattr(stock_api,"index") else stock_api.get_market_ohlcv(search_start, end_date, "005930")).index
     if len(trading_days) < supply_days:
         raise RuntimeError(
             f"{search_start}~{end_date} 구간에서 수급 계산에 필요한 "
-            f"{supply_days}거래일 데이터를 찾지 못했습니다. PyKRX 응답을 확인하세요."
+            f"{supply_days}거래일 데이터를 찾지 못했습니다. 키움증권 응답을 확인하세요."
         )
     return trading_days[-supply_days].strftime("%Y%m%d")
 
@@ -291,88 +276,31 @@ def run_scanner(
 ) -> pd.DataFrame:
     from concurrent.futures import ThreadPoolExecutor
 
-    started_at = time.monotonic()
-    _require_krx_credentials()
     stock_api = _get_stock_api()
-    try:
-        if end_date is None:
-            end_date = get_recent_business_day(stock_api)
-        datetime.strptime(end_date, "%Y%m%d")
-        start_ohlcv = (
-            datetime.strptime(end_date, "%Y%m%d") - timedelta(days=config.ohlcv_calendar_days)
-        ).strftime("%Y%m%d")
-        supply_start_date = get_recent_supply_start(end_date, config.supply_days, stock_api)
-
-        LOGGER.info("기준일: %s | 코스피·코스닥 스윙 후보 스캔 시작", end_date)
-        cap_data = stock_api.get_market_cap(end_date, market="ALL")
-        _validate_market_data(cap_data, ("시가총액", "거래대금"), "시가총액 조회")
-        liquid = cap_data[
-            (cap_data["시가총액"] >= config.min_market_cap)
-            & (cap_data["거래대금"] >= config.min_trade_value)
-        ]
-        liquid_tickers = _ticker_set(liquid.index)
-        LOGGER.info("1차 유동성 필터 통과: %d개", len(liquid_tickers))
-        if not liquid_tickers:
-            return _report_no_results(end_date, config, send_alert)
-
-        foreign_data = stock_api.get_market_net_purchases_of_equities_by_ticker(
-            supply_start_date, end_date, market="ALL", investor="외국인"
-        )
-        institution_data = stock_api.get_market_net_purchases_of_equities_by_ticker(
-            supply_start_date, end_date, market="ALL", investor="기관합계"
-        )
-    except requests.RequestException as exc:
-        raise RuntimeError(
-            "한국거래소(KRX) 서버 응답이 지연되거나 점검 중입니다. "
-            "상단 '⚡ 주도주 30종목 · 실시간 3일 스윙' 탭은 장중·야간 언제든 즉시 검색할 수 있습니다."
-        ) from exc
-
-    supply_column = "순매수거래대금"
-    _validate_market_data(foreign_data, (supply_column,), "외국인 수급 조회")
-    _validate_market_data(institution_data, (supply_column,), "기관 수급 조회")
-
-    foreign_data = foreign_data.copy()
-    institution_data = institution_data.copy()
-    foreign_data.index = foreign_data.index.map(lambda ticker: str(ticker).zfill(6))
-    institution_data.index = institution_data.index.map(lambda ticker: str(ticker).zfill(6))
-    foreign_buy = _ticker_set(
-        foreign_data.index[foreign_data[supply_column] > 0]
-    )
-    institution_buy = _ticker_set(
-        institution_data.index[institution_data[supply_column] > 0]
-    )
-    candidates = sorted(
-        liquid_tickers & foreign_buy & institution_buy,
-        key=lambda t: float(foreign_data.loc[t, supply_column]) + float(institution_data.loc[t, supply_column]),
-        reverse=True,
-    )
+    day = end_date or get_recent_business_day(stock_api)
+    datetime.strptime(day,"%Y%m%d")
+    start_ohlcv = (datetime.strptime(day,"%Y%m%d") - timedelta(days=config.ohlcv_calendar_days)).strftime("%Y%m%d")
+    selected = stock_api.screened(day,config)
+    end_date = day
+    candidates = list(selected)
     if max_duration_seconds is not None and len(candidates) > 60:
         LOGGER.info("빠른 웹 스캔을 위해 수급 상위 60종목으로 압축합니다 (전체 %d개).", len(candidates))
         candidates = candidates[:60]
 
-    LOGGER.info(
-        "2차 수급 필터 통과: %d개 (%s~%s)",
-        len(candidates),
-        supply_start_date,
-        end_date,
-    )
-
+    LOGGER.info("키움 외인·기관 동반 순매수 %s개 (%s)",len(candidates),day)
+    started_at = time.monotonic()
     results: list[dict[str, Any]] = []
     skipped = 0
 
     def _analyze_one(ticker: str) -> dict[str, Any] | None:
         if max_duration_seconds is not None and (time.monotonic() - started_at) > max_duration_seconds:
             return None
-        history = stock_api.get_market_ohlcv(start_ohlcv, end_date, ticker)
-        if history.empty:
-            LOGGER.warning("%s: OHLCV 데이터가 없습니다.", ticker)
-            return None
+        history = stock_api.kr_daily(ticker,day).loc[start_ohlcv:].rename(columns=dict(
+            open="시가",high="고가",low="저가",close="종가",volume="거래량"))
+        name,foreign,institution = selected[ticker]
         return find_swing_candidate(
-            ticker=ticker,
-            name=stock_api.get_market_ticker_name(ticker),
-            data=history,
-            foreign_net_value=int(foreign_data.loc[ticker, supply_column]),
-            institution_net_value=int(institution_data.loc[ticker, supply_column]),
+            ticker=ticker, name=name, data=history,
+            foreign_net_value=int(foreign), institution_net_value=int(institution),
             config=config,
         )
 
@@ -405,6 +333,8 @@ def run_scanner(
                 if config.request_delay_seconds:
                     time.sleep(config.request_delay_seconds)
 
+    if candidates and skipped==len(candidates):
+        raise RuntimeError("키움 일봉 수신 실패")
     if skipped:
         LOGGER.warning("데이터 오류 등으로 건너뛴 종목: %d개", skipped)
 
@@ -458,7 +388,7 @@ def _parse_date(value: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="PyKRX로 국내 주식 수급·눌림목 후보를 찾습니다. 주문은 실행하지 않습니다."
+        description="키움증권로 국내 주식 수급·눌림목 후보를 찾습니다. 주문은 실행하지 않습니다."
     )
     parser.add_argument("--date", type=_parse_date, help="기준일 (YYYYMMDD, 생략하면 최근 영업일)")
     parser.add_argument("--no-telegram", action="store_true", help="텔레그램 알림 전송 안 함")

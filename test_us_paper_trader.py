@@ -255,7 +255,18 @@ def test_us_earnings_avoidance_and_partial_tp1_runner(tmp_path):
     assert "AAPL" in a2["holdings"]
     runner = a2["holdings"]["AAPL"]
     assert runner["tp1_taken"] is True
-    assert runner["shares"] == pytest.approx(orig_qty * 0.5, rel=1e-3)
+    assert runner["shares"] == orig_qty - orig_qty // 2
     assert runner["stop_price"] >= runner["buy_price"] * 1.005
     assert runner["target_price"] > 240.0
     assert a2["closed_trades"][-1]["reason"] == "분할익절(TP1)"
+
+@pytest.fixture(autouse=True)
+def simulated_approval(monkeypatch):
+    """These tests check accounting, fees and order sequencing after a valid decision."""
+    import us_paper_trader as paper
+    from ai_decider import AIDecision
+    def approve(**kw):
+        verdict = dict(status="ok",approved=True,score=88)
+        return AIDecision(True,88,"fixture","mock-astra",False,dict(gpt_primary=verdict,gpt_shadow=verdict))
+    monkeypatch.setattr(paper,"evaluate_trade_candidate_sync",approve)
+    monkeypatch.setattr(paper,"evaluate_gpt_exit_candidate_sync",approve)

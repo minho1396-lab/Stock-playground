@@ -144,28 +144,34 @@ trap 'rm -f "$cron_tmp"' EXIT
 crontab -l 2>/dev/null | awk '
     $0 == "# BEGIN MINHO_UPBIT_PAPER_BOT" { skip = 1; next }
     $0 == "# END MINHO_UPBIT_PAPER_BOT" { skip = 0; next }
-    !skip && $0 !~ /run_paper_bot\.py|run_upbit_bot\.py|run_us_paper_bot\.py/ { print }
+    !skip && $0 !~ /train_quant_ai\.py|run_paper_bot\.py|run_upbit_bot\.py|run_us_paper_bot\.py/ { print }
 ' > "$cron_tmp" || true
 {
     cat "$cron_tmp"
     printf '%s\n' \
         "# BEGIN MINHO_UPBIT_PAPER_BOT" \
         "CRON_TZ=Asia/Seoul" \
-        "10 7 * * 2-6 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_us_paper_bot.py >> $HOME/Stock-playground/us_paper_bot.log 2>&1" \
-        "10 16 * * 1-5 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python run_paper_bot.py >> $HOME/Stock-playground/kr_paper_bot.log 2>&1" \
-        "0 6 * * 0 cd $HOME/Stock-playground && $HOME/Stock-playground/.venv/bin/python train_quant_ai.py >> $HOME/Stock-playground/quant_ml_train.log 2>&1" \
+        "15 22,23 * * 1-5 cd $HOME/Stock-playground && flock -n data/us-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_us_paper_bot.py --prepare >> us-session.log 2>&1" \
+        "* 0-5,22-23 * * * cd $HOME/Stock-playground && flock -n data/us-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick US >> us-session.log 2>&1" \
+        "10 8,16 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_paper_bot.py >> kr-session.log 2>&1" \
+        "* 9-15 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick KRX >> kr-session.log 2>&1" \
+        "5 9 * * * cd $HOME/Stock-playground && flock -n data/coin-monitor.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_upbit_bot.py >> coin-scan.log 2>&1" \
+        "* * * * * cd $HOME/Stock-playground && flock -n data/coin-monitor.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick UPBIT >> coin-monitor.log 2>&1" \
+        "30 7 * * 2-6 cd $HOME/Stock-playground && flock -n data/review-US.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review US >> review-US.log 2>&1" \
+        "35 16 * * 1-5 cd $HOME/Stock-playground && flock -n data/review-KRX.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review KRX >> review-KRX.log 2>&1" \
+        "30 9 * * * cd $HOME/Stock-playground && flock -n data/review-UPBIT.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review UPBIT >> review-UPBIT.log 2>&1" \
+        "0 10 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train UPBIT >> arena.log 2>&1" \
+        "0 11 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train KRX >> arena.log 2>&1" \
+        "0 12 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train US >> arena.log 2>&1" \
+        "55 7 * * 2-6 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment US >> arena.log 2>&1" \
+        "50 9 * * * cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment UPBIT >> arena.log 2>&1" \
+        "55 16 * * 1-5 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment KRX >> arena.log 2>&1" \
         "# END MINHO_UPBIT_PAPER_BOT"
 } | crontab -
-echo "KR/US bots + weekly Sunday Quant ML retraining cron registered (Upbit upgraded to 24/7 WebSocket daemon)."
-
-if [ -f "$HOME/Stock-playground/deploy/lightsail/systemd/minho-upbit-scalper.service" ]; then
-    sudo cp "$HOME/Stock-playground/deploy/lightsail/systemd/minho-upbit-scalper.service" /etc/systemd/system/minho-upbit-scalper.service
-    sudo systemctl daemon-reload
-    sudo systemctl enable minho-upbit-scalper
-    sudo systemctl restart minho-upbit-scalper
-    echo "MinhoBot 24/7 Upbit WebSocket scalper daemon started."
+echo "Daily swing and US paper session jobs registered"
+if systemctl cat minho-upbit-scalper.service >/dev/null 2>&1; then
+    sudo systemctl disable --now minho-upbit-scalper.service
 fi
-
 sudo systemctl restart minho-playground
 for attempt in $(seq 1 30); do
     if curl --fail --silent --show-error --max-time 2 http://127.0.0.1:8501/_stcore/health; then
@@ -193,4 +199,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "Lightsail deployment failed with exit code $LASTEXITCODE."
 }
 
-Write-Output "Deployment complete: http://52.79.142.80:8501"
+Write-Output "Deployment complete: https://minho-aws.tail7936b4.ts.net/"

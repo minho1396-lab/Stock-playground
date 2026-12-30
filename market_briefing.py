@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -14,9 +12,8 @@ import pandas as pd
 LOGGER = logging.getLogger(__name__)
 MARKETS = ("KOSPI", "KOSDAQ")
 SECTOR_COLUMNS = ("종목명", "업종명", "등락률", "시가총액")
-NET_BUY_COLUMN = "순매수거래대금"
-_PYKRX_UNAVAILABLE_UNTIL: float = 0.0
-_PYKRX_COOLDOWN_SECONDS: float = 1800.0
+from kiwoom_market import market as get_market
+from kr_realtime_flow import fetch_realtime_kr_flows
 
 
 @dataclass(frozen=True)
@@ -132,35 +129,10 @@ def _log_data_failure(label: str, exc: Exception) -> None:
 
 def fetch_market_briefing(end_date: str) -> MarketBriefing:
     """Fetch independent daily market indicators concurrently, retaining partial results."""
-    global _PYKRX_UNAVAILABLE_UNTIL
     try:
-        from pykrx import stock
-    except Exception as exc:
-        _log_data_failure("PyKRX 세션 초기화", exc)
+        stock = get_market()
+    except RuntimeError:
         stock = None
-
-    end = datetime.strptime(end_date, "%Y%m%d")
-    start_date = (end - timedelta(days=75)).strftime("%Y%m%d")
-
-    # Avoid 16x repeated failed PyKRX logins (16+ sec hang) on real PyKRX when credentials fail/missing
-    is_real_pykrx = stock is not None and bool(getattr(stock, "__file__", None))
-    krx_probe_kospi_cls: pd.DataFrame | None = None
-    if is_real_pykrx:
-        now_mono = time.monotonic()
-        has_krx_creds = bool(os.getenv("KRX_ID", "").strip() and os.getenv("KRX_PW", "").strip())
-        if not has_krx_creds or now_mono < _PYKRX_UNAVAILABLE_UNTIL:
-            stock = None
-        else:
-            try:
-                raw_probe = stock.get_market_sector_classifications(end_date, "KOSPI")
-                krx_probe_kospi_cls = _clean_classifications(raw_probe)
-            except Exception as exc:
-                LOGGER.warning(
-                    "PyKRX 인증 세션 확인 실패(%s) — 30분간 빠른 공개 피드(yfinance·실시간 수급)로 폴백합니다.",
-                    exc,
-                )
-                _PYKRX_UNAVAILABLE_UNTIL = now_mono + _PYKRX_COOLDOWN_SECONDS
-                stock = None
 
     def _fetch_yf_quote(name: str, symbol: str, *, include_sma20: bool = False) -> MarketQuote | None:
         try:
@@ -178,68 +150,52 @@ def fetch_market_briefing(end_date: str) -> MarketBriefing:
             _log_data_failure(name, exc)
             return None
 
-    def _fetch_krx_index(name: str, ticker: str, yf_fallback: str | None = None) -> MarketQuote | None:
-        if stock is not None:
-            try:
-                history = stock.get_index_ohlcv_by_date(start_date, end_date, ticker)
-                return _quote_from_closes(history["종가"], include_sma20=True)
-            except Exception as exc:
-                _log_data_failure(name, exc)
-        if yf_fallback and is_real_pykrx:
-            return _fetch_yf_quote(name, yf_fallback, include_sma20=True)
-        return None
-
-    def _fetch_flow(investor: str) -> float | None:
+    def _fetch_krx_index(name,code):
         if stock is None:
             return None
         try:
-            data = stock.get_market_net_purchases_of_equities_by_ticker(
-                end_date,
-                end_date,
-                market="ALL",
-                investor=investor,
-            )
-            if data.empty or NET_BUY_COLUMN not in data:
-                raise ValueError("순매수 금액 데이터가 비어 있습니다.")
-            net_value = pd.to_numeric(data[NET_BUY_COLUMN], errors="coerce").dropna()
-            if net_value.empty:
-                raise ValueError("유효한 순매수 금액이 없습니다.")
-            return float(net_value.sum()) / 100_000_000
+            frame = stock.index(code,end_date)
+            return _quote_from_closes(frame["close"],include_sma20=True)
         except Exception as exc:
-            _log_data_failure(f"{investor} 수급", exc)
+            _log_data_failure(name,exc)
             return None
 
-    def _fetch_classification(market: str) -> pd.DataFrame | None:
-        if market == "KOSPI" and krx_probe_kospi_cls is not None:
-            return krx_probe_kospi_cls
+    def _fetch_flow():
+        flows = dict.fromkeys(("외국인","기관","개인"))
+        try:
+            live = fetch_realtime_kr_flows()
+            if all(v and v.bizdate.replace("-","")==end_date for v in (live.kospi,live.kosdaq)):
+                flows.update({"외국인":live.total_foreign_eok,"기관":live.total_institution_eok,
+                              "개인":live.total_individual_eok})
+        except Exception as exc:
+            _log_data_failure("시장 종합 수급",exc)
+        return flows
+
+    def _fetch_classification(group):
         if stock is None:
             return None
         try:
-            raw_frame = stock.get_market_sector_classifications(end_date, market)
-            return _clean_classifications(raw_frame)
+            table = stock.market_table(end_date,saved_only=True)
+            return _clean_classifications(table[table["시장"]==group])
         except Exception as exc:
-            _log_data_failure(f"{market} 업종·등락률", exc)
+            LOGGER.info("키움 업종 자료 대기 %s (%s)",group,type(exc).__name__)
             return None
 
     with ThreadPoolExecutor(max_workers=9) as pool:
         quote_futures = {
-            "kospi": pool.submit(_fetch_krx_index, "코스피", "1001", "^KS11"),
-            "kosdaq": pool.submit(_fetch_krx_index, "코스닥", "2001", "^KQ11"),
+            "kospi": pool.submit(_fetch_krx_index, "코스피", "001"),
+            "kosdaq": pool.submit(_fetch_krx_index, "코스닥", "101"),
             "usdkrw": pool.submit(_fetch_yf_quote, "원/달러 환율", "KRW=X"),
             "nasdaq": pool.submit(_fetch_yf_quote, "나스닥", "^IXIC"),
         }
-        flow_futures = {
-            "외국인": pool.submit(_fetch_flow, "외국인"),
-            "기관": pool.submit(_fetch_flow, "기관합계"),
-            "개인": pool.submit(_fetch_flow, "개인"),
-        }
+        flow = pool.submit(_fetch_flow)
         class_futures = [
             (market, pool.submit(_fetch_classification, market))
             for market in MARKETS
         ]
 
         quotes = {key: fut.result() for key, fut in quote_futures.items()}
-        flows_eok = {key: fut.result() for key, fut in flow_futures.items()}
+        flows_eok = flow.result()
         classification_frames: list[pd.DataFrame] = []
         successful_markets: list[str] = []
         for market, fut in class_futures:

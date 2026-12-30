@@ -119,6 +119,7 @@ class Swing3DayResult:
     dmi_bull: bool
     tags: tuple[str, ...]
     reason: str
+    rvol_projected: bool = False
 
 
 def evaluate_3day_swing(
@@ -376,7 +377,7 @@ def evaluate_3day_swing(
         change_pct=round(change_pct, 2),
         rsi2=round(rsi2, 1),
         rsi14=round(rsi14, 1),
-        rvol=round(rvol, 2),
+        rvol=round(rvol, 2), rvol_projected=rvol_projected,
         close_strength_pct=round(close_strength_pct, 1),
         expected_3d_move_pct=round(expected_3d_move_pct, 1),
         stop_3d=round(stop_3d, 4),

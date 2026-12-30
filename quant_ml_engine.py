@@ -1583,7 +1583,9 @@ def predict_symbol_ml(
     if not np.isfinite(realized_vol) or realized_vol <= 0:
         realized_vol = 0.25
 
-    artifact = load_saved_ml_artifact(mkt, model_dir=model_dir)
+    # Seven-day legacy models remain available to offline experiments only.
+    production = Path(model_dir).resolve()==Path(DEFAULT_MODEL_DIR).resolve()
+    artifact = None if production else load_saved_ml_artifact(mkt, model_dir=model_dir)
     if artifact is None:
         sizing = compute_kelly_vol_sizing(
             win_prob=0.52,
@@ -1607,7 +1609,7 @@ def predict_symbol_ml(
             "top_drivers": [],
             "minervini_sepa": sepa,
             "connors_rsi2": connors,
-            "kelly_sizing": sizing,
+            "kelly_sizing": None if production else sizing,
         }
 
     feats = extract_qlib_alpha_features(df)

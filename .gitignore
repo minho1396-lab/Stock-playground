@@ -25,3 +25,12 @@ data/security_audit.jsonl
 data/security_audit.jsonl.lock
 data/*.tmp
 data/quant_models/
+data/*.json
+data/*.lock
+data/swing_lab/
+data/quotes/
+data/dashboard_sessions.sqlite3*
+.codex-backups/
+.streamlit/secrets.toml
+.env.*
+!.env.example

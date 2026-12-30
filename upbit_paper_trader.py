@@ -21,7 +21,10 @@ import requests
 from ai_decider import evaluate_gpt_exit_candidate_sync, evaluate_trade_candidate_sync
 from paper_trader import MAX_HOLDINGS
 from quant_ml_engine import predict_symbol_ml
+from astra_research import reprice_buy
 from trade_logging import record_trade_event
+from strategy_feedback import outcome_context
+import swing_lab as lab
 from tv_strategies import analyze_tv_strategies
 
 INITIAL_CAPITAL = 10_000_000
@@ -190,7 +193,7 @@ def _account_lock(data_path: Path) -> Generator[None, None, None]:
 
 
 class UpbitPublicAPI:
-    """Thin public REST/pyupbit adapter with pacing between requests."""
+    """Official public quotation REST adapter with pacing between requests."""
 
     def __init__(
         self,
@@ -304,12 +307,35 @@ class UpbitPublicAPI:
     def _get_ohlcv(self, ticker: str, *, interval: str, count: int = 120) -> pd.DataFrame:
         candle_client = self.candle_client
         if candle_client is None:
-            try:
-                import pyupbit as candle_client
-            except ImportError as exc:
-                raise RuntimeError(
-                    "pyupbit가 설치되지 않았습니다. requirements.txt를 설치하세요."
-                ) from exc
+            if interval != "day" and not interval.startswith("minute"):
+                raise ValueError("지원하지 않는 업비트 캔들")
+            path = "candles/days" if interval=="day" else "candles/minutes/"+interval[6:]
+            params = {"market":ticker}
+            records = {}
+            while len(records)<count:
+                params["count"] = str(min(200,count-len(records)))
+                rows = self._get_json(path,params)
+                if not isinstance(rows,list) or not rows:
+                    break
+                before = len(records)
+                for row in rows:
+                    if row["market"]!=ticker:
+                        raise ValueError("업비트 종목 불일치")
+                    ts = pd.Timestamp(row["candle_date_time_kst"])
+                    utc = pd.Timestamp(row["candle_date_time_utc"],tz="UTC").tz_convert(KST).tz_localize(None)
+                    if utc!=ts or (interval=="day" and (ts.hour,ts.minute,ts.second)!=(9,0,0)):
+                        raise ValueError("업비트 캔들 기준시각 불일치")
+                    o,h,l,c,v = (float(row[k]) for k in ("opening_price","high_price","low_price","trade_price","candle_acc_trade_volume"))
+                    if not (0<l<=min(o,c)<=max(o,c)<=h<math.inf and 0<v<math.inf):
+                        raise ValueError("업비트 캔들 범위 오류")
+                    records[ts] = o,h,l,c,v
+                if len(records)==before or len(rows)<int(params["count"]):
+                    break
+                params["to"] = min(r["candle_date_time_utc"] for r in rows)+"Z"
+            if not records:
+                raise RuntimeError(f"{ticker} 업비트 캔들 없음")
+            return pd.DataFrame.from_dict(records,orient="index",
+                        columns=["open","high","low","close","volume"]).sort_index().tail(count)
         try:
             frame = None
             for attempt in range(2):
@@ -932,6 +958,7 @@ def _close_position(
     buy_cost = (
         float(position["buy_price"]) * quantity + float(position["buy_fee"])
     )
+    price *= 1-position.get("paper_slip",0)
     gross_proceeds = price * quantity
     sell_fee = gross_proceeds * SELL_FEE_RATE
     net_proceeds = gross_proceeds - sell_fee
@@ -945,6 +972,7 @@ def _close_position(
             "name": position["name"],
             "buy_date": position["buy_date"],
             "sell_date": trade_date,
+            "strategy": position.get("strategy","legacy"),
             "buy_price": position["buy_price"],
             "sell_price": round(price, 8),
             "shares": quantity,
@@ -957,7 +985,7 @@ def _close_position(
     )
     log_reason = detail_reason or ("-2 ATR 손절" if trade_label == "손절" else ("+3 ATR 목표익절" if trade_label == "목표익절" else trade_label))
     record_trade_event(
-        account,
+        account, trade_date=trade_date,
         side=trade_label,
         ticker=ticker,
         name=str(position["name"]),
@@ -982,6 +1010,8 @@ def update_account(
     daily_frames: dict[str, pd.DataFrame] | None = None,
     broker_executor: Any | None = None,
     enable_signal_exit: bool = False,
+    regime: str = "unknown",
+    quote_source: Any | None = None,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -998,6 +1028,14 @@ def update_account(
         account = load_account(path, persist_migration=False)
         if parsed_date < _account_start_date(account):
             return account
+        if quote_source:
+            lab.paper_only()
+            broker_executor = None
+            if account.get("session",{}).get("day")!=date_key:
+                account["session"] = {"day":date_key}
+            account["session"].update(regime=regime,source="UPBIT",checked=datetime.now(KST).isoformat(),
+                last_scan=time.time(),candidates=len(candidates),frames=len(daily_frames or {}),
+                scan_note=f"업비트 확정 일봉 {len(daily_frames or {})}개 · 현재가 확인 후보 {len(candidates)}개")
         last_date = account["last_updated_date"]
         same_day_rescan = last_date == date_key and force_rescan
         if last_date == date_key and not force_rescan:
@@ -1006,7 +1044,7 @@ def update_account(
         if last_date and date_key < last_date:
             raise ValueError(f"업비트 계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요.")
 
-        if not same_day_rescan:
+        if not same_day_rescan or quote_source is not None:
             for ticker, position in list(account["holdings"].items()):
                 if ticker not in daily_bars:
                     raise RuntimeError(f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다.")
@@ -1017,6 +1055,9 @@ def update_account(
                 if prices["low"] <= stop_price:
                     fill_price = prices["open"] if prices["open"] < stop_price else stop_price
                     closed_info = _close_position(account, ticker, position, date_key, fill_price, "손절")
+                elif quote_source and position.get("review_after",0)>time.time():
+                    position["current_price"] = prices["close"]
+                    continue
                 elif prices["high"] >= target_price:
                     fill_price = (
                         prices["open"] if prices["open"] > target_price else target_price
@@ -1026,42 +1067,58 @@ def update_account(
                         price=fill_price, buy_price=float(position["buy_price"]),
                         exit_signal="Astra가 승인한 매수 당시 목표가 도달",
                         tv_score=position.get("tv_score"), ohlcv=(daily_frames or {}).get(ticker),
-                        caller_source="UPBIT_PAPER_EXIT",
+                        caller_source="UPBIT_PAPER_EXIT", feedback=outcome_context("UPBIT",account),
                     )
+                    if quote_source:
+                        position["review_after"]=time.time()+1800
+                        position["current_price"]=prices["close"]
                     account.setdefault("ai_decisions", []).append({
                         "timestamp": datetime.now(KST).isoformat(timespec="seconds"),
                         "ticker": ticker, "name": str(position.get("name", ticker)),
                         "action": "SELL", "approved": exit_check.approved,
                         "score": exit_check.score, "reason": exit_check.reason,
-                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                     })
-                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
                     if exit_check.approved:
+                        if quote_source:
+                            latest = swing_quotes(quote_source,[ticker]).get(ticker)
+                            if not latest or latest<target_price:
+                                continue
+                            fill_price = latest
                         closed_info = _close_position(account, ticker, position, date_key, fill_price, "목표익절")
                     else:
                         position["current_price"] = prices["close"]
                 else:
                     sig_exit, sig_reason = (False, "")
-                    if enable_signal_exit and daily_frames and ticker in daily_frames:
+                    if not same_day_rescan and enable_signal_exit and daily_frames and ticker in daily_frames:
                         from live_executor import evaluate_chart_sell_signal
 
                         sig_exit, sig_reason = evaluate_chart_sell_signal(daily_frames[ticker])
+                        age = (parsed_date - datetime.strptime(position["buy_date"], "%Y%m%d").date()).days
+                        if age >= 10:
+                            sig_exit, sig_reason = True, f"스윙 {age}일 경과 · 추세 유지 여부 재평가"
                     if sig_exit:
                         exit_check = evaluate_gpt_exit_candidate_sync(
                             market="UPBIT", symbol=ticker, name=str(position.get("name", ticker)),
                             price=prices["close"], buy_price=float(position["buy_price"]),
                             exit_signal=sig_reason, tv_score=position.get("tv_score"),
-                            ohlcv=(daily_frames or {}).get(ticker), caller_source="UPBIT_PAPER_EXIT",
+                            ohlcv=(daily_frames or {}).get(ticker), caller_source="UPBIT_PAPER_EXIT", feedback=outcome_context("UPBIT",account),
                         )
                         account.setdefault("ai_decisions", []).append({
                             "timestamp": datetime.now(KST).isoformat(timespec="seconds"),
                             "ticker": ticker, "name": str(position.get("name", ticker)),
                             "action": "SELL", "approved": exit_check.approved,
                             "score": exit_check.score, "reason": exit_check.reason,
-                            "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                            "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                         })
-                        account["ai_decisions"] = account["ai_decisions"][-100:]
+                        lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
                         if exit_check.approved:
+                            if quote_source:
+                                latest = swing_quotes(quote_source,[ticker]).get(ticker)
+                                if not latest:
+                                    continue
+                                prices["close"] = latest
                             closed_info = _close_position(
                                 account, ticker, position, date_key, prices["close"],
                                 "시그널 매도", detail_reason=sig_reason,
@@ -1096,12 +1153,27 @@ def update_account(
                 ascending=False,
                 kind="stable",
             )
+            if quote_source:
+                ordered_candidates = candidates
+            review_attempts=0
             for _, candidate in ordered_candidates.iterrows():
+                if quote_source and review_attempts>=2:
+                    break
+                today_logs = [r for r in account["trade_logs"] if (r.get("trade_date") or str(r.get("timestamp",""))[:10].replace("-","")) == date_key]
+                if len(today_logs) + len(account["holdings"]) + 2 > 15:
+                    break
+                if any(r["ticker"] == str(candidate["ticker"]) for r in today_logs):
+                    continue
                 if len(account["holdings"]) >= MAX_HOLDINGS:
                     break
                 ticker = str(candidate["ticker"])
                 if ticker in account["holdings"]:
                     continue
+                if quote_source:
+                    from session_watch import can_review
+                    checks = account["session"].setdefault("buy_checks",{})
+                    if not can_review(checks.get(ticker),float(candidate["current_price"]),time.time()):
+                        continue
                 close_price = float(candidate["current_price"])
                 stop_price = float(candidate["stop_price"])
                 target_price = float(candidate["target_price"])
@@ -1116,6 +1188,14 @@ def update_account(
                     float(account["cash"]) / slots_left,
                     INITIAL_CAPITAL * 0.2,
                 )
+                group = lab.group_for("UPBIT",ticker,candidate)
+                state_name = account.get("session",{}).get("regime","unknown")
+                if quote_source:
+                    allocation = lab.allowance(account,"UPBIT",date_key,ticker,close_price,stop_price,
+                                               allocation,state_name,group)
+                    allocation *= float(candidate.get("_risk_scale",1))
+                    if allocation<=0:
+                        continue
                 quantity = math.floor(
                     allocation / (close_price * (1 + BUY_FEE_RATE)) * 100_000_000
                 ) / 100_000_000
@@ -1150,8 +1230,31 @@ def update_account(
                 }
                 if ai_evaluator is None:
                     ai_kwargs["ohlcv"] = (daily_frames or {}).get(ticker)
-                    ai_kwargs["allow_local_fallback"] = True
+                    ai_kwargs["feedback"] = outcome_context("UPBIT",account)
+                if quote_source:
+                    ai_kwargs["regime"] = state_name
+                    ai_kwargs["extra_context"] = f"시장={lab.STYLES[state_name]} · " + ai_kwargs["extra_context"]
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
+                if quote_source is not None:
+                    review_attempts+=1
+                    status=((ai_check.details or {}).get("gpt_primary") or {}).get("status")
+                    if status not in {"limit","unavailable","error"} or ai_check.approved:
+                        checks[ticker]=dict(at=time.time(),price=close_price,count=checks.get(ticker,{}).get("count",0)+1)
+                    if status=="limit":
+                        account["session"]["scan_note"] += " · 심사 한도 대기"
+                        break
+                if ai_check.approved and quote_source is not None:
+                    try:
+                        latest = coin_book(quote_source,ticker)
+                    except Exception:
+                        latest = None
+                    px,cap = lab.quote_fill("UPBIT",latest,"BUY",allocation)
+                    revised = reprice_buy(px,close_price,stop_price,target_price,cap,BUY_FEE_RATE,8) if cap>=5000 else None
+                    if revised:
+                        close_price,quantity,gross_cost,buy_fee = revised
+                    else:
+                        ai_check = type(ai_check)(False,ai_check.score,"승인 후 시세·가격 범위 재확인 실패 · 미체결",
+                                                 ai_check.model,False,ai_check.details)
                 if not ai_check.skipped:
                     account.setdefault("ai_decisions", []).append(
                         {
@@ -1163,14 +1266,14 @@ def update_account(
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "gpt_shadow": (ai_check.details or {}).get("gpt_primary") or (ai_check.details or {}).get("gpt_shadow"),
                             "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
                             "entry_price": close_price,
                             "stop_price": stop_price,
                             "target_price": target_price,
                         }
                     )
-                    account["ai_decisions"] = account["ai_decisions"][-100:]
+                    lab.annotate(account,date_key,state_name,close_price)
                     if not ai_check.approved:
                         LOGGER.info("코인 AI 필터 거절(%s): %s", ticker, ai_check.reason)
                         continue
@@ -1186,6 +1289,7 @@ def update_account(
                     "ticker": ticker,
                     "name": name,
                     "buy_date": date_key,
+                    "strategy": "swing",
                     "buy_price": close_price,
                     "shares": quantity,
                     "buy_fee": round(buy_fee, 2),
@@ -1208,6 +1312,8 @@ def update_account(
                     holding_record["ai_reason"] = ai_check.reason
                     holding_record["gpt_shadow"] = (ai_check.details or {}).get("gpt_shadow")
                     holding_record["learning_id"] = f"UPBIT:{ticker}:{date_key}:{close_price:.8f}"
+                if quote_source:
+                    holding_record.update(risk_group=group,regime=state_name,paper_slip=lab.COST["UPBIT"][2])
                 account["holdings"][ticker] = holding_record
                 reason_parts = ["스캔 통과 진입"]
                 if tv_score is not None and pd.notna(tv_score) and tv_tags:
@@ -1216,7 +1322,7 @@ def update_account(
                     reason_parts.append(f"AI {ai_check.score}점 ({ai_check.reason})")
                 entry_reason = " · ".join(reason_parts)
                 record_trade_event(
-                    account,
+                    account, trade_date=date_key,
                     side="매수",
                     ticker=ticker,
                     name=name,
@@ -1253,12 +1359,17 @@ def update_account(
                 4,
             ),
         }
-        if same_day_rescan and account["history"] and account["history"][-1].get("date") == date_key:
+        if account["history"] and account["history"][-1].get("date") == date_key:
             account["history"][-1] = snapshot
         else:
             account["history"].append(snapshot)
+        account["active_strategy_mode"] = "swing"
         account["last_updated_date"] = date_key
+        if quote_source:
+            lab.mark(account)
         _save_account(account, path)
+        if quote_source:
+            lab.archive("UPBIT",account,date_key)
         return account
 
 
@@ -1437,7 +1548,7 @@ def update_scalp_account(
                     "ticker": ticker, "name": str(position.get("name", ticker)),
                     "action": "SELL", "approved": exit_check.approved,
                     "score": exit_check.score, "reason": exit_check.reason,
-                    "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                    "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                 })
                 account["ai_decisions"] = account["ai_decisions"][-100:]
                 if exit_check.approved:
@@ -1468,7 +1579,7 @@ def update_scalp_account(
                         "ticker": ticker, "name": str(position.get("name", ticker)),
                         "action": "SELL", "approved": exit_check.approved,
                         "score": exit_check.score, "reason": exit_check.reason,
-                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_shadow"),
+                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
                     })
                     account["ai_decisions"] = account["ai_decisions"][-100:]
                     if exit_check.approved:
@@ -1576,7 +1687,7 @@ def update_scalp_account(
                             "score": ai_check.score,
                             "reason": ai_check.reason,
                             "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_shadow"),
+                            "gpt_shadow": (ai_check.details or {}).get("gpt_primary") or (ai_check.details or {}).get("gpt_shadow"),
                             "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
                             "entry_price": close_price,
                             "stop_price": stop_price,
@@ -1624,7 +1735,7 @@ def update_scalp_account(
                     reason_parts.append(f"AI {ai_check.score}점 ({ai_check.reason})")
                 entry_reason = " · ".join(reason_parts)
                 record_trade_event(
-                    account,
+                    account, trade_date=date_key,
                     side="매수",
                     ticker=ticker,
                     name=name,
@@ -1736,7 +1847,6 @@ def run_scalp_update(
         bars[ticker] = frame.iloc[-1].to_dict()
 
     candidates = scan_scalp_candidates(markets, frames, btc_ok, spreads=spreads)
-    from live_executor import execute_signal_order
 
     return update_scalp_account(
         latest_bar_ts,
@@ -1744,7 +1854,7 @@ def run_scalp_update(
         bars,
         data_path,
         intraday_frames=frames,
-        broker_executor=execute_signal_order if api is None else None,
+        broker_executor=None,
         force_rescan=force_rescan,
     )
 
@@ -1753,7 +1863,7 @@ def run_daily_update(
     api: UpbitPublicAPI | None = None,
     data_path: str | Path = DEFAULT_DATA_PATH,
     as_of: datetime | None = None,
-    strategy_mode: str = "scalp",
+    strategy_mode: str = "swing",
     force_rescan: bool = False,
 ) -> dict[str, Any]:
     if strategy_mode == "scalp":
@@ -1826,8 +1936,22 @@ def run_daily_update(
     candidates = scan_candidates(
         markets, frames, btc_is_bullish, strategy_mode=strategy_mode
     )
-    from live_executor import execute_signal_order
 
+    if api is None:
+        lab.paper_only()
+        candidates = lab.rank(candidates,frames,lab.regime(btc_history))
+        if trade_day != now.date():
+            raise RuntimeError("업비트 최신 확정 일봉 누락")
+        symbols = set(account["holdings"]) | (set(candidates["ticker"]) if not candidates.empty else set())
+        if symbols:
+            quotes = swing_quotes(exchange, symbols)
+            if not set(account["holdings"]).issubset(quotes):
+                raise RuntimeError("보유 코인의 현재가 확인 필요")
+            for key, price in quotes.items():
+                bars[key] = dict.fromkeys(("open","high","low","close"), price)
+            if not candidates.empty:
+                candidates = candidates[candidates["ticker"].isin(quotes)].copy()
+                candidates["current_price"] = candidates["ticker"].map(quotes)
     return update_account(
         trade_day,
         candidates,
@@ -1835,6 +1959,92 @@ def run_daily_update(
         data_path,
         force_rescan=force_rescan,
         daily_frames=frames,
-        broker_executor=execute_signal_order if api is None else None,
-        enable_signal_exit=(strategy_mode == "tv_modern"),
+        broker_executor=None,
+        enable_signal_exit=strategy_mode in {"swing","tv_modern"},
+        quote_source=exchange if api is None else None, regime=lab.regime(btc_history),
     )
+
+def coin_book(exchange,ticker):
+    rows = exchange._get_json("orderbook",{"markets":ticker})
+    row = rows[0]
+    unit = row["orderbook_units"][0]
+    bid,ask = float(unit["bid_price"]),float(unit["ask_price"])
+    if row["market"]!=ticker or not 0<bid<=ask:
+        return None
+    return dict(close=ask,depth=float(unit["ask_size"])*.25,spread=ask/bid-1,timestamp=row["timestamp"]/1000)
+
+
+def swing_quotes(exchange, symbols):
+    rows = exchange._get_json("ticker", {"markets": ",".join(sorted(symbols))})
+    now = datetime.now(KST).timestamp()
+    return {r["market"]: float(r["trade_price"]) for r in rows if r.get("market") in symbols
+            and 0 < float(r.get("trade_price") or 0) < math.inf and -5 <= now - float(r.get("trade_timestamp",0))/1000 < 90}
+
+
+def monitor_swing(data_path=DEFAULT_DATA_PATH):
+    """Check prices each minute. Refresh the daily screen and evaluate target events."""
+    lab.paper_only()
+    from live_executor import load_broker_ledger
+    if load_broker_ledger().get("kill_switch"):
+        raise RuntimeError("모의 거래 중지")
+    current = load_account(data_path,persist_migration=False)
+    wall = datetime.now(KST)
+    check_day=lab.session_day("UPBIT",wall).strftime("%Y%m%d")
+    book=current.get("session",{})
+    if (wall.hour==9 and wall.minute<6) or current.get("last_updated_date")!=check_day:
+        if wall.hour!=9 or wall.minute>=6:
+            return run_daily_update(data_path=data_path,strategy_mode="swing",force_rescan=True)
+    elif len(current["holdings"])<MAX_HOLDINGS and time.time()-book.get("last_scan",0)>=300:
+        return run_daily_update(data_path=data_path,strategy_mode="swing",force_rescan=True)
+    path = Path(data_path)
+    with _account_lock(path):
+        account = load_account(path,persist_migration=False)
+        state=account.setdefault("session",{})
+        state["checked"]=wall.isoformat(timespec="seconds")
+        if not account["holdings"]:
+            _save_account(account,path)
+            return account
+        lab.paper_only()
+        exchange=UpbitPublicAPI()
+        prices = swing_quotes(exchange,account["holdings"])
+        today = check_day
+        state["quotes_seen"]={t:(f"{prices[t]:,.2f}원" if t in prices else "시세 미확인") for t in account["holdings"]}
+        for ticker in set(account["holdings"])-set(prices):
+            LOGGER.warning("Upbit stale or unavailable quote %s",ticker)
+        for ticker, price in prices.items():
+            pos = account["holdings"][ticker]
+            pos["current_price"] = price
+            if price <= float(pos["stop_price"]):
+                _close_position(account,ticker,pos,today,price,"손절")
+            elif (price>=pos["target_price"] and time.time()>=pos.get("review_after",0)
+                    and account.get("last_updated_date")==today):
+                pos["review_after"]=time.time()+1800
+                try:
+                    df=closed_daily_candles(exchange.get_daily_ohlcv(ticker),as_of=wall)
+                    if df.empty or (df.index[-1].date()+timedelta(days=1)).strftime("%Y%m%d")!=today:
+                        raise ValueError("기준일 누락")
+                    result=evaluate_gpt_exit_candidate_sync(market="UPBIT",symbol=ticker,
+                        name=pos.get("name",ticker),price=price,buy_price=pos["buy_price"],
+                        exit_signal="장중 목표가 도달",tv_score=pos.get("tv_score"),ohlcv=df,
+                        caller_source="UPBIT_PAPER_EXIT",feedback=outcome_context("UPBIT",account))
+                    latest=swing_quotes(exchange,[ticker]).get(ticker)
+                    filled=bool(result.approved and latest and latest>=pos["target_price"] and
+                                lab.session_day("UPBIT").strftime("%Y%m%d")==today)
+                    account.setdefault("ai_decisions",[]).append(dict(timestamp=datetime.now(KST).isoformat(),
+                        ticker=ticker,name=pos.get("name",ticker),action="SELL",approved=filled,
+                        score=result.score,reason=result.reason if not result.approved or filled else "재확인 실패 · 미체결",
+                        model=result.model,gpt_shadow=(result.details or {}).get("gpt_primary")))
+                    lab.annotate(account,today,state.get("regime","unknown"),price)
+                    if filled:
+                        _close_position(account,ticker,pos,today,latest,"목표익절")
+                except Exception as exc:
+                    LOGGER.warning("Upbit target review %s %s",ticker,type(exc).__name__)
+        equity = account["cash"] + sum(p["shares"]*p["current_price"] for p in account["holdings"].values())
+        hist = account["history"]
+        if hist and hist[-1]["date"] == today:
+            hist.pop()
+        hist.append({"date":today,"equity":equity,"return_pct":100*(equity/account["initial_capital"]-1)})
+        lab.mark(account)
+        _save_account(account,path)
+        lab.archive("UPBIT",account,today)
+        return account

@@ -167,11 +167,11 @@ def test_supply_start_fails_clearly_if_market_calendar_is_empty(monkeypatch):
         get_recent_supply_start("20261212", 5)
 
 
-def test_scanner_requires_local_krx_credentials(monkeypatch):
-    monkeypatch.delenv("KRX_ID", raising=False)
-    monkeypatch.delenv("KRX_PW", raising=False)
-
+def test_scanner_requires_kiwoom_quotes(monkeypatch):
+    monkeypatch.setattr("kiwoom_market._instance",None)
+    for key in ("KIWOOM_APP_KEY","KIWOOM_APP_SECRET","KIWOOM_SECRET_KEY"):
+        monkeypatch.delenv(key,raising=False)
     from kr_swing_scanner import run_scanner
 
-    with pytest.raises(RuntimeError, match="KRX_ID와 KRX_PW"):
+    with pytest.raises(RuntimeError, match="키움 시세용 앱 키"):
         run_scanner(ScannerConfig(), end_date="20261211", send_alert=False)

@@ -1,0 +1,164 @@
+"""End-of-session paper attribution. No credentials or order code in the replay."""
+import asyncio
+from collections import defaultdict
+from datetime import timedelta
+import json
+import logging
+import re
+
+import numpy as np
+import pandas as pd
+
+import learning_arena as arena
+import swing_lab as lab
+
+
+def replay(vote, frame, h):
+    """Common next-session counterfactual. The decision day's extremes are never used."""
+    bars = frame[frame.index > pd.Timestamp(vote["day"])].iloc[:h]
+    if len(bars)<h or bars.volume.iloc[0]<=0:
+        return None
+    if (bars.index[-1]-pd.Timestamp(vote["day"])).days > 2*h+6:
+        return None
+    market = vote["market"]
+    if vote["action"]=="SELL":
+        if not vote["price"]:
+            return None
+        change = 100*(float(bars.close.iloc[-1])/vote["price"]-1)
+        label = ("매도 뒤 상승" if change>0 else "매도 뒤 하락") if vote["result"]=="approve" else ("보유 뒤 상승" if change>0 else "보유 뒤 하락")
+        return change,label
+    entry = float(bars.open.iloc[0])
+    stop,target = vote["stop"],vote["target"]
+    if not stop or not target or not 0<stop<entry<target or target-entry<1.15*(entry-stop):
+        return None,"시가 진입 불가"
+    px = bars.close.iloc[-1]
+    for bar in bars.itertuples():
+        if bar.low<=stop:
+            px=min(stop,bar.open)
+            break
+        if bar.high>=target:
+            px=max(target,bar.open)
+            break
+    net = float(arena.net_return(market,entry,px))
+    label = ("승인 이익" if net>0 else "승인 손실") if vote["result"]=="approve" else ("놓친 상승" if net>0 else "회피 손실")
+    return net,label
+
+
+def follow(market):
+    with lab.db() as db:
+        votes = list(db.execute("""SELECT * FROM votes WHERE market=? AND result IN ('approve','reject')
+            AND action IN ('BUY','SELL','SCAN') AND day < ? AND (SELECT COUNT(*) FROM outcomes WHERE vote=votes.id AND horizon IN (3,5,10))<3 ORDER BY day""",
+            (market,lab.session_day(market).strftime("%Y%m%d"))))
+    groups = defaultdict(list)
+    for v in votes:
+        groups[v["ticker"]].append(v)
+    for ticker,items in groups.items():
+        if not re.fullmatch(r"[A-Z0-9.-]{1,18}",ticker):
+            continue
+        try:
+            names = [ticker+".KS",ticker+".KQ"] if market=="KRX" else [ticker]
+            for t in names:
+                frame = arena.history(market,t,short=False if (lab.session_day(market)-pd.Timestamp(items[0]["day"]).date()).days>135 else True)
+                if frame is not None and not frame.empty:
+                    break
+            if frame is None:
+                continue
+            with lab.db() as db:
+                for v in items:
+                    if frame.index[0]>pd.Timestamp(v["day"]):
+                        continue
+                    for h in lab.HORIZONS[market]:
+                        result = replay(v,frame,h)
+                        if result:
+                            db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",(v["id"],h,*result))
+        except Exception as exc:
+            logging.warning("Replay deferred %s %s",ticker,type(exc).__name__)
+
+
+def select(item, data):
+    """Evaluate on completed, paired prospective observations only."""
+    def paired(key,other=None):
+        name = item[key]["version"]
+        peer = (item.get(other) or {}).get("version")
+        rows = [(day,net,flags[name],flags.get(peer,True)) for day,net,flags in data
+                if name in flags and (not peer or peer in flags)]
+        if len(rows)<60 or len(set(r[0] for r in rows))<15:
+            return None
+        rows = rows[-120:]
+        def side(idx):
+            return arena.metrics(np.array([r[1] for r in rows if r[idx]]))
+        return side(2),side(3)
+    def passes(m):
+        return m["n"]>=20 and m["mean"]>0 and (m["pf"] or 0)>=1.3 and m["win"]>=55
+    if item.get("champion"):
+        pair = paired("champion")
+        if pair and pair[0]["n"]>=20 and (pair[0]["mean"]<=0 or pair[0]["mean"]<pair[1]["mean"]):
+            fallback = paired("reserve","champion") if item.get("reserve") else None
+            item["withdrawn"] = item.pop("champion")["version"]
+            if fallback and passes(fallback[0]) and fallback[0]["mean"]>fallback[1]["mean"]:
+                item["champion"] = item.pop("reserve")
+            return
+    if item.get("trial"):
+        pair = paired("trial","champion")
+        if pair:
+            trial,base = pair
+            item["last_comparison"] = dict(trial=trial,base=base)
+            if passes(trial) and trial["mean"]>base["mean"] and trial["win"]>=base["win"]:
+                if item.get("champion"):
+                    item["reserve"] = item.pop("champion")
+                item["champion"] = item.pop("trial")
+            elif trial["n"]>=20 or len(data)>=120:
+                item["rejected"] = item.pop("trial")["version"]
+
+
+def compare(market):
+    index = arena.current(market)
+    if not index:
+        return
+    with lab.db() as db:
+        for h,item in index.items():
+            if int(h) not in lab.HORIZONS[market] or item.get("latest",{}).get("ruleset")!=2:
+                continue
+            rows = db.execute("""SELECT day,ticker,net,models FROM votes v JOIN outcomes o ON o.vote=v.id
+                WHERE v.market=? AND o.horizon=? AND action='BUY' AND net IS NOT NULL ORDER BY day,id""",(market,int(h)))
+            samples = {(r["day"],r["ticker"]):(r["day"],r["net"],json.loads(r["models"]).get(h,{})) for r in rows}
+            select(item,list(samples.values()))
+    arena.save(lab.LAB/market/"index.json",index)
+
+
+def summaries(market):
+    with lab.db() as db:
+        return [dict(r) for r in db.execute("""SELECT state,action,horizon,label,count(*) AS n,round(avg(net),2) AS avg_pct
+          FROM votes v JOIN outcomes o ON v.id=o.vote WHERE v.market=? GROUP BY state,action,horizon,label
+          ORDER BY n DESC""",(market,))]
+
+
+def review(market):
+    lab.paper_only()
+    follow(market)
+    compare(market)
+    date = lab.session_day(market)
+    if market=="UPBIT":
+        date -= timedelta(days=1)
+    day = date.strftime("%Y%m%d")
+    with lab.db() as db:
+        counts = [dict(r) for r in db.execute("""SELECT action,result,count(*) AS n FROM votes WHERE market=?
+                  AND day=? GROUP BY action,result""",(market,day))]
+        if not counts or not db.execute("INSERT OR IGNORE INTO reviews VALUES(?,?,?,?)",(market,day,"pending","")).rowcount:
+            return
+    from ai_decider import _evaluate_openai_shadow
+    evidence = dict(market=market,day=day,today=counts,historical_simulations=summaries(market)[:12])
+    source = ("KR" if market=="KRX" else market)+"_PAPER_REVIEW"
+    result = asyncio.run(_evaluate_openai_shadow(json.dumps(evidence,ensure_ascii=False),caller_source=source,
+        scope=market+":REVIEW",enabled_override=True,instructions_override=
+        "Paper review only. Return REJECT, score 0. Summarize the day's counts and one check in Korean. "
+        "These are hypothetical scenarios. Do not claim realized performance or change policy. "
+        "Select next_focus as the research hypothesis to test: trend means positive 20-day momentum, "
+        "risk means ATR at most 4 percent of price, liquidity means above-average daily volume.")) or {}
+    with lab.db() as db:
+        db.execute("UPDATE reviews SET status=?,note=? WHERE market=? AND day=?",
+                   (result.get("status","unavailable"),result.get("reason",""),market,day))
+
+    if result.get("status")=="ok":
+        from strategy_experiment import enqueue
+        enqueue(market,day,result.get("next_focus"))
