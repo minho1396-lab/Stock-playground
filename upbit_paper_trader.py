@@ -1875,6 +1875,8 @@ def run_daily_update(
         )
     exchange = api or UpbitPublicAPI()
     now = as_of or datetime.now(KST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
     btc_history = closed_daily_candles(
         exchange.get_daily_ohlcv(KRW_BTC),
         as_of=now,
@@ -1883,6 +1885,9 @@ def run_daily_update(
         raise RuntimeError("BTC 확정 일봉 데이터를 찾지 못했습니다.")
     last_candle_date = btc_history.index[-1].date()
     trade_day = last_candle_date + timedelta(days=1)
+    # Use the same 09:00 KST boundary as monitor_swing, including after midnight.
+    if api is None and trade_day != lab.session_day("UPBIT", now):
+        raise RuntimeError("업비트 최신 확정 일봉 누락")
     trade_date = trade_day.strftime("%Y%m%d")
     account = load_account(data_path)
     if trade_day < _account_start_date(account):
@@ -1940,8 +1945,6 @@ def run_daily_update(
     if api is None:
         lab.paper_only()
         candidates = lab.rank(candidates,frames,lab.regime(btc_history))
-        if trade_day != now.date():
-            raise RuntimeError("업비트 최신 확정 일봉 누락")
         symbols = set(account["holdings"]) | (set(candidates["ticker"]) if not candidates.empty else set())
         if symbols:
             quotes = swing_quotes(exchange, symbols)

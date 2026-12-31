@@ -309,6 +309,36 @@ def test_same_date_update_does_not_duplicate_buy_or_snapshot(tmp_path):
     assert len(repeated["trade_logs"]) == 1
 
 
+@pytest.mark.parametrize("wall,expected", [
+    ("2026-12-31T23:59:59+09:00","20261231"),
+    ("2027-01-01T00:00:00+09:00","20261231"),
+    ("2027-01-01T08:59:59+09:00","20261231"),
+    ("2027-01-01T09:00:00+09:00","20270101"),
+    ("2027-01-01T00:00:00+00:00","20270101"),
+    ("2027-01-01T00:05:00","20261231"),
+])
+def test_upbit_swing_rescan_uses_exchange_day(tmp_path,monkeypatch,wall,expected):
+    import upbit_paper_trader as bot
+    monkeypatch.setenv("LIVE_TRADING","false")
+    monkeypatch.setenv("TRADING_KILL_SWITCH","false")
+    bars=make_signal_frame()
+    bars.index=pd.date_range(end="2027-01-01 09:00",periods=len(bars),tz=KST)
+    class Quotes:
+        def get_daily_ohlcv(self,ticker):
+            return bars
+        def get_top_markets(self,limit):
+            return []
+    monkeypatch.setattr(bot,"UpbitPublicAPI",Quotes)
+    monkeypatch.setattr(bot,"update_account",lambda day,*args,**kw: day.strftime("%Y%m%d"))
+    assert bot.run_daily_update(data_path=tmp_path/"paper.json",
+                                as_of=datetime.fromisoformat(wall),force_rescan=True)==expected
+    bars.drop(bars.index[-2],inplace=True)
+    if expected=="20270101":
+        with pytest.raises(RuntimeError,match="최신 확정 일봉 누락"):
+            bot.run_daily_update(data_path=tmp_path/"paper.json",as_of=datetime.fromisoformat(wall),
+                                 force_rescan=True)
+
+
 def test_run_daily_update_skips_broken_coin_ohlcv_without_crashing(tmp_path):
     from upbit_paper_trader import run_daily_update
 
