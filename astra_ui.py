@@ -333,6 +333,11 @@ def research(st,accounts,q):
 def readiness(st,accounts):
     import swing_lab as lab
     with st.expander("실계좌 전환 준비도  ·  모의투자 전용"):
+        from paper_handoff import readiness as connection_rows
+        st.markdown("**주문 연결 점검**")
+        st.dataframe(pd.DataFrame(connection_rows(accounts)),hide_index=True,width="stretch")
+        st.caption("키 설정은 서버 환경변수의 유무만 표시합니다. 주문 권한과 체결은 별도 검증이 필요합니다.")
+        st.caption("모의 보유 종목은 실계좌로 이관하지 않습니다. 실잔고·주문 가능 금액·미체결 대조 전 전환 보류.")
         st.caption("판정 기준은 시장별 완전 청산 100건 · 첫 거래 후 90일 · 승률 55% 이상 · 손익비율(PF) 1.3 이상 · 평균 순이익 양수 · 최대 낙폭 10% 이내 · 중복 매수 0건입니다.")
         cards = []
         for market,a in accounts.items():
