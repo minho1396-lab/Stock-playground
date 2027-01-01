@@ -441,6 +441,9 @@ def lab_details(st,accounts=None, *, mode="both"):
                          for h,periods in report["horizons"].items() for name,stats in periods.items()]
                 st.dataframe(pd.DataFrame(results),hide_index=True,width="stretch")
                 st.caption("비용을 차감한 과거 데이터 실험입니다. 미선택 후보 수익률은 0으로 계산하며 운영 전략은 자동 변경하지 않습니다.")
+    if mode=="review":
+        from research_lab.review_panel import render as render_study
+        render_study(st,market,account)
     if mode=="model":
         return
     if market=="KRX":

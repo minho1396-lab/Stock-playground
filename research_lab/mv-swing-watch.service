@@ -1,0 +1,39 @@
+[Unit]
+Description=MinhoView isolated paper observations and Upbit public quote check
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+WorkingDirectory=/opt/mv-swing-watch
+ExecStart=/usr/bin/python3 -IB /opt/mv-swing-watch/observer.py
+StateDirectory=mv-swing-watch
+StateDirectoryMode=0700
+RuntimeDirectory=mv-swing-watch
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+LoadCredential=KRX:@ROOT@/data/@KRX@
+LoadCredential=US:@ROOT@/data/@US@
+LoadCredential=UPBIT:@ROOT@/data/@UPBIT@
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=128M
+CPUQuota=20%
+TimeoutStartSec=40
+UMask=0027

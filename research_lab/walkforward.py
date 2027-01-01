@@ -13,8 +13,14 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
-from offline_feedback import check, name, number, timestamp
-from astra_memory import ref
+if __package__:
+    from .offline_feedback import check, name, number, timestamp
+    from .astra_memory import ref
+    from .swing_split import purge
+else:
+    from offline_feedback import check, name, number, timestamp
+    from astra_memory import ref
+    from swing_split import purge
 
 H = {"KR": (3, 5), "US": (10, 20, 40), "UPBIT": (5, 15, 30)}
 MODELS = ("quant", "logistic", "rf", "hgb", "lgbm", "platt", "rank", "meta")
@@ -92,12 +98,6 @@ def dataset(data):
         rows.append(dict(at=at, available=available, symbol=symbol, uid=uid, entry=times[i],
                          x=stats(prior)+b, regime=regime, base=r["quant"]["approved"], labels=labels))
     return sorted(rows, key=lambda r: (r["at"], r["symbol"])), times, dict(excluded)
-
-
-def purge(rows, boundary, times, gap):
-    idx = bisect_right(times, boundary) - gap - 1
-    check(idx >= 0)
-    return [r for r in rows if r["at"] < boundary and r["available"] < times[idx]]
 
 
 def groups(rows):

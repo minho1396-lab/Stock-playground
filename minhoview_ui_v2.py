@@ -119,6 +119,34 @@ def render_operations(st, accounts):
     st.dataframe(rows, hide_index=True, width="stretch")
 
 
+def coin_quota_reason(quota):
+    """Mirror the existing preflight only for display. No quota purchase or mutation."""
+    cap = (quota.get("caps") or {}).get("UPBIT")
+    counts = quota.get("daily_by_source")
+    if not isinstance(cap, int) or not isinstance(counts, dict) or cap < 2:
+        return "코인 세부 한도 미확인"
+    values = {k:v for k,v in counts.items() if k.startswith("UPBIT_")}
+    if any(type(v) is not int or v < 0 for v in values.values()):
+        return "코인 사용량 미확인"
+    reserve = max(1, cap // 5)
+    sell = sum(v for k,v in values.items() if "_EXIT" in k)
+    review = sum(v for k,v in values.items() if "REVIEW" in k and "_EXIT" not in k)
+    used = sum(values.values()) - sell
+    available = max(0, cap - reserve - used)
+    if used >= cap - reserve:
+        reason = "신규 진입 배정 소진"
+    elif used + sell >= cap:
+        reason = "시장 한도 도달"
+    elif quota.get("daily_remaining") == 0:
+        reason = "전체 일일 한도 도달"
+    elif quota.get("rpm_limit") and quota.get("rpm_used", 0) >= quota["rpm_limit"]:
+        reason = "분당 한도 대기"
+    else:
+        reason = "배정 잔여 (시세·개별 재심사 조건 별도)"
+    return (f"코인 Astra · {reason} · 비매도 {used}/{cap-reserve}회(복기 {review}회 포함) · "
+            f"매도 보호 {reserve}회 · 매도 사용 {sell}회 · 신규 배정 잔여 {available}회")
+
+
 def render_quota_overview(st, quota):
     used = quota.get("daily_used")
     limit = quota.get("daily_limit")
@@ -127,6 +155,7 @@ def render_quota_overview(st, quota):
         st.progress(min(1.0, max(0.0, used / limit)))
     else:
         st.caption("Astra 호출량 미확인")
+    st.caption(coin_quota_reason(quota))
     counts = quota.get("counts") or {}
     st.caption(" · ".join(f"{label} {display_count(counts.get(code))}회" for code, label in
                          {**MARKET_NAMES, "UI": "수동 분석"}.items()) +

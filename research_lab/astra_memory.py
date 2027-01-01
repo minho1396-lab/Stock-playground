@@ -7,8 +7,12 @@ from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
-import offline_feedback as fb
-import kr_intraday_replay as kr
+if __package__:
+    from . import offline_feedback as fb
+    from . import kr_intraday_replay as kr
+else:
+    import offline_feedback as fb
+    import kr_intraday_replay as kr
 
 AGE = {"KR": 180, "US": 365, "UPBIT": 30}
 SIGN = ("gain", "loss", "flat")
