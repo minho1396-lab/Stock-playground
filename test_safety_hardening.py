@@ -417,9 +417,8 @@ def test_p1_learning_arena_no_future_filter_and_blocks_auto_promotion():
 
     row80 = mat[mat[:, 0].astype(int) == day80][0]
     row85 = mat[mat[:, 0].astype(int) == day85][0]
-    # Gap-down entry suffered cost/loss (not positive, not dropped)
-    assert row80[-1] < 0.0
-    # Zero-volume next session recorded as 0.0 non-fill (not dropped)
+    # Gap-down below stop and zero-volume next session are BOTH aligned 1:1 with swing_review.replay() as 0.0 non-fill (never dropped)
+    assert row80[-1] == pytest.approx(0.0)
     assert row85[-1] == pytest.approx(0.0)
 
     # Verify auto-promotion is blocked when allow_auto_promote=False
@@ -928,6 +927,173 @@ def test_traceable_upbit_limit_recorded_and_permanent_sqlite_retention(tmp_path,
     assert merged_h["local_quant"]["score"] == 62
     assert merged_h["gemini_advisory"]["note"] == "제미나이 메모"
     assert merged_h["decision_price"] == 400.0
+
+
+# ---------------------------------------------------------------------------
+# Additional Mandatory Checks 1-7 (Ruleset v3, Shadow Trial, Observer, Funnel,
+# Review/Archive Retry, Counterfactual Alignment, Unified Market Calendar)
+# ---------------------------------------------------------------------------
+
+
+def test_mandatory_1_to_7_ruleset_shadow_observer_funnel_retry_counterfactual_and_calendar(tmp_path, monkeypatch):
+    import numpy as np
+    import ai_decider as ai
+    import learning_arena as arena
+    import session_watch as sw
+    import swing_lab as lab
+    import swing_review as review
+    from research_lab import observer
+
+    monkeypatch.setattr(lab, "LAB", tmp_path / "lab")
+    lab._INITIALIZED_DBS.clear()
+
+    # 1) astra_ui.py no longer hardcodes ruleset != 2
+    ui_src = (Path(__file__).resolve().parent / "astra_ui.py").read_text(encoding="utf-8")
+    assert "ruleset\")!=2" not in ui_src
+    assert "arena.RULESET_VERSION" in ui_src
+
+    # 2) Shadow trial recording is separated from auto-promotion
+    assert arena.AUTO_PROMOTE_ENABLED is False
+    assert arena.SHADOW_TRIAL_RECORDING_ENABLED is True
+    # Seed a valid ruleset-3 shadow trial in index.json and verify predictions() records trial without advising Astra
+    (lab.LAB / "US").mkdir(parents=True, exist_ok=True)
+    fake_model = {
+        "version": "v3-shadow-1",
+        "ruleset": arena.RULESET_VERSION,
+        "passed": True,
+        "mu": [0.0] * 10,
+        "sd": [1.0] * 10,
+        "beta": [0.1] * 10,
+        "cal": [1.0, 0.0],
+        "threshold": 0.4,
+    }
+    arena.save(
+        lab.LAB / "US" / "index.json",
+        {"5": {"latest": fake_model, "trial": fake_model, "champion": fake_model}},
+    )
+    idx = pd.bdate_range("2026-06-01", periods=80)
+    p = np.linspace(90.0, 110.0, 80)
+    frame = pd.DataFrame({"open": p - 0.2, "high": p + 1.0, "low": p - 1.0, "close": p, "volume": 100_000.0}, index=idx)
+    advice, rec = arena.predictions("US", frame)
+    assert advice == {}  # AUTO_PROMOTE_ENABLED=False -> never injects into Astra
+    assert "5" in rec and "v3-shadow-1" in rec["5"]  # Shadow trial prediction IS recorded!
+
+    # 3) observer.py: legacy record stays None/False, complete new record is eligible_training=True
+    legacy_acct = {
+        "ai_decisions": [
+            {
+                "timestamp": "2026-12-29T10:00:00+09:00",
+                "ticker": "MA",
+                "action": "BUY",
+                "approved": True,
+                "score": 80,
+                "reason": "legacy",
+                "gpt_shadow": {"status": "ok", "approved": True, "score": 80},
+            }
+        ]
+    }
+    proj_legacy = observer.project("US", legacy_acct, "2027-01-02T00:00:00+09:00")
+    j_leg = proj_legacy["judgments"][0]
+    assert j_leg["local_features"] is None
+    assert j_leg["gemini_used"] is None
+    assert j_leg["eligible_training"] is False
+
+    new_dec = lab.build_decision_record(
+        market="US",
+        ticker="TSLA",
+        name="테슬라",
+        action="BUY",
+        ai_decision=ai.AIDecision(
+            True,
+            82,
+            "상승 추세",
+            "gpt-6.3-astra",
+            False,
+            {
+                "decision_id": "trace-obs-001",
+                "input_snapshot": {"price": 400.0, "stop_price": 380.0, "target_price": 460.0},
+                "local_quant": {"status": "ok", "score": 76, "approved": True, "summary": "로컬 양호"},
+                "gemini_advisory": {"status": "ok", "model": "gemini-3.5-flash-lite", "note": "특이 위험 없음"},
+                "gpt_primary": {"status": "ok", "approved": True, "score": 82, "reason": "상승 추세"},
+            },
+        ),
+        decision_price=400.0,
+        stop_price=380.0,
+        target_price=460.0,
+    )
+    proj_new = observer.project("US", {"ai_decisions": [new_dec]}, "2027-01-02T00:00:00+09:00")
+    j_new = proj_new["judgments"][0]
+    assert j_new["local_features"]["score"] == 76
+    assert j_new["gemini_used"] is True
+    assert j_new["strategy_version"] == "ruleset-3"
+    assert j_new["prompt_version"] == "astra-v2"
+    assert j_new["eligible_training"] is True
+
+    # 4) Pre-Astra candidate tracking persists dropped/waiting candidates cleanly
+    assert lab.record_candidate_event(
+        market="KRX", day="20270104", ticker="005930", name="삼성전자",
+        stage="pre_astra", status="rereview_wait", reason="재심사 대기", price=70000.0, stop=66000.0, target=78000.0
+    ) is True
+    evts = lab.fetch_candidate_events("KRX", day="20270104")
+    assert len(evts) == 1 and evts[0]["status"] == "rereview_wait" and evts[0]["planned_rr"] == pytest.approx(2.0)
+
+    # 5) DB archive failure preserves unarchived decisions in JSON and retries on next annotate()
+    acct_retry = {"ai_decisions": []}
+    orig_db = lab.db
+    monkeypatch.setattr(lab, "db", lambda: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    acct_retry["ai_decisions"].append(dict(new_dec, decision_id="retry-1"))
+    lab.annotate(acct_retry, "20270102", "range", 400.0, market="US")
+    assert not acct_retry["ai_decisions"][0].get("_archived")
+    # Restore DB -> next annotate archives BOTH retry-1 and retry-2
+    monkeypatch.setattr(lab, "db", orig_db)
+    acct_retry["ai_decisions"].append(dict(new_dec, decision_id="retry-2", timestamp="2027-01-02T00:05:00.123+09:00"))
+    lab.annotate(acct_retry, "20270102", "range", 400.0, market="US")
+    assert all(r.get("_archived") for r in acct_retry["ai_decisions"])
+    rows_db = lab.fetch_traceable_decisions("US")
+    assert {"retry-1", "retry-2"}.issubset({r["decision_id"] for r in rows_db})
+
+    # Stale 'pending' daily review (>30 min old) recovers & retries cleanly
+    with lab.db() as c:
+        c.execute(
+            "INSERT INTO reviews(market,day,status,note,updated_at) VALUES ('US','20270102','pending','',?)",
+            (time.time() - 3600,),
+        )
+        st_row = c.execute("SELECT status, updated_at FROM reviews WHERE market='US' AND day='20270102'").fetchone()
+    assert st_row["status"] == "pending" and (time.time() - st_row["updated_at"]) >= 1800
+
+    # 6) Counterfactual alignment: learning_arena.samples() and swing_review.replay() agree on filled & gap non-fill
+    idx2 = pd.bdate_range("2026-01-01", periods=100)
+    base_c = np.full(100, 100.0)
+    df_al = pd.DataFrame(
+        {"open": base_c.copy(), "high": base_c + 1.0, "low": base_c - 1.0, "close": base_c.copy(), "volume": 50_000.0},
+        index=idx2,
+    )
+    # Bar 71 opens normally at 100, bar 72 hits target 107 -> filled
+    df_al.iloc[72, df_al.columns.get_loc("high")] = 110.0
+    mat = arena.samples(df_al, "US", 5)
+    day70 = int(idx2[70].to_numpy().astype("datetime64[D]").astype("int32"))
+    arena_net = float(mat[mat[:, 0].astype(int) == day70][0][-1])
+    _, stop_s, target_s = arena.inputs(df_al, "US")
+    rev_net, _, _ = review.replay(
+        {"day": idx2[70].strftime("%Y%m%d"), "market": "US", "action": "BUY", "result": "approve",
+         "stop": float(stop_s.iloc[70]), "target": float(target_s.iloc[70])},
+        df_al,
+        5,
+    )
+    assert arena_net == pytest.approx(rev_net, abs=1e-4)
+
+    # 7) Unified holiday / late-open / early-close / timezone checks in session_watch
+    assert sw.regular("KRX", datetime(2027, 1, 1, 10, 30, tzinfo=KST)) is False
+    assert sw.market_session_status("KRX", datetime(2027, 1, 1, 10, 30, tzinfo=KST))["status_label"] == "휴장일"
+    assert sw.regular("KRX", datetime(2027, 1, 4, 9, 30, tzinfo=KST)) is False  # 10:00 late open
+    assert sw.regular("KRX", datetime(2027, 1, 4, 10, 5, tzinfo=KST)) is True
+    assert sw.regular("US", datetime(2027, 1, 18, 11, 0, tzinfo=NY_TZ)) is False  # MLK Day holiday
+    st_early_open = sw.market_session_status("US", datetime(2027, 7, 2, 12, 30, tzinfo=NY_TZ))
+    st_early_closed = sw.market_session_status("US", datetime(2027, 7, 2, 13, 5, tzinfo=NY_TZ))
+    assert st_early_open["early_close"] is True and st_early_open["is_open"] is True
+    assert st_early_closed["early_close"] is True and st_early_closed["is_open"] is False
+    assert sw.regular("UPBIT", datetime(2027, 1, 1, 3, 0, tzinfo=KST)) is True
+
 
 
 

@@ -474,7 +474,13 @@ def audit(st,accounts,signals=None, *, selected_market=None,show_ledger=True):
         checked = pd.Timestamp(book["checked"]).tz_convert("Asia/Seoul")
         latest = pd.Timestamp(book["last_scan"],unit="s",tz="UTC").tz_convert("Asia/Seoul") if book.get("last_scan") else None
         stamp = latest.strftime("%m/%d %H:%M:%S") if latest is not None else "대기"
-        st.caption(f"최근 점검 {checked:%m/%d %H:%M:%S} KST · 후보 검색 {stamp} KST · 보유 {len(a.get('holdings',{}))}종목")
+        try:
+            from session_watch import market_session_status
+            sess_st = market_session_status(market)
+            sess_tag = f" · 시장 상태 {sess_st['status_label']}"
+        except Exception:
+            sess_tag = ""
+        st.caption(f"최근 점검 {checked:%m/%d %H:%M:%S} KST · 후보 검색 {stamp} KST · 보유 {len(a.get('holdings',{}))}종목{sess_tag}")
         if book.get("scan_note"):
             st.info(book["scan_note"])
     all_records = _merge_audit_records(market, a.get("ai_decisions", []))
@@ -605,13 +611,28 @@ def lab_details(st,accounts=None, *, mode="both"):
         for h in lab.HORIZONS[market]:
             item=index.get(str(h),{})
             m=item.get("latest",{})
-            if m.get("ruleset")!=2:
-                item,m = {},{}
-            status="자료 수집 중" if not m else ("검증 통과" if m["passed"] else "보류")
-            rows.append({"기간":f"{h}일","학습 종목":m.get("symbols"),"검증 AUC":m.get("auc"),
-                         "검증 순수익률(%)":m.get("filtered",{}).get("mean"),"새 모델":status,
-                         "모의 비교":"진행 중" if item.get("trial") else "대기",
-                         "Astra 제공":"검증 모델" if item.get("champion") else "기초 지표만"})
+            is_legacy_ruleset = bool(m) and m.get("ruleset") != arena.RULESET_VERSION
+            if is_legacy_ruleset:
+                rows.append({
+                    "기간": f"{h}일",
+                    "학습 종목": None,
+                    "검증 AUC": None,
+                    "검증 순수익률(%)": None,
+                    "새 모델": f"구버전(v{m.get('ruleset')}) · 재검증 필요",
+                    "모의 비교": "재검증 대기",
+                    "Astra 제공": "기초 지표만",
+                })
+                continue
+            status="자료 수집 중" if not m else ("검증 통과(자동승격 차단)" if (m.get("passed") and not arena.AUTO_PROMOTE_ENABLED) else ("검증 통과" if m.get("passed") else "보류"))
+            rows.append({
+                "기간": f"{h}일",
+                "학습 종목": m.get("symbols"),
+                "검증 AUC": m.get("auc"),
+                "검증 순수익률(%)": m.get("filtered", {}).get("mean"),
+                "새 모델": status,
+                "모의 비교": "그림자 기록 중" if item.get("trial") else "대기",
+                "Astra 제공": "검증 모델" if (item.get("champion") and arena.AUTO_PROMOTE_ENABLED) else "기초 지표만",
+            })
         st.dataframe(pd.DataFrame(rows),hide_index=True,width="stretch")
         st.caption("시간순 학습·보정·최종 검증 후, 최소 15개 거래일과 60개 후보의 사후 성과로 비교합니다. 현재 종목 목록 중심이라 상장폐지 종목이 빠질 수 있습니다.")
         experiment=lab.LAB/market/"experiments"/"latest.json"

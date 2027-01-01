@@ -223,11 +223,20 @@ def db():
                   vote INTEGER, horizon INTEGER, net REAL, label TEXT, available_at TEXT,
                   PRIMARY KEY(vote,horizon));
                 CREATE TABLE IF NOT EXISTS reviews(
-                  market TEXT, day TEXT, status TEXT, note TEXT, PRIMARY KEY(market,day));
+                  market TEXT, day TEXT, status TEXT, note TEXT, updated_at REAL, PRIMARY KEY(market,day));
+                CREATE TABLE IF NOT EXISTS candidates(
+                  id INTEGER PRIMARY KEY, market TEXT, day TEXT, stamp TEXT, ticker TEXT, name TEXT,
+                  stage TEXT, status TEXT, reason TEXT, price REAL, stop REAL, target REAL,
+                  planned_rr REAL, details_json TEXT,
+                  UNIQUE(market,day,ticker,stage,status));
+                CREATE INDEX IF NOT EXISTS candidate_days ON candidates(market,day);
                 """)
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(outcomes)").fetchall()}
                 if "available_at" not in cols:
                     conn.execute("ALTER TABLE outcomes ADD COLUMN available_at TEXT")
+                rcols = {r["name"] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()}
+                if "updated_at" not in rcols:
+                    conn.execute("ALTER TABLE reviews ADD COLUMN updated_at REAL")
                 vcols = {r["name"] for r in conn.execute("PRAGMA table_info(votes)").fetchall()}
                 for col_name, col_type in (
                     ("decision_id", "TEXT"),
@@ -373,6 +382,8 @@ def build_decision_record(
         "gemini_advisory": gemini_adv,
         "gpt_shadow": gpt,
         "input_snapshot": input_snap,
+        "strategy_version": "ruleset-3",
+        "prompt_version": "astra-v2",
     }
 
 
@@ -471,10 +482,85 @@ def archive(market, account, day=None, *, import_old=False):
                            WHERE decision_id = ?""",
                         (learn_id, exec_j, real_j, dec_id),
                     )
+                if isinstance(row, dict) and not import_old:
+                    row["_archived"] = True
+        return True
     except Exception:
         LOG.exception("모의 판정 보관 지연")
         if import_old:
             raise
+        return False
+
+
+def record_candidate_event(
+    *,
+    market: str,
+    day: str,
+    ticker: str,
+    name: str = "",
+    stage: str = "pre_astra",
+    status: str = "dropped",
+    reason: str = "",
+    price: float | None = None,
+    stop: float | None = None,
+    target: float | None = None,
+    details: dict[str, Any] | None = None,
+) -> bool:
+    """Persist pre-Astra candidate drops, re-review waits, limit blocks, and data errors for opportunity tracking."""
+    try:
+        ts = datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="milliseconds")
+        rr = (
+            round((target - price) / (price - stop), 3)
+            if (isinstance(price, (int, float)) and isinstance(stop, (int, float)) and isinstance(target, (int, float)) and 0 < stop < price < target)
+            else None
+        )
+        with db() as c:
+            c.execute(
+                """INSERT OR REPLACE INTO candidates(
+                    market, day, stamp, ticker, name, stage, status, reason,
+                    price, stop, target, planned_rr, details_json
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    market,
+                    str(day),
+                    ts,
+                    str(ticker),
+                    str(name or ticker),
+                    str(stage),
+                    str(status),
+                    str(reason or "")[:300],
+                    price,
+                    stop,
+                    target,
+                    rr,
+                    _safe_json_dump(details),
+                ),
+            )
+        return True
+    except Exception:
+        LOG.warning("후보 탈락 기록 보류(%s %s)", market, ticker)
+        return False
+
+
+def fetch_candidate_events(market: str, *, day: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    """Read recorded pre-Astra candidate drop/wait/error events from SQLite."""
+    if not (LAB / "paper.sqlite3").is_file():
+        return []
+    try:
+        with db() as c:
+            if day:
+                rows = c.execute(
+                    "SELECT * FROM candidates WHERE market=? AND day=? ORDER BY stamp DESC LIMIT ?",
+                    (market, str(day), int(limit)),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM candidates WHERE market=? ORDER BY stamp DESC LIMIT ?",
+                    (market, int(limit)),
+                ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
 
 
 def link_fill(market: str, decision_id: str | None, learning_id: str | None, execution: dict[str, Any]) -> None:
@@ -596,8 +682,17 @@ def annotate(account, day, state, price, *, market=None):
     row.setdefault("decision_price", price)
     row.setdefault("entry_price", price)
     if market:
-        archive(market, {"ai_decisions": [row]}, day)
-    account["ai_decisions"] = account["ai_decisions"][-200:]
+        # Retry any previously unarchived decisions together with the newest row
+        pending = [r for r in account["ai_decisions"] if not r.get("_archived")]
+        archive(market, {"ai_decisions": pending}, day)
+    # Never evict unarchived records from JSON if SQLite transiently failed
+    unarchived = [r for r in account["ai_decisions"] if not r.get("_archived")]
+    archived = [r for r in account["ai_decisions"] if r.get("_archived")]
+    if len(archived) > 200:
+        keep_ids = {id(r) for r in archived[-200:]} | {id(r) for r in unarchived}
+        account["ai_decisions"] = [r for r in account["ai_decisions"] if id(r) in keep_ids]
+    elif not market and len(account["ai_decisions"]) > 200:
+        account["ai_decisions"] = account["ai_decisions"][-200:]
 
 def group_for(market,ticker,row):
     if market=="UPBIT":

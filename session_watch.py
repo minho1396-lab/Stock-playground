@@ -1,27 +1,93 @@
-"""Pure session checks for the paper runners. All wall times are exchange local."""
+"""Pure session checks shared by paper runners AND UI. All wall times are exchange local."""
 from datetime import datetime
 import math
 from zoneinfo import ZoneInfo
 
-# Explicit exceptions supplementary to the weekday and exchange quote gates.
-def regular(market,wall,entry=False):
-    if market=="UPBIT":
-        return True
-    clock = wall.hour*100+wall.minute
-    if wall.tzinfo is not None:
-        wall=wall.astimezone(ZoneInfo("America/New_York" if market=="US" else "Asia/Seoul"))
-        clock=wall.hour*100+wall.minute
-    if wall.weekday()>=5:
-        return False
-    day = wall.strftime("%Y%m%d")
-    if market=="KRX":
-        if day in {"20261231","20270101"}:
-            return False
-        start = 1000 if day=="20270104" else 900
-        return start<=clock<(1520 if entry else 1530)
-    if market=="US":
-        return day not in {"20261225","20270101"} and 930<=clock<1600
-    return False
+KST = ZoneInfo("Asia/Seoul")
+NY_TZ = ZoneInfo("America/New_York")
+
+# Official 2026-2027 holiday & early-close calendars (supplementary to weekday & quote gates)
+KRX_HOLIDAYS = {
+    "20261225", "20261231",
+    "20270101", "20270206", "20270207", "20270208", "20270209",
+    "20270301", "20270505", "20270513", "20270606", "20270815",
+    "20270914", "20270915", "20270916", "20271003", "20271004",
+    "20271009", "20271225", "20271231",
+}
+KRX_LATE_OPEN_DAYS = {
+    "20270104": 1000,  # KRX first trading day of 2027 opens 10:00 KST
+}
+US_HOLIDAYS = {
+    "20261225",
+    "20270101", "20270118", "20270215", "20270326", "20270531",
+    "20270618", "20270705", "20270906", "20271125", "20271224",
+}
+US_EARLY_CLOSE_DAYS = {
+    "20261127": 1300, "20261224": 1300,
+    "20270702": 1300, "20271126": 1300,
+}
+
+
+def market_session_status(market: str, wall: datetime | None = None, *, entry: bool = False) -> dict:
+    """Single source of truth for market open/holiday/early-close/timezone status (bots + UI)."""
+    now = wall or datetime.now(KST)
+    if market == "UPBIT":
+        local = now.astimezone(KST) if now.tzinfo is not None else now.replace(tzinfo=KST)
+        return {
+            "market": "UPBIT",
+            "is_open": True,
+            "early_close": False,
+            "status_label": "24시간 운영",
+            "reason": "연중무휴",
+            "local_time": local.strftime("%Y-%m-%d %H:%M KST"),
+            "kst_time": local.strftime("%Y-%m-%d %H:%M KST"),
+        }
+    tz = NY_TZ if market == "US" else KST
+    local = now.astimezone(tz) if now.tzinfo is not None else now.replace(tzinfo=tz)
+    kst = local.astimezone(KST)
+    day = local.strftime("%Y%m%d")
+    clock = local.hour * 100 + local.minute
+    tz_tag = local.tzname() or ("ET" if market == "US" else "KST")
+    base = {
+        "market": market,
+        "early_close": False,
+        "local_time": f"{local:%Y-%m-%d %H:%M} {tz_tag}",
+        "kst_time": f"{kst:%Y-%m-%d %H:%M} KST",
+    }
+    if local.weekday() >= 5:
+        return {**base, "is_open": False, "status_label": "주말 휴장", "reason": "주말"}
+    if market == "KRX":
+        if day in KRX_HOLIDAYS:
+            return {**base, "is_open": False, "status_label": "휴장일", "reason": f"KRX 휴장({day})"}
+        start = KRX_LATE_OPEN_DAYS.get(day, 900)
+        end = 1520 if entry else 1530
+        is_open = start <= clock < end
+        return {
+            **base,
+            "is_open": is_open,
+            "status_label": "정규장 운영 중" if is_open else "장외 시간",
+            "reason": f"{start // 100:02d}:{start % 100:02d}~{end // 100:02d}:{end % 100:02d} KST",
+        }
+    if market == "US":
+        if day in US_HOLIDAYS:
+            return {**base, "is_open": False, "status_label": "휴장일", "reason": f"US 휴장({day})"}
+        early_end = US_EARLY_CLOSE_DAYS.get(day)
+        end = early_end if early_end is not None else 1600
+        is_open = 930 <= clock < end
+        early_flag = early_end is not None
+        lbl = ("조기마감 정규장" if is_open else "조기마감 장외") if early_flag else ("정규장 운영 중" if is_open else "장외 시간")
+        return {
+            **base,
+            "is_open": is_open,
+            "early_close": early_flag,
+            "status_label": lbl,
+            "reason": f"09:30~{end // 100:02d}:{end % 100:02d} {tz_tag}",
+        }
+    return {**base, "is_open": False, "status_label": "미확인", "reason": "알 수 없는 시장"}
+
+
+def regular(market, wall, entry=False):
+    return bool(market_session_status(market, wall, entry=entry)["is_open"])
 
 
 def quote_marks(positions,bars):

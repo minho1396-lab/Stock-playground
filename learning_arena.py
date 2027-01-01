@@ -14,7 +14,8 @@ import swing_lab as lab
 
 TARGET = {"KRX":250,"US":400,"UPBIT":40}
 RULESET_VERSION = 3
-AUTO_PROMOTE_ENABLED = False  # Block automatic promotion until PIT re-verification passes
+AUTO_PROMOTE_ENABLED = False  # Block automatic promotion to champion until PIT re-verification passes
+SHADOW_TRIAL_RECORDING_ENABLED = True  # Record shadow trial predictions for prospective comparison without live use
 LOG = logging.getLogger(__name__)
 
 
@@ -128,10 +129,13 @@ def net_return(market,entry,exit_price):
 def samples(frame,market,h):
     """Build causal (decision_day, available_day, features, net_return) rows.
 
-    Sample eligibility uses ONLY decision-bar t known values (close[t], stop[t],
-    target[t], volume[t]). Future t+1 open price and t+1 full-day volume NEVER
-    pre-filter samples; adverse overnight gap-downs or zero-volume next sessions
-    remain in the panel (gap-down executes at open[t+1] or 0.0% non-fill if halted).
+    Aligned 1:1 with swing_review.replay():
+      - Decision-time eligibility uses ONLY bar t known values (close[t], stop[t],
+        target[t], volume[t], planned R:R >= 1.15).
+      - Execution-time entry is next-session open (open[t+1]).
+      - If next-session volume <= 0, entry <= 0, open gaps outside (stop, target),
+        or next-open R:R < 1.15, record explicit non-fill (net = 0.0) in the panel
+        rather than hiding/dropping adverse opens or fabricating fills.
     """
     x,stop,target = inputs(frame,market)
     close_t = frame["close"]
@@ -143,11 +147,16 @@ def samples(frame,market,h):
         op = frame.open.shift(-step)
         px = px.where(frame.high.shift(-step)<target,np.maximum(target,op))
         px = px.where(frame.low.shift(-step)>stop,np.minimum(stop,op))
-    # If next-day open gaps below stop, exit immediately at next open (full gap loss, never hidden)
-    px = px.where(entry > stop, entry)
     net = net_return(market,entry,px)
-    # Next-day zero-volume halt -> 0.0% non-fill kept in denominator rather than dropped
-    net = net.where((next_vol > 0) & (entry > 0), 0.0)
+    # Identical next-open fill eligibility to swing_review.replay(): non-fills recorded as 0.0
+    fillable = (
+        (next_vol > 0)
+        & (entry > 0)
+        & (entry > stop)
+        & (target > entry)
+        & ((target - entry) >= 1.15 * (entry - stop))
+    )
+    net = net.where(fillable, 0.0)
     # Causal eligibility ONLY: uses bar t known values + existence of evaluation horizon
     good = (
         x.notna().all(axis=1)
@@ -262,10 +271,11 @@ def train(market):
         save(root/str(h)/(version+".json"),model)
         item = index.setdefault(str(h),{})
         item["latest"] = model
-        # Block automatic trial promotion until re-verification is explicitly enabled
-        if AUTO_PROMOTE_ENABLED and model["passed"] and not item.get("trial"):
-            item["trial"] = model
-        elif model["passed"] and not AUTO_PROMOTE_ENABLED:
+        # Keep shadow trial prediction recording active for prospective comparison,
+        # while strictly blocking automatic promotion to champion when AUTO_PROMOTE_ENABLED is False.
+        if SHADOW_TRIAL_RECORDING_ENABLED and model["passed"] and not item.get("trial"):
+            item["trial"] = dict(model, shadow_only=not AUTO_PROMOTE_ENABLED)
+        if model["passed"] and not AUTO_PROMOTE_ENABLED:
             item["promotion_blocked"] = "reverification_required"
         print(market,h,n,model["auc"],model["passed"],flush=True)
     save(root/"index.json",index)

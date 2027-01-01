@@ -1274,6 +1274,7 @@ def update_account(
                     from session_watch import can_review
                     checks = account["session"].setdefault("buy_checks",{})
                     if not can_review(checks.get(ticker),float(candidate["current_price"]),time.time()):
+                        lab.record_candidate_event(market="UPBIT", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(대기)", price=float(candidate["current_price"]))
                         continue
                 close_price = float(candidate["current_price"])
                 stop_price = float(candidate["stop_price"])
@@ -1282,6 +1283,8 @@ def update_account(
                     math.isfinite(value) and value > 0
                     for value in (close_price, stop_price, target_price)
                 ) or not stop_price < close_price < target_price:
+                    if quote_source:
+                        lab.record_candidate_event(market="UPBIT", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="invalid_levels", reason="가격/손절/목표 범위 오류", price=close_price if math.isfinite(close_price) else None, stop=stop_price if math.isfinite(stop_price) else None, target=target_price if math.isfinite(target_price) else None)
                     LOGGER.warning("%s: 유효하지 않은 진입 가격으로 매수를 건너뜁니다.", ticker)
                     continue
                 slots_left = MAX_HOLDINGS - len(account["holdings"])

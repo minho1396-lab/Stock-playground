@@ -600,12 +600,14 @@ def update_account(
                     last_review = previous.get(ticker)
                     if last_review and (last_review["count"]>=2 or time.time()-last_review["at"]<5400):
                         funnel[ticker] = "이전 판정 유지"
+                        lab.record_candidate_event(market="KRX", day=date_key, ticker=ticker, name=str(candidate.get("종목명", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 대기(이전 판정 유지)")
                         continue
                     if ticker in book["reviewed"] and not last_review:
                         continue
                     q = session["tape"].get(ticker) if "tape" in session else _kr_quote(ticker)
                     if not q or ("timestamp" in q and not 0<=time.time()-q["timestamp"]<=90):
                         funnel[ticker] = "시세 미확인"
+                        lab.record_candidate_event(market="KRX", day=date_key, ticker=ticker, name=str(candidate.get("종목명", ticker)), stage="pre_astra", status="stale_quote", reason="장중 실시간 시세 미확인/지연")
                         continue
                     close_price = q["close"]
                 else:
@@ -618,6 +620,7 @@ def update_account(
                 ) or not stop_price < close_price < target_price:
                     if session:
                         funnel[ticker] = "시세가 손절·목표 범위 밖"
+                        lab.record_candidate_event(market="KRX", day=date_key, ticker=ticker, name=str(candidate.get("종목명", ticker)), stage="pre_astra", status="invalid_levels", reason="시세가 손절·목표 범위 밖", price=close_price if math.isfinite(close_price) else None, stop=stop_price if math.isfinite(stop_price) else None, target=target_price if math.isfinite(target_price) else None)
                     LOGGER.warning("%s: 유효하지 않은 진입 가격으로 매수를 건너뜁니다.", ticker)
                     continue
 

@@ -1064,13 +1064,19 @@ def update_account(
                 ticker = str(candidate["ticker"]).upper()
                 if ticker in account["holdings"]:
                     continue
-                if session and (not fresh(ticker) or
-                                (ticker in book["reviewed"] and not lab_recheck(book,ticker,daily_bars[ticker]["close"])) or
-                                any(t.get("sell_date")==date_key and t["ticker"]==ticker for t in account["closed_trades"])):
-                    continue
+                if session:
+                    if not fresh(ticker):
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="stale_quote", reason="미국 장중 시세 미확인/지연")
+                        continue
+                    if ticker in book["reviewed"] and not lab_recheck(book, ticker, daily_bars[ticker]["close"]):
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(대기)", price=float(daily_bars[ticker]["close"]))
+                        continue
+                    if any(t.get("sell_date")==date_key and t["ticker"]==ticker for t in account["closed_trades"]):
+                        continue
                 if earnings_checker is not None:
                     near_earn, earn_msg = earnings_checker(ticker, parsed_date)
                     if near_earn:
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="earnings_avoid", reason=earn_msg)
                         LOGGER.info("미국주식 %s %s — 진입 보류", ticker, earn_msg)
                         continue
                 close_price = float(candidate["current_price"])

@@ -32,7 +32,10 @@ def public(resource,**params):
 def safe_write(path,value):
     blob=json.dumps(value,ensure_ascii=False,allow_nan=False,sort_keys=True).encode()
     temp=path.with_suffix(".partial")
-    temp.write_bytes(blob)
+    with open(temp,"wb") as fh:
+        fh.write(blob)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(temp,path)
 
 
@@ -94,22 +97,54 @@ def project(market,account,observed):
             continue
         model=d.get("gpt_shadow") or {}
         gem=d.get("gemini_advisory") or {}
+        local_q=d.get("local_quant")
+        inp_snap=d.get("input_snapshot")
+        has_complete_trace = bool(
+            d.get("decision_id")
+            and isinstance(local_q, dict)
+            and isinstance(inp_snap, dict)
+        )
         code=model.get("status")
-        state=("UNKNOWN" if not code or code in ("limit","invalid","unavailable") else
+        state=("UNKNOWN" if not code or code in ("limit","invalid","unavailable","uncalled") else
                "ERROR" if code!="ok" else "PASS" if d.get("approved") is True else
                "HOLD" if d.get("approved") is False else "UNKNOWN")
-        eid=sha256(json.dumps([market,symbol,ts,"BUY",d.get("model")]).encode()).hexdigest()
-        # Preserve only the known fields. Old receipt timestamps are not role availability times.
+        eid=d.get("decision_id") or sha256(json.dumps([market,symbol,ts,"BUY",d.get("model")]).encode()).hexdigest()
+        # Preserve only real recorded fields. Legacy records without point-in-time traces stay None/False.
         stages=[dict(stage=level,state="UNKNOWN",code="NO_POINT_IN_TIME_RECORD",at=None)
-                for level in ("universe","data","technical","risk","local")]
+                for level in ("universe","data","technical","risk")]
+        if has_complete_trace:
+            lq_status = local_q.get("status")
+            lq_state = (
+                "PASS" if (lq_status == "ok" and local_q.get("approved") is True)
+                else "HOLD" if (lq_status == "ok" and local_q.get("approved") is False)
+                else "UNKNOWN"
+            )
+            stages.append(dict(stage="local", state=lq_state, code=str(lq_status or "UNKNOWN"), at=ts))
+        else:
+            stages.append(dict(stage="local", state="UNKNOWN", code="NO_POINT_IN_TIME_RECORD", at=None))
         stages.append(dict(stage="astra",state=("PASS" if model.get("approved") is True else "HOLD") if code=="ok" and type(model.get("approved")) is bool else "UNKNOWN",code=code or "UNKNOWN",at=ts))
-        stages.append(dict(stage="final",state=state,code="LEDGER_ONLY",at=ts))
+        stages.append(dict(stage="final",state=state,code="TRACEABLE_RECORD" if has_complete_trace else "LEDGER_ONLY",at=ts))
+
+        # Populate completeness fields ONLY from real new traceable records (never estimate legacy records)
+        gemini_used = (gem.get("status") == "ok") if has_complete_trace and isinstance(gem, dict) and gem.get("status") else None
+        local_features = local_q if has_complete_trace else None
+        strategy_version = d.get("strategy_version") if has_complete_trace else None
+        prompt_version = d.get("prompt_version") if has_complete_trace else None
+        eligible_training = bool(
+            has_complete_trace
+            and local_q.get("status") == "ok"
+            and code == "ok"
+            and isinstance(inp_snap.get("price"), (int, float))
+            and isinstance(inp_snap.get("stop_price"), (int, float))
+            and isinstance(inp_snap.get("target_price"), (int, float))
+        )
         result.append(dict(id=eid,market=market,ticker=symbol,at=ts,first_seen=observed,
             stage="recorded_review",state=state,code=code or "UNKNOWN",stages=stages,
-            snapshot={k:d.get(k) for k in ("entry_price","stop_price","target_price","regime","score","reason","model")},
+            snapshot={k:d.get(k) for k in ("decision_price","entry_price","stop_price","target_price","planned_rr","regime","score","reason","model")},
             astra={k:model.get(k) for k in ("status","model","reply","reason","approved","score","estimated_cost_usd","latency_ms")},
             gemini={k:gem.get(k) for k in ("status","model","note","reason")},
-            gemini_used=None,local_features=None,strategy_version=None,prompt_version=None,eligible_training=False))
+            gemini_used=gemini_used,local_features=local_features,strategy_version=strategy_version,
+            prompt_version=prompt_version,eligible_training=eligible_training))
     return dict(market=market,checked=book.get("checked"),last_scan=book.get("last_scan"),steps=steps,
                 note=str(book.get("scan_note") or book.get("scan_state") or "")[:180],
                 judgments=result,coverage=dict(Counter(r["state"] for r in result)))

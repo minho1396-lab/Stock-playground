@@ -5,6 +5,7 @@ from datetime import timedelta
 import json
 import logging
 import re
+import time
 
 import numpy as np
 import pandas as pd
@@ -168,30 +169,37 @@ def review(market):
     if market=="UPBIT":
         date -= timedelta(days=1)
     day = date.strftime("%Y%m%d")
+    now_ts = time.time()
     with lab.db() as db:
         counts = [dict(r) for r in db.execute("""SELECT action,result,count(*) AS n FROM votes WHERE market=?
                   AND day=? GROUP BY action,result""",(market,day))]
         if not counts:
             return
-        existing = db.execute("SELECT status FROM reviews WHERE market=? AND day=?", (market, day)).fetchone()
+        existing = db.execute("SELECT status, updated_at FROM reviews WHERE market=? AND day=?", (market, day)).fetchone()
         if existing is not None:
-            if existing["status"] in ("ok", "pending"):
+            st = existing["status"]
+            prev_ts = float(existing["updated_at"] or 0.0)
+            # Skip if already succeeded, or if another review is actively in-flight (< 30 min old)
+            if st == "ok" or (st == "pending" and prev_ts > 0 and (now_ts - prev_ts) < 1800):
                 return
-            db.execute("UPDATE reviews SET status='pending', note='' WHERE market=? AND day=?", (market, day))
+            db.execute("UPDATE reviews SET status='pending', note='', updated_at=? WHERE market=? AND day=?", (now_ts, market, day))
         else:
-            db.execute("INSERT OR IGNORE INTO reviews VALUES(?,?,?,?)", (market, day, "pending", ""))
+            db.execute("INSERT OR IGNORE INTO reviews(market,day,status,note,updated_at) VALUES(?,?,?,?,?)", (market, day, "pending", "", now_ts))
     from ai_decider import _evaluate_openai_shadow
     evidence = dict(market=market,day=day,today=counts,historical_simulations=summaries(market)[:12])
     source = ("KR" if market=="KRX" else market)+"_PAPER_REVIEW"
-    result = asyncio.run(_evaluate_openai_shadow(json.dumps(evidence,ensure_ascii=False),caller_source=source,
-        scope=market+":REVIEW",enabled_override=True,instructions_override=
-        "Paper review only. Return REJECT, score 0. Summarize the day's counts and one check in Korean. "
-        "These are hypothetical scenarios. Do not claim realized performance or change policy. "
-        "Select next_focus as the research hypothesis to test: trend means positive 20-day momentum, "
-        "risk means ATR at most 4 percent of price, liquidity means above-average daily volume.")) or {}
+    try:
+        result = asyncio.run(_evaluate_openai_shadow(json.dumps(evidence,ensure_ascii=False),caller_source=source,
+            scope=market+":REVIEW",enabled_override=True,instructions_override=
+            "Paper review only. Return REJECT, score 0. Summarize the day's counts and one check in Korean. "
+            "These are hypothetical scenarios. Do not claim realized performance or change policy. "
+            "Select next_focus as the research hypothesis to test: trend means positive 20-day momentum, "
+            "risk means ATR at most 4 percent of price, liquidity means above-average daily volume.")) or {}
+    except Exception as exc:
+        result = {"status": "error", "reason": f"복기 실행 오류({type(exc).__name__})"}
     with lab.db() as db:
-        db.execute("UPDATE reviews SET status=?,note=? WHERE market=? AND day=?",
-                   (result.get("status","unavailable"),result.get("reason",""),market,day))
+        db.execute("UPDATE reviews SET status=?,note=?,updated_at=? WHERE market=? AND day=?",
+                   (result.get("status","unavailable"),result.get("reason",""),time.time(),market,day))
 
     if result.get("status")=="ok":
         from strategy_experiment import enqueue
