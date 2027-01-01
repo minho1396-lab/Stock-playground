@@ -50,7 +50,7 @@ MARKET_LABELS: dict[str, str] = {
 BUY_SIDES = {"매수", "BUY"}
 SELL_KEYWORDS = ("매도", "손절", "익절", "청산", "SELL")
 
-ACCOUNT_STATUS_COMMANDS = {"계좌현황", "/계좌현황"}
+ACCOUNT_STATUS_COMMANDS = {"계좌현황", "/계좌현황", "/status", "/account"}
 TRADE_COMMAND_FIRST_TOKENS = {
     "/buy",
     "/sell",
@@ -589,19 +589,56 @@ def split_telegram_message(text: str, max_chars: int = TELEGRAM_MAX_MESSAGE_CHAR
 
 
 def classify_incoming_command(text: Any) -> str | None:
-    """Classify an authorized user's message into read-only status, rejected trade, or ignore."""
+    """Classify an authorized message into read-only status, rejected trade, or ignore."""
     if not isinstance(text, str):
         return None
     raw = text.strip()
     if not raw:
         return None
-    compact = re.sub(r"\s+", "", raw)
-    if compact in ACCOUNT_STATUS_COMMANDS:
+    # Allow optional leading @bot mention (e.g. "@MMASTRA_bot 계좌현황" or "@MMASTRA_bot /status")
+    cleaned = re.sub(r"^@[A-Za-z0-9_]+\s+", "", raw).strip()
+    if not cleaned:
+        return None
+    compact = re.sub(r"\s+", "", cleaned)
+    lower_compact = compact.lower()
+    if lower_compact in ACCOUNT_STATUS_COMMANDS:
         return "account_status"
-    first_token = raw.split()[0].lower()
-    if first_token in TRADE_COMMAND_FIRST_TOKENS or any(compact.startswith(p) for p in TRADE_COMMAND_PREFIXES):
+    # Support Telegram group slash commands with @BotUsername suffix (e.g. "/status@MMASTRA_bot")
+    if lower_compact.startswith("/"):
+        slash_cmd = re.sub(r"@[a-z0-9_]+$", "", lower_compact)
+        if slash_cmd in ACCOUNT_STATUS_COMMANDS:
+            return "account_status"
+    first_token = cleaned.split()[0].lower()
+    first_token_base = re.sub(r"@[a-z0-9_]+$", "", first_token) if first_token.startswith("/") else first_token
+    if first_token_base in TRADE_COMMAND_FIRST_TOKENS or any(compact.startswith(p) for p in TRADE_COMMAND_PREFIXES):
         return "trade_rejected"
     return None
+
+
+def is_authorized_group_message(update: Any, allowed_group_chat_id: str) -> dict[str, Any] | None:
+    """Return the message dict only if it came from the single registered approved group chat."""
+    gid_str = str(allowed_group_chat_id or "").strip()
+    if not re.fullmatch(r"-\d+", gid_str) or int(gid_str) >= 0:
+        return None
+    if not isinstance(update, dict):
+        return None
+    msg = update.get("message")
+    if not isinstance(msg, dict):
+        return None
+    chat = msg.get("chat")
+    if not isinstance(chat, dict):
+        return None
+    if chat.get("type") not in {"group", "supergroup"}:
+        return None
+    chat_id = chat.get("id")
+    if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id >= 0:
+        return None
+    if str(chat_id) != gid_str:
+        return None
+    sender = msg.get("from")
+    if isinstance(sender, dict) and sender.get("is_bot") is True:
+        return None
+    return msg
 
 
 def is_authorized_private_message(update: Any, allowed_chat_id: str) -> dict[str, Any] | None:
@@ -876,10 +913,11 @@ class TelegramFillNotifier:
         return format_account_status_message(ledgers, now=dt)
 
     def poll_commands(self) -> dict[str, int]:
-        """Poll incoming Telegram messages and answer read-only '계좌현황' for the registered personal chat only."""
+        """Poll incoming Telegram messages and answer read-only mock account status for registered personal/group chats."""
         counts = {
             "seeded": 0,
             "replied": 0,
+            "group_replied": 0,
             "rejected_trade": 0,
             "ignored": 0,
             "unauthorized": 0,
@@ -890,6 +928,8 @@ class TelegramFillNotifier:
         cfg_ok, _ = validate_telegram_config(token, chat_id)
         if not cfg_ok:
             return counts
+        g_token, group_chat_id = self._group_credentials()
+        group_ok, _ = validate_telegram_group_config(g_token, group_chat_id)
 
         now = self.clock()
         if now < self._cmd_backoff_until:
@@ -940,23 +980,37 @@ class TelegramFillNotifier:
 
         need_account_status = False
         need_trade_reject = False
+        need_group_status = False
         for upd in updates:
             msg = is_authorized_private_message(upd, chat_id)
-            if msg is None:
-                counts["unauthorized"] += 1
+            if msg is not None:
+                cmd = classify_incoming_command(msg.get("text"))
+                if cmd == "account_status":
+                    need_account_status = True
+                elif cmd == "trade_rejected":
+                    need_trade_reject = True
+                else:
+                    counts["ignored"] += 1
                 continue
-            cmd = classify_incoming_command(msg.get("text"))
-            if cmd == "account_status":
-                need_account_status = True
-            elif cmd == "trade_rejected":
-                need_trade_reject = True
-            else:
-                counts["ignored"] += 1
+            if group_ok:
+                g_msg = is_authorized_group_message(upd, group_chat_id)
+                if g_msg is not None:
+                    cmd = classify_incoming_command(g_msg.get("text"))
+                    if cmd == "account_status":
+                        need_group_status = True
+                    else:
+                        # Group trade/setting commands and casual chat are silently ignored (read-only)
+                        counts["ignored"] += 1
+                    continue
+            counts["unauthorized"] += 1
 
-        if need_account_status:
-            report = self.build_account_status_message()
+        report_text: str | None = None
+        if need_account_status or need_group_status:
+            report_text = self.build_account_status_message()
+
+        if need_account_status and report_text is not None:
             all_ok = True
-            for chunk in split_telegram_message(report):
+            for chunk in split_telegram_message(report_text):
                 outcome, _, _, _ = self.sender(token, chat_id, chunk)
                 if outcome != "sent":
                     all_ok = False
@@ -969,6 +1023,21 @@ class TelegramFillNotifier:
             if outcome == "sent":
                 counts["rejected_trade"] += 1
             else:
+                counts["errors"] += 1
+
+        if need_group_status and group_ok and report_text is not None:
+            try:
+                g_all_ok = True
+                for chunk in split_telegram_message(report_text):
+                    outcome, _, _, _ = self.group_sender(g_token, group_chat_id, chunk)
+                    if outcome != "sent":
+                        g_all_ok = False
+                        counts["errors"] += 1
+                if g_all_ok:
+                    counts["replied"] += 1
+                    counts["group_replied"] += 1
+            except Exception as exc:
+                LOGGER.warning("그룹 계좌현황 응답 격리 오류(%s): %s", type(exc).__name__, sanitize_text(exc))
                 counts["errors"] += 1
 
         return counts

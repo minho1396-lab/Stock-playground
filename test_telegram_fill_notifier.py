@@ -1081,7 +1081,7 @@ def test_dual_personal_and_group_delivery_fault_isolation_and_command_blocking(t
     assert r4["dispatched"]["sent"] == 0
     assert r4["dispatched"]["group_sent"] == 0
 
-    # 5) Group commands (even from approved group!) are strictly blocked; config rejects positive IDs
+    # 5) Approved group allows read-only mock account status (/status, /account, 계좌현황) while blocking trade/settings/unapproved groups
     assert tfn.validate_telegram_group_config(VALID_TOKEN, VALID_CHAT_ID)[0] is False
     assert tfn.validate_telegram_group_config(VALID_TOKEN, "")[0] is False
     assert tfn.validate_telegram_group_config(VALID_TOKEN, VALID_GROUP_ID)[0] is True
@@ -1089,20 +1089,53 @@ def test_dual_personal_and_group_delivery_fault_isolation_and_command_blocking(t
     monkeypatch.setenv("TELEGRAM_GROUP_CHAT_ID", VALID_GROUP_ID)
     assert VALID_GROUP_ID not in tfn.sanitize_text(f"err chat={VALID_GROUP_ID}")
 
+    # Command classification checks for slash commands, bot mentions, and Korean queries
+    assert tfn.classify_incoming_command("/status") == "account_status"
+    assert tfn.classify_incoming_command("/status@MMASTRA_bot") == "account_status"
+    assert tfn.classify_incoming_command("/ACCOUNT@MMASTRA_bot") == "account_status"
+    assert tfn.classify_incoming_command("계좌현황") == "account_status"
+    assert tfn.classify_incoming_command("/계좌현황@MMASTRA_bot") == "account_status"
+    assert tfn.classify_incoming_command("@MMASTRA_bot 계좌 현황") == "account_status"
+    assert tfn.classify_incoming_command("/buy@MMASTRA_bot TSLA") == "trade_rejected"
+
+    group_sent_before = len(group_sent)
+    personal_sent_before = len(personal_sent)
     batches = [
         [],  # first boot seed offset
         [
-            {"update_id": 21, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": int(VALID_CHAT_ID), "is_bot": False}, "text": "계좌현황"}},
-            {"update_id": 22, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": int(VALID_CHAT_ID), "is_bot": False}, "text": "매수 삼성전자"}},
-            {"update_id": 23, "message": {"chat": {"id": -1009999999999, "type": "supergroup"}, "from": {"id": 555, "is_bot": False}, "text": "/start"}},
+            {"update_id": 21, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": 444555, "is_bot": False}, "text": "/status@MMASTRA_bot"}},
+            {"update_id": 22, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": int(VALID_CHAT_ID), "is_bot": False}, "text": "계좌현황"}},
+            {"update_id": 23, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": int(VALID_CHAT_ID), "is_bot": False}, "text": "매수 삼성전자"}},
+            {"update_id": 24, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": 444555, "is_bot": False}, "text": "안녕"}},
+            {"update_id": 25, "message": {"chat": {"id": -1009999999999, "type": "supergroup"}, "from": {"id": 555, "is_bot": False}, "text": "/status"}},
+            {"update_id": 26, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": 999, "is_bot": True}, "text": "/status"}},
+        ],
+        [
+            {"update_id": 27, "message": {"chat": {"id": int(VALID_CHAT_ID), "type": "private"}, "from": {"id": int(VALID_CHAT_ID), "is_bot": False}, "text": "계좌현황"}},
+            {"update_id": 28, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "group"}, "from": {"id": 444555, "is_bot": False}, "text": "/account"}},
         ],
     ]
     restarted.update_fetcher = lambda _t, _o: batches.pop(0) if batches else []
     restarted.poll_commands()  # seed offset
     cmd_res = restarted.poll_commands()
-    assert cmd_res["unauthorized"] == 3
-    assert cmd_res["replied"] == 0
+    assert cmd_res["group_replied"] == 1
+    assert cmd_res["replied"] == 1
+    assert cmd_res["ignored"] == 2  # trade command + casual chat in approved group silently ignored
+    assert cmd_res["unauthorized"] == 2  # unregistered group + bot sender blocked
     assert cmd_res["rejected_trade"] == 0
+    assert len(group_sent) == group_sent_before + 1
+    assert group_sent[-1][0] == VALID_GROUP_ID
+    assert "[MinhoView | 모의투자 계좌현황]" in group_sent[-1][1]
+    assert len(personal_sent) == personal_sent_before  # personal chat untouched
+
+    # Group reply failure must NEVER block personal status reply in the same batch
+    restarted.group_sender = lambda *_a: (_ for _ in ()).throw(RuntimeError("group reply error"))
+    cmd_res2 = restarted.poll_commands()
+    assert cmd_res2["replied"] == 1
+    assert cmd_res2["group_replied"] == 0
+    assert cmd_res2["errors"] == 1
+    assert len(personal_sent) == personal_sent_before + 1
+    restarted.group_sender = fake_group_send
 
     # 6) Group test message sends cleanly ONLY when group_chat_id is valid negative ID
     ok_g, detail_g = restarted.send_group_test()
