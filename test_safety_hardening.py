@@ -529,3 +529,137 @@ def test_p1_quant_ml_krw_fx_is_lagged_and_quarantine_preserves_originals(tmp_pat
     assert (qdir / "model_KRX.joblib").read_bytes() == orig_model
     assert (qdir / "report_KRX.json").read_bytes() == orig_report
 
+
+# ---------------------------------------------------------------------------
+# P2 Tests: Operational Hygiene, Notifier Cache/Backoff & Kernel Read-Only
+# ---------------------------------------------------------------------------
+
+
+def test_p2_telegram_notifier_mtime_cache_backoff_env_db_and_secret_redaction(tmp_path, monkeypatch):
+    import telegram_fill_notifier as tfn
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for m, fname in tfn.DEFAULT_LEDGER_FILES.items():
+        (data_dir / fname).write_text(json.dumps({"trade_logs": []}), encoding="utf-8")
+
+    custom_db = tmp_path / "state" / "notifier.sqlite3"
+    monkeypatch.setenv("TELEGRAM_NOTIFIER_DB_PATH", str(custom_db))
+    tok = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789"
+    cid = "987654321"
+    monkeypatch.setenv("TELEGRAM_TOKEN", tok)
+
+    now = [1_798_900_000.0]
+    read_calls = {"n": 0}
+    fetch_calls = {"n": 0}
+
+    def failing_fetch(_tok, _off):
+        fetch_calls["n"] += 1
+        return None if fetch_calls["n"] <= 2 else []
+
+    notifier = tfn.TelegramFillNotifier(
+        data_dir=data_dir,
+        token=tok,
+        chat_id=cid,
+        update_fetcher=failing_fetch,
+        clock=lambda: now[0],
+    )
+    assert notifier.db_path == custom_db
+    assert custom_db.exists()
+
+    orig_read = notifier._read_trade_logs
+
+    def counted_read(market):
+        read_calls["n"] += 1
+        return orig_read(market)
+
+    notifier._read_trade_logs = counted_read
+
+    # First scan reads all 3 ledgers to seed
+    notifier.scan_ledgers()
+    assert read_calls["n"] == 3
+
+    # Second scan with unchanged mtime/size skips all 3 reads!
+    notifier.scan_ledgers()
+    assert read_calls["n"] == 3
+
+    # Mutating 1 ledger triggers re-read of ONLY that ledger
+    up_path = data_dir / tfn.DEFAULT_LEDGER_FILES["UPBIT"]
+    up_path.write_text(
+        json.dumps(
+            {
+                "trade_logs": [
+                    {
+                        "timestamp": "2027-01-02T09:05:00+09:00",
+                        "side": "매수",
+                        "ticker": "KRW-BTC",
+                        "fill_price": 100_000_000.0,
+                        "quantity": 0.01,
+                        "amount": 1_000_000.0,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_scan = notifier.scan_ledgers()
+    assert res_scan["queued"] == 1
+    assert read_calls["n"] == 4
+
+    # poll_commands exponential backoff on fetch errors (5s -> 10s), then recovers
+    r_err1 = notifier.poll_commands()
+    assert r_err1["errors"] == 1
+    assert fetch_calls["n"] == 1
+
+    # 2s later -> skipped due to 5s backoff
+    now[0] += 2.0
+    r_skip = notifier.poll_commands()
+    assert r_skip["skipped_backoff"] == 1
+    assert fetch_calls["n"] == 1
+
+    # After 5s -> retries, hits 2nd error -> 10s backoff
+    now[0] += 4.0
+    r_err2 = notifier.poll_commands()
+    assert r_err2["errors"] == 1
+    assert fetch_calls["n"] == 2
+
+    now[0] += 6.0
+    assert notifier.poll_commands()["skipped_backoff"] == 1
+
+    # After 10s -> succeeds and resets backoff
+    now[0] += 5.0
+    r_ok = notifier.poll_commands()
+    assert r_ok["errors"] == 0
+    assert fetch_calls["n"] == 3
+
+    # Secret redaction strips raw token and extra secrets
+    redacted = tfn.sanitize_text(f"token={tok} cid={cid}", extra_secrets=(cid,))
+    assert tok not in redacted
+    assert cid not in redacted
+
+
+def test_p2_systemd_readonly_hardening_logrotate_and_atomic_security_audit(tmp_path):
+    import security_guard
+
+    root = Path(__file__).resolve().parent
+    unit = (root / "deploy" / "lightsail" / "systemd" / "minho-telegram-notifier.service").read_text(encoding="utf-8")
+    assert "ProtectSystem=strict" in unit
+    assert "ReadOnlyPaths=/home/ubuntu/Stock-playground/data" in unit
+    assert "StateDirectory=minho-telegram-notifier" in unit
+    assert "TELEGRAM_NOTIFIER_DB_PATH=/var/lib/minho-telegram-notifier/telegram_notifier.sqlite3" in unit
+    assert "MemoryMax=128M" in unit
+    assert "CPUQuota=15%" in unit
+
+    lr = (root / "deploy" / "lightsail" / "logrotate" / "minho-playground").read_text(encoding="utf-8")
+    assert "copytruncate" in lr
+    assert "rotate 14" in lr
+    assert "maxsize 5M" in lr
+    assert "compress" in lr
+
+    audit_path = tmp_path / "security_audit.jsonl"
+    security_guard.append_security_event("TEST_EVT", "atomic check", audit_path=audit_path)
+    events = security_guard.get_recent_security_events(audit_path=audit_path)
+    assert len(events) == 1
+    assert events[0]["event"] == "TEST_EVT"
+
+

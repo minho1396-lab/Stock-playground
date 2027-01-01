@@ -115,9 +115,16 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
-def sanitize_text(value: Any) -> str:
-    """Strip any accidentally echoed Telegram bot tokens from error/log text."""
+def sanitize_text(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Strip any accidentally echoed Telegram bot tokens or configured secrets from error/log text."""
     text = _TOKEN_REDACT_RE.sub("bot[REDACTED]", str(value or "").strip())
+    for secret in extra_secrets:
+        s = str(secret or "").strip()
+        if s and len(s) >= 6:
+            text = text.replace(s, "[REDACTED]")
+    env_tok = os.getenv("TELEGRAM_TOKEN", "").strip()
+    if env_tok and len(env_tok) >= 10:
+        text = text.replace(env_tok, "[REDACTED]")
     if len(text) > 220:
         return text[:217] + "..."
     return text
@@ -631,7 +638,7 @@ class TelegramFillNotifier:
         self,
         *,
         data_dir: str | Path = DEFAULT_DATA_DIR,
-        db_path: str | Path = DEFAULT_DB_PATH,
+        db_path: str | Path | None = None,
         ledger_files: dict[str, str] | None = None,
         token: str | None = None,
         chat_id: str | None = None,
@@ -641,7 +648,11 @@ class TelegramFillNotifier:
         max_attempts: int = MAX_DELIVERY_ATTEMPTS,
     ) -> None:
         self.data_dir = Path(data_dir)
-        self.db_path = Path(db_path)
+        if db_path is not None:
+            self.db_path = Path(db_path)
+        else:
+            env_db = os.getenv("TELEGRAM_NOTIFIER_DB_PATH", "").strip()
+            self.db_path = Path(env_db) if env_db else DEFAULT_DB_PATH
         self.ledger_files = dict(ledger_files or DEFAULT_LEDGER_FILES)
         self._token_override = token
         self._chat_id_override = chat_id
@@ -649,6 +660,9 @@ class TelegramFillNotifier:
         self.update_fetcher = update_fetcher
         self.clock = clock
         self.max_attempts = max(1, int(max_attempts))
+        self._ledger_fingerprints: dict[str, tuple[int, int]] = {}
+        self._cmd_consecutive_errors: int = 0
+        self._cmd_backoff_until: float = 0.0
         self._init_db()
 
     def _credentials(self) -> tuple[str, str]:
@@ -719,10 +733,16 @@ class TelegramFillNotifier:
             "ignored": 0,
             "unauthorized": 0,
             "errors": 0,
+            "skipped_backoff": 0,
         }
         token, chat_id = self._credentials()
         cfg_ok, _ = validate_telegram_config(token, chat_id)
         if not cfg_ok:
+            return counts
+
+        now = self.clock()
+        if now < self._cmd_backoff_until:
+            counts["skipped_backoff"] += 1
             return counts
 
         with closing(self._connect()) as db:
@@ -731,8 +751,13 @@ class TelegramFillNotifier:
 
         updates = self.update_fetcher(token, stored_offset)
         if updates is None:
+            self._cmd_consecutive_errors += 1
+            delay = min(300.0, 5.0 * (2 ** (self._cmd_consecutive_errors - 1)))
+            self._cmd_backoff_until = now + delay
             counts["errors"] += 1
             return counts
+        self._cmd_consecutive_errors = 0
+        self._cmd_backoff_until = 0.0
 
         max_update_id: int | None = None
         for upd in updates:
@@ -812,18 +837,27 @@ class TelegramFillNotifier:
         return extracted
 
     def scan_ledgers(self) -> dict[str, int]:
-        """Scan all 3 paper ledgers read-only. First run seeds baseline without sending."""
+        """Scan all 3 paper ledgers read-only with (mtime_ns, size) cache. First run seeds baseline without sending."""
         now = self.clock()
         seeded_count = 0
         queued_count = 0
         with closing(self._connect()) as db, db:
             for market in self.ledger_files:
+                meta_key = f"seeded:{market}"
+                already_seeded = db.execute("SELECT value FROM meta WHERE key=?", (meta_key,)).fetchone() is not None
+                path = self.data_dir / self.ledger_files[market]
+                fingerprint: tuple[int, int] | None = None
+                try:
+                    st = path.stat()
+                    fingerprint = (int(st.st_mtime_ns), int(st.st_size))
+                except OSError:
+                    fingerprint = (-1, -1)
+                if already_seeded and self._ledger_fingerprints.get(market) == fingerprint:
+                    continue
                 logs = self._read_trade_logs(market)
                 if logs is None:
                     continue
                 fills = self._extract_fills(market, logs)
-                meta_key = f"seeded:{market}"
-                already_seeded = db.execute("SELECT value FROM meta WHERE key=?", (meta_key,)).fetchone() is not None
                 target_status = "pending" if already_seeded else "seeded"
                 for fill_id, direction, event in fills:
                     msg = format_fill_message(market, event, direction)
@@ -850,6 +884,7 @@ class TelegramFillNotifier:
                             queued_count += 1
                 if not already_seeded:
                     db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (meta_key, str(now)))
+                self._ledger_fingerprints[market] = fingerprint
         return {"seeded": seeded_count, "queued": queued_count}
 
     def dispatch_due(self, *, max_batch: int = 10) -> dict[str, int]:

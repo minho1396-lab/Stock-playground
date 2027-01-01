@@ -206,7 +206,12 @@ def append_security_event(
         lines.append(json.dumps(entry, ensure_ascii=False))
         trimmed = "\n".join(lines[-MAX_AUDIT_EVENTS:]) + "\n"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(trimmed, encoding="utf-8")
+        tmp_path = path.with_suffix(f".{os.getpid()}.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(trimmed)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
         _restrict_posix_mode(path, 0o600)
     return entry
 

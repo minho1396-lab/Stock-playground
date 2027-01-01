@@ -1,0 +1,11 @@
+/home/ubuntu/Stock-playground/*.log /home/ubuntu/.local/state/minho-upbit-sync/reader.log {
+    daily
+    rotate 14
+    maxsize 5M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su ubuntu ubuntu
+}

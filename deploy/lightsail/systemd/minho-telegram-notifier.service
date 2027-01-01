@@ -8,13 +8,19 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/home/ubuntu/Stock-playground
+StateDirectory=minho-telegram-notifier
+StateDirectoryMode=0700
 Environment=PYTHONUNBUFFERED=1
+Environment=TELEGRAM_NOTIFIER_DB_PATH=/var/lib/minho-telegram-notifier/telegram_notifier.sqlite3
 EnvironmentFile=-/home/ubuntu/Stock-playground/.env
 ExecStart=/home/ubuntu/Stock-playground/.venv/bin/python -u /home/ubuntu/Stock-playground/telegram_fill_notifier.py
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=false
+ReadOnlyPaths=/home/ubuntu/Stock-playground/data
 ProtectControlGroups=true
 ProtectKernelTunables=true
 MemoryMax=128M
