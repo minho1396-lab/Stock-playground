@@ -23,6 +23,10 @@ data/security_state.json
 data/security_state.json.lock
 data/security_audit.jsonl
 data/security_audit.jsonl.lock
+data/telegram_notifier.sqlite3
+data/telegram_notifier.sqlite3-wal
+data/telegram_notifier.sqlite3-shm
+data/telegram_notifier.sqlite3.lock
 data/*.tmp
 data/quant_models/
 data/*.json

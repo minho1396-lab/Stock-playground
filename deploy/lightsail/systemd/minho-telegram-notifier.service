@@ -1,0 +1,25 @@
+[Unit]
+Description=MinhoView Independent Telegram Paper Fill Notifier
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/Stock-playground
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/home/ubuntu/Stock-playground/.env
+ExecStart=/home/ubuntu/Stock-playground/.venv/bin/python -u /home/ubuntu/Stock-playground/telegram_fill_notifier.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+MemoryMax=128M
+CPUQuota=15%
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
