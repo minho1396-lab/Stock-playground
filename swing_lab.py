@@ -173,11 +173,17 @@ def readiness(market, account):
     n = len(closed)
     gains = sum(max(0,v) for v in closed.values())
     losses = sum(max(0,-v) for v in closed.values())
-    pf = gains/losses if losses else None
+    pf = gains/losses if losses else (float("inf") if gains > 0 else None)
     win = 100*sum(v>0 for v in closed.values())/n if n else None
     mean = (gains-losses)/n if n else None
     _,dd = drawdown(account)
-    buys = [(t.get("trade_date"),t["ticker"]) for t in account.get("trade_logs",[]) if t["side"] in {"매수","BUY"} and (market!="UPBIT" or "스캘" not in str(t.get("reason","")))]
+    buys = [
+        (t.get("trade_date"), t["ticker"])
+        for t in account.get("trade_logs", [])
+        if t.get("side") in {"매수", "BUY"}
+        and t.get("trade_date")
+        and (market != "UPBIT" or "스캘" not in str(t.get("reason", "")))
+    ]
     dup = len(buys)-len(set(buys))
     hist = account["history"]
     days = 0
@@ -186,8 +192,9 @@ def readiness(market, account):
             days = (datetime.strptime(hist[-1]["date"],"%Y%m%d")-datetime.strptime(buys[0][0],"%Y%m%d")).days
         except (TypeError,ValueError):
             pass
-    ready = bool(n>=100 and days>=90 and win>=55 and pf and pf>=1.3 and mean>0 and dd<=.10 and not dup)
-    return dict(n=n,win=win,pf=pf,mean=mean,dd=100*dd,days=days,dup=dup,paper_criteria=ready,sync="미검증")
+    pf_ok = (pf is not None and pf >= 1.3)
+    ready = bool(n>=100 and days>=90 and win is not None and win>=55 and pf_ok and mean is not None and mean>0 and dd<=.10 and not dup)
+    return dict(n=n,win=win,pf=None if (pf is not None and not math.isfinite(pf)) else pf,mean=mean,dd=100*dd,days=days,dup=dup,paper_criteria=ready,sync="미검증")
 
 
 _INITIALIZED_DBS: set[str] = set()
@@ -221,6 +228,23 @@ def db():
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(outcomes)").fetchall()}
                 if "available_at" not in cols:
                     conn.execute("ALTER TABLE outcomes ADD COLUMN available_at TEXT")
+                vcols = {r["name"] for r in conn.execute("PRAGMA table_info(votes)").fetchall()}
+                for col_name, col_type in (
+                    ("decision_id", "TEXT"),
+                    ("learning_id", "TEXT"),
+                    ("name", "TEXT"),
+                    ("detail_status", "TEXT"),
+                    ("input_json", "TEXT"),
+                    ("local_json", "TEXT"),
+                    ("gemini_json", "TEXT"),
+                    ("astra_json", "TEXT"),
+                    ("execution_json", "TEXT"),
+                    ("realized_json", "TEXT"),
+                ):
+                    if col_name not in vcols:
+                        conn.execute(f"ALTER TABLE votes ADD COLUMN {col_name} {col_type}")
+                conn.execute("CREATE INDEX IF NOT EXISTS vote_decision_id ON votes(decision_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS vote_learning_id ON votes(learning_id)")
             _INITIALIZED_DBS.add(key)
         with conn:
             yield conn
@@ -228,11 +252,144 @@ def db():
         conn.close()
 
 
+def build_decision_record(
+    *,
+    market: str,
+    ticker: str,
+    name: str,
+    action: str,
+    ai_decision: Any,
+    decision_price: float | None = None,
+    entry_price: float | None = None,
+    stop_price: float | None = None,
+    target_price: float | None = None,
+    lab_day: str | None = None,
+    regime: str | None = None,
+    approved_override: bool | None = None,
+    reason_override: str | None = None,
+    final_status_override: str | None = None,
+    learning_id: str | None = None,
+    tv_score: int | None = None,
+    tv_tags: str | None = None,
+    ml_win_prob: float | None = None,
+) -> dict[str, Any]:
+    """Build a unified, traceable decision record preserving local quant, Gemini, Astra, and inputs."""
+    import hashlib
+    details = dict(getattr(ai_decision, "details", None) or {})
+    gpt = dict(details.get("gpt_primary") or details.get("gpt_shadow") or {})
+    local_q = dict(details.get("local_quant") or {})
+    if not local_q and details.get("local_score") is not None:
+        local_q = {
+            "status": "ok",
+            "score": details.get("local_score"),
+            "summary": details.get("summary") or "",
+        }
+    if tv_score is not None and local_q.get("tv_score") is None:
+        local_q["tv_score"] = tv_score
+    if tv_tags and not local_q.get("tv_tags"):
+        local_q["tv_tags"] = tv_tags
+    if ml_win_prob is not None and local_q.get("ml_win_prob_pct") is None:
+        local_q["ml_win_prob_pct"] = ml_win_prob
+
+    gemini_adv = details.get("gemini_advisory")
+    if not isinstance(gemini_adv, dict):
+        g_st = gpt.get("gemini_status")
+        gemini_adv = {"status": g_st or "uncalled", "model": "", "note": "", "reason": ""}
+
+    now_kst = datetime.now(ZoneInfo("Asia/Seoul"))
+    ts = now_kst.isoformat(timespec="milliseconds")
+    eff_approved = bool(getattr(ai_decision, "approved", False)) if approved_override is None else bool(approved_override)
+    eff_reason = str(reason_override if reason_override is not None else getattr(ai_decision, "reason", "") or "")
+    gpt_status = str(gpt.get("status") or ("skipped" if getattr(ai_decision, "skipped", False) else "unavailable"))
+    if final_status_override:
+        eff_status = final_status_override
+    elif getattr(ai_decision, "skipped", False):
+        eff_status = "skipped"
+    elif gpt_status == "ok":
+        if eff_approved:
+            eff_status = "approve"
+        elif "미체결" in eff_reason:
+            eff_status = "no_fill"
+        else:
+            eff_status = "reject"
+    else:
+        eff_status = gpt_status  # limit / error / invalid / unavailable / uncalled
+
+    eff_dec_price = decision_price if decision_price is not None else entry_price
+    eff_entry = entry_price if entry_price is not None else decision_price
+    planned_rr = None
+    if (
+        isinstance(eff_dec_price, (int, float))
+        and isinstance(stop_price, (int, float))
+        and isinstance(target_price, (int, float))
+        and 0 < stop_price < eff_dec_price < target_price
+    ):
+        planned_rr = round((target_price - eff_dec_price) / (eff_dec_price - stop_price), 3)
+
+    dec_id = str(details.get("decision_id") or "")
+    if not dec_id:
+        raw_sig = f"{market}:{ts}:{ticker}:{action}"
+        dec_id = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:16]
+
+    input_snap = dict(details.get("input_snapshot") or {})
+    input_snap.setdefault("market", market)
+    input_snap.setdefault("action", action.upper())
+    input_snap.setdefault("ticker", ticker)
+    input_snap.setdefault("decision_price", eff_dec_price)
+    input_snap.setdefault("stop_price", stop_price)
+    input_snap.setdefault("target_price", target_price)
+    input_snap.setdefault("planned_rr", planned_rr)
+    if regime:
+        input_snap["regime"] = regime
+    if tv_score is not None:
+        input_snap["tv_score"] = tv_score
+    if tv_tags:
+        input_snap["tv_tags"] = tv_tags
+
+    return {
+        "decision_id": dec_id,
+        "learning_id": learning_id,
+        "timestamp": ts,
+        "lab_day": lab_day or session_day(market, now_kst).strftime("%Y%m%d"),
+        "regime": regime or "unknown",
+        "market": market,
+        "ticker": ticker,
+        "name": name or ticker,
+        "action": action.upper(),
+        "approved": eff_approved,
+        "final_status": eff_status,
+        "score": int(getattr(ai_decision, "score", 0) or 0),
+        "reason": eff_reason,
+        "model": str(getattr(ai_decision, "model", "") or ""),
+        "decision_price": eff_dec_price,
+        "entry_price": eff_entry,
+        "stop_price": stop_price,
+        "target_price": target_price,
+        "planned_rr": planned_rr,
+        "tv_score": tv_score if tv_score is not None else local_q.get("tv_score"),
+        "tv_tags": tv_tags or local_q.get("tv_tags"),
+        "ml_win_prob": ml_win_prob if ml_win_prob is not None else local_q.get("ml_win_prob_pct"),
+        "local_quant": local_q,
+        "gemini_advisory": gemini_adv,
+        "gpt_shadow": gpt,
+        "input_snapshot": input_snap,
+    }
+
+
+def _safe_json_dump(obj: Any) -> str | None:
+    if obj is None or obj == {} or obj == []:
+        return None
+    try:
+        return json.dumps(obj, ensure_ascii=False, default=str)
+    except Exception:
+        return None
+
+
 def archive(market, account, day=None, *, import_old=False):
-    """Persist recent account decisions idempotently, outside of the execution critical path."""
+    """Persist all recent account decisions idempotently with full 3-model traceability."""
     try:
         with db() as c:
-            for row in account.get("ai_decisions",[]):
+            for row in account.get("ai_decisions", []):
                 ts = row.get("timestamp")
                 if not ts:
                     continue
@@ -240,30 +397,207 @@ def archive(market, account, day=None, *, import_old=False):
                     if not import_old:
                         continue
                     wall = datetime.fromisoformat(ts)
-                    row = dict(row,lab_day=session_day(market,wall).strftime("%Y%m%d"),regime="legacy")
-                    if market=="UPBIT":
-                        row["action"]="LEGACY"
+                    row = dict(row, lab_day=session_day(market, wall).strftime("%Y%m%d"), regime=row.get("regime") or "legacy")
+                    if market == "UPBIT":
+                        row["action"] = "LEGACY"
                 v = row.get("gpt_shadow") or {}
-                status = v.get("status","unavailable")
+                reason_txt = str(row.get("reason") or "")
+                status = str(v.get("status") or row.get("final_status") or "unavailable")
+                # Keep votes.result backwards-compatible while storing granular detail_status
                 result = "unavailable"
-                if status=="ok":
-                    result = "approve" if row.get("approved") else ("no_fill" if "미체결" in row["reason"] else "reject")
-                c.execute("""INSERT OR IGNORE INTO votes(market,day,ticker,action,stamp,state,result,score,
-                         price,stop,target,models,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                          (market,row["lab_day"],row["ticker"],row["action"],ts,row.get("regime","unknown"),
-                           result,row.get("score"),row.get("entry_price"),row.get("stop_price"),row.get("target_price"),
-                           json.dumps(v.get("trial",{})),str(row.get("reason",""))[:350]))
+                detail_status = str(row.get("final_status") or status)
+                if status == "ok":
+                    if row.get("approved"):
+                        result = "approve"
+                        detail_status = "approve"
+                    elif "미체결" in reason_txt or detail_status == "no_fill":
+                        result = "no_fill"
+                        detail_status = "no_fill"
+                    else:
+                        result = "reject"
+                        detail_status = "reject"
+                elif detail_status == "no_fill":
+                    result = "no_fill"
+
+                dec_id = row.get("decision_id")
+                learn_id = row.get("learning_id")
+                local_j = _safe_json_dump(row.get("local_quant"))
+                gemini_j = _safe_json_dump(row.get("gemini_advisory"))
+                astra_j = _safe_json_dump(v)
+                input_j = _safe_json_dump(row.get("input_snapshot"))
+                exec_j = _safe_json_dump(row.get("execution"))
+                real_j = _safe_json_dump(row.get("realized"))
+
+                c.execute(
+                    """INSERT OR IGNORE INTO votes(
+                        market,day,ticker,action,stamp,state,result,score,
+                        price,stop,target,models,reason,
+                        decision_id,learning_id,name,detail_status,
+                        input_json,local_json,gemini_json,astra_json,execution_json,realized_json
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        market,
+                        row["lab_day"],
+                        row["ticker"],
+                        row["action"],
+                        ts,
+                        row.get("regime", "unknown"),
+                        result,
+                        row.get("score"),
+                        row.get("decision_price") if row.get("decision_price") is not None else row.get("entry_price"),
+                        row.get("stop_price"),
+                        row.get("target_price"),
+                        json.dumps(v.get("trial", {})),
+                        reason_txt[:350],
+                        dec_id,
+                        learn_id,
+                        row.get("name"),
+                        detail_status,
+                        input_j,
+                        local_j,
+                        gemini_j,
+                        astra_j,
+                        exec_j,
+                        real_j,
+                    ),
+                )
+                # Backfill execution/learning_id links if row already existed by decision_id
+                if dec_id and (learn_id or exec_j or real_j):
+                    c.execute(
+                        """UPDATE votes SET
+                            learning_id = COALESCE(learning_id, ?),
+                            execution_json = COALESCE(?, execution_json),
+                            realized_json = COALESCE(?, realized_json)
+                           WHERE decision_id = ?""",
+                        (learn_id, exec_j, real_j, dec_id),
+                    )
     except Exception:
         LOG.exception("모의 판정 보관 지연")
         if import_old:
             raise
 
 
-def annotate(account,day,state,price):
+def link_fill(market: str, decision_id: str | None, learning_id: str | None, execution: dict[str, Any]) -> None:
+    """Attach confirmed paper fill details directly to the originating vote record in SQLite."""
+    if not decision_id and not learning_id:
+        return
+    try:
+        exec_j = _safe_json_dump(execution)
+        with db() as c:
+            if decision_id:
+                c.execute(
+                    """UPDATE votes SET learning_id=COALESCE(?, learning_id), execution_json=?
+                       WHERE market=? AND decision_id=?""",
+                    (learning_id, exec_j, market, decision_id),
+                )
+            elif learning_id:
+                c.execute(
+                    """UPDATE votes SET execution_json=?
+                       WHERE market=? AND learning_id=?""",
+                    (exec_j, market, learning_id),
+                )
+    except Exception:
+        LOG.warning("체결 연결 기록 보류(%s)", market)
+
+
+def link_closed_trade(market: str, learning_id: str | None, realized: dict[str, Any]) -> None:
+    """Attach realized closed-trade P&L back to the originating BUY vote record."""
+    if not learning_id:
+        return
+    try:
+        real_j = _safe_json_dump(realized)
+        with db() as c:
+            c.execute(
+                """UPDATE votes SET realized_json=?
+                   WHERE market=? AND learning_id=? AND action='BUY'""",
+                (real_j, market, learning_id),
+            )
+    except Exception:
+        LOG.warning("청산 성과 연결 기록 보류(%s)", market)
+
+
+def fetch_traceable_decisions(market: str, *, ticker: str | None = None, limit: int = 150) -> list[dict[str, Any]]:
+    """Read permanent, non-truncated traceable decisions (with counterfactual outcomes) from SQLite."""
+    if not (LAB / "paper.sqlite3").is_file():
+        return []
+    try:
+        with db() as c:
+            params: list[Any] = [market]
+            where = "WHERE v.market = ?"
+            if ticker:
+                where += " AND v.ticker = ?"
+                params.append(ticker)
+            params.append(int(limit))
+            rows = c.execute(
+                f"""SELECT v.*,
+                    (SELECT json_group_array(json_object('horizon', o.horizon, 'net', o.net, 'label', o.label, 'available_at', o.available_at))
+                     FROM outcomes o WHERE o.vote = v.id) AS outcomes_json
+                    FROM votes v {where}
+                    ORDER BY v.stamp DESC, v.id DESC LIMIT ?""",
+                tuple(params),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            def _load(k):
+                raw = d.get(k)
+                if not raw:
+                    return None
+                try:
+                    return json.loads(raw)
+                except Exception:
+                    return None
+            astra = _load("astra_json") or {}
+            gemini = _load("gemini_json") or {}
+            local_q = _load("local_json") or {}
+            inp = _load("input_json") or {}
+            exec_info = _load("execution_json")
+            real_info = _load("realized_json")
+            outcomes = _load("outcomes_json") or []
+            det_status = d.get("detail_status") or d.get("result") or "unavailable"
+            out.append(
+                {
+                    "vote_id": d["id"],
+                    "decision_id": d.get("decision_id"),
+                    "learning_id": d.get("learning_id"),
+                    "timestamp": d.get("stamp"),
+                    "lab_day": d.get("day"),
+                    "regime": d.get("state"),
+                    "market": d.get("market"),
+                    "ticker": d.get("ticker"),
+                    "name": d.get("name") or d.get("ticker"),
+                    "action": d.get("action"),
+                    "approved": det_status == "approve" or d.get("result") == "approve",
+                    "final_status": det_status,
+                    "score": d.get("score"),
+                    "reason": d.get("reason") or "",
+                    "decision_price": d.get("price"),
+                    "entry_price": d.get("price"),
+                    "stop_price": d.get("stop"),
+                    "target_price": d.get("target"),
+                    "planned_rr": inp.get("planned_rr"),
+                    "local_quant": local_q,
+                    "gemini_advisory": gemini,
+                    "gpt_shadow": astra,
+                    "input_snapshot": inp,
+                    "execution": exec_info,
+                    "realized": real_info,
+                    "outcomes": [o for o in outcomes if isinstance(o, dict) and o.get("horizon") is not None],
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def annotate(account, day, state, price, *, market=None):
     row = account["ai_decisions"][-1]
-    row.update(lab_day=day,regime=state)
-    row.setdefault("entry_price",price)
-    account["ai_decisions"] = account["ai_decisions"][-100:]
+    row.update(lab_day=day, regime=state)
+    row.setdefault("decision_price", price)
+    row.setdefault("entry_price", price)
+    if market:
+        archive(market, {"ai_decisions": [row]}, day)
+    account["ai_decisions"] = account["ai_decisions"][-200:]
 
 def group_for(market,ticker,row):
     if market=="UPBIT":
@@ -322,11 +656,12 @@ def experience(market, day, ticker, state, price, stop, target):
     risk = (price-stop)/price
     reward_risk = (target-price)/(price-stop)
     with db() as c:
-        rows = c.execute("""SELECT v.day,v.ticker,v.result,v.score,v.price,v.stop,v.target,o.net,o.available_at
+        rows = c.execute("""SELECT v.day,v.ticker,v.result,v.score,v.price,v.stop,v.target,o.net,o.label,o.available_at
             FROM votes v JOIN outcomes o ON o.vote=v.id
             WHERE v.market=? AND v.day<? AND o.available_at IS NOT NULL AND o.available_at < ?
             AND v.action='BUY' AND v.state=?
             AND v.result IN ('approve','reject') AND o.horizon=5 AND o.net IS NOT NULL
+            AND COALESCE(o.label,'') NOT IN ('시가 진입 보류','익일 거래없음 미체결')
             AND v.price>v.stop AND v.target>v.price
             ORDER BY v.day DESC,v.id DESC LIMIT 500""",(market,day,day,state)).fetchall()
     groups = {}

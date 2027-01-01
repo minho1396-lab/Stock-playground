@@ -2454,24 +2454,25 @@ def _render_paper_dashboard(
                     row_data["AI 심사"] = f"{int(position['ai_score'])}점 · {position.get('ai_reason', '')}".strip(" ·")
                 holding_rows.append(row_data)
             st.markdown('<div class="pos-track-grid">' + "".join(track_cards_html) + "</div>", unsafe_allow_html=True)
-            holdings_df = pd.DataFrame(holding_rows)
-            st.caption("총매수금액은 현재 보유분 매입 원금(기록된 매수 수수료 포함)입니다. 당일 등락률 미수신은 빈칸으로 표시합니다.")
-            st.dataframe(
-                holdings_df.style.map(_signed_number_style, subset=["평가손익(%)", "당일(%)"]),
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "매수가": st.column_config.NumberColumn(format=price_format),
-                    "실시간 현재가": st.column_config.NumberColumn(format=price_format),
-                    "평가손익(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                    "당일(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                    "총매수금액": st.column_config.NumberColumn(format=amount_col_format,help="현재 보유분 매입 원금: 단가 × 보유수량 + 기록된 매수 수수료"),
-                    "트래킹 상태": st.column_config.TextColumn(width="medium"),
-                    "손절가": st.column_config.NumberColumn(format=price_format),
-                    "목표가": st.column_config.NumberColumn(format=price_format),
-                    "차트": st.column_config.LinkColumn(display_text="차트 ↗", width="small"),
-                },
-            )
+            with st.expander("📋 보유종목 상세 표 보기", expanded=False):
+                holdings_df = pd.DataFrame(holding_rows)
+                st.caption("총매수금액은 현재 보유분 매입 원금(기록된 매수 수수료 포함)입니다. 당일 등락률 미수신은 빈칸으로 표시합니다.")
+                st.dataframe(
+                    holdings_df.style.map(_signed_number_style, subset=["평가손익(%)", "당일(%)"]),
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "매수가": st.column_config.NumberColumn(format=price_format),
+                        "실시간 현재가": st.column_config.NumberColumn(format=price_format),
+                        "평가손익(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "당일(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "총매수금액": st.column_config.NumberColumn(format=amount_col_format,help="현재 보유분 매입 원금: 단가 × 보유수량 + 기록된 매수 수수료"),
+                        "트래킹 상태": st.column_config.TextColumn(width="medium"),
+                        "손절가": st.column_config.NumberColumn(format=price_format),
+                        "목표가": st.column_config.NumberColumn(format=price_format),
+                        "차트": st.column_config.LinkColumn(display_text="차트 ↗", width="small"),
+                    },
+                )
         else:
             empty_hint = "우측 상단 '↻ 지금 업데이트'를 누르면 최신 시그널 조건을 즉시 스캔합니다."
             if crypto_swing:
@@ -2569,24 +2570,7 @@ def _render_paper_dashboard(
         else:
             st.caption("기록된 체결 로그가 없습니다.")
 
-        ai_decisions = [d for d in account.get("ai_decisions", []) if d.get("gpt_shadow") or str(d.get("model","")).lower().startswith("gpt")]
-        if ai_decisions:
-            st.markdown('<div class="sub-label" style="margin-top:14px;">Astra 최종 매수·매도 판정 로그</div>', unsafe_allow_html=True)
-            ai_df = pd.DataFrame(
-                [
-                    {
-                        "일시": d.get("timestamp", "")[:19].replace("T", " "),
-                        "종목": f"{d.get('name', '')} ({d.get('ticker', '')})",
-                        "주문": "매도" if d.get("action") == "SELL" else "매수",
-                        "Astra 최종판정": "✅ 승인" if d.get("approved") else "⛔ 보류",
-                        "Astra 점수": d.get("score"),
-                        "사유": d.get("reason", ""),
-                        "모델": d.get("model", ""),
-                    }
-                    for d in reversed(ai_decisions[-30:])
-                ]
-            )
-            st.dataframe(ai_df, width="stretch", hide_index=True)
+        # 통합 심사 이력은 하단 astra_ui.audit() 단일 뷰로 일원화 (중복 표시 제거)
 
         broker_orders = account.get("broker_orders", [])
         if broker_orders:

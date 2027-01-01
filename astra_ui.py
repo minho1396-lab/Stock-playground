@@ -200,65 +200,266 @@ def quota(st,q):
         st.caption("배분 변경 전 사용분도 포함됩니다. 배정량을 넘긴 시장은 초기화 때까지 추가 호출을 보류합니다.")
 
 
+_STATUS_LABELS = {
+    "approve": "승인",
+    "reject": "보류",
+    "no_fill": "미체결",
+    "limit": "한도 대기",
+    "invalid": "데이터 보류",
+    "unavailable": "연결 대기",
+    "uncalled": "미호출",
+    "error": "통신 오류",
+    "skipped": "심사 생략",
+}
+_GEMINI_LABELS = {
+    "ok": "참여",
+    "limit": "한도 대기",
+    "TimeoutError": "시간 초과",
+    "uncalled": "미호출",
+    "unavailable": "미설정",
+    "empty": "빈 응답",
+}
+
+
+def _resolve_decision_status(record):
+    model = record.get("gpt_shadow") or {}
+    raw_st = str(record.get("final_status") or "").strip()
+    if raw_st in _STATUS_LABELS:
+        return raw_st, _STATUS_LABELS[raw_st]
+    g_st = str(model.get("status") or "").strip()
+    if g_st in ("limit", "invalid", "unavailable", "error", "uncalled"):
+        return g_st, _STATUS_LABELS[g_st]
+    reason_txt = str(record.get("reason") or record.get("ai_reason") or "")
+    if "미체결" in reason_txt:
+        return "no_fill", "미체결"
+    if record.get("approved") is True:
+        return "approve", "승인"
+    if record.get("approved") is False:
+        return "reject", "보류"
+    if model.get("approved") is True:
+        return "approve", "승인"
+    if model.get("approved") is False:
+        return "reject", "보류"
+    return "unknown", "미확인"
+
+
+def _fmt_num(val):
+    if val is None or isinstance(val, bool):
+        return "미확인"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "미확인"
+    if not (num == num):
+        return "미확인"
+    if abs(num) >= 1000:
+        return f"{num:,.0f}"
+    return f"{num:,.4f}".rstrip("0").rstrip(".")
+
+
+def _merge_holding_and_decision(position, decisions):
+    """Merge a holding record with its matching BUY decision to avoid duplicate display."""
+    merged = dict(position)
+    dec_id = position.get("decision_id")
+    learn_id = position.get("learning_id")
+    ticker = position.get("ticker")
+    buy_date = str(position.get("buy_date") or "")
+    matched = None
+    matched_idx = None
+    for idx in range(len(decisions) - 1, -1, -1):
+        d = decisions[idx]
+        if d.get("ticker") != ticker or d.get("action") == "SELL":
+            continue
+        if dec_id and d.get("decision_id") == dec_id:
+            matched, matched_idx = d, idx
+            break
+        if learn_id and d.get("learning_id") == learn_id:
+            matched, matched_idx = d, idx
+            break
+        if matched is None and d.get("approved") and (not buy_date or str(d.get("lab_day") or "") <= buy_date):
+            matched, matched_idx = d, idx
+    if matched:
+        for k in (
+            "decision_id",
+            "timestamp",
+            "approved",
+            "final_status",
+            "reason",
+            "decision_price",
+            "entry_price",
+            "planned_rr",
+            "local_quant",
+            "gemini_advisory",
+            "gpt_shadow",
+            "input_snapshot",
+            "tv_score",
+            "tv_tags",
+            "ml_win_prob",
+            "outcomes",
+        ):
+            if not merged.get(k) and matched.get(k) is not None:
+                merged[k] = matched[k]
+    return merged, matched_idx
+
+
 def decision_details(st, record):
+    """Concise 4-part summary: reason, risk/planned R:R, 3-model opinions, and trace link."""
     model = record.get("gpt_shadow") or {}
     advice = record.get("gemini_advisory") or {}
+    local_q = record.get("local_quant") or {}
+    st_code, st_label = _resolve_decision_status(record)
 
-    def show(label, value):
-        st.text(f"{label}  {value if value is not None and value != '' else '미기록'}")
+    reason_main = record.get("reason") or record.get("ai_reason") or model.get("reason") or "미기록"
+    ts_raw = record.get("timestamp") or record.get("buy_date") or "미확인"
+    ref_price = record.get("decision_price") or record.get("entry_price") or record.get("buy_price")
+    buy_price = record.get("buy_price")
+    stop, target = record.get("stop_price"), record.get("target_price")
+    rr_ratio_str = None
+    stop_pct_txt = ""
+    target_pct_txt = ""
+    if all(isinstance(v, (int, float)) for v in (ref_price, stop, target)) and 0 < stop < ref_price < target:
+        rr_ratio_str = f"{(target - ref_price) / (ref_price - stop):.2f}배"
+        stop_pct_txt = f" ({(stop / ref_price - 1) * 100:.1f}%)"
+        target_pct_txt = f" ({(target / ref_price - 1) * 100:+.1f}%)"
+    elif isinstance(record.get("planned_rr"), (int, float)):
+        rr_ratio_str = f"{float(record['planned_rr']):.2f}배"
 
-    def verdict(value):
-        return {True: "승인", False: "보류"}.get(value)
+    # Plain-text fallback for minimal stubs / CLI callers (preserves test_mv2 contract)
+    if not (hasattr(st, "columns") and hasattr(st, "markdown")):
+        def show(label, value):
+            st.text(f"{label}  {value if value is not None and value != '' else '미기록'}")
 
-    show("매입일", record.get("buy_date"))
-    show("심사 시각", record.get("timestamp"))
-    show("최종판정", "미체결" if "미체결" in str(record.get("reason")) else verdict(record.get("approved")))
-    show("최종 근거", record.get("reason") or record.get("ai_reason"))
-    show("Astra 모델", model.get("model"))
-    show("Astra 상태", model.get("status"))
-    show("Astra 자체 판정", verdict(model.get("approved")))
-    show("Astra 점수", model.get("score"))
-    show("Astra 이유", model.get("reason"))
-    entry, stop, target = (record.get(k) for k in ("entry_price", "stop_price", "target_price"))
-    show("매입 단가", record.get("buy_price"))
-    show("심사 당시 진입", entry)
-    show("기록 손절", stop)
-    show("기록 목표", target)
-    ratio = None
-    if all(isinstance(v, (int, float)) for v in (entry, stop, target)) and 0 < stop < entry < target:
-        ratio = f"{(target-entry)/(entry-stop):.2f}배"
-    show("기록 기준 손익비", ratio)
-    show("Gemini 상태", advice.get("status") or model.get("gemini_status"))
-    show("Gemini 모델", advice.get("model"))
-    show("Gemini 역할별 기록", advice.get("role_opinions"))
-    show("Gemini 저장 자문", advice.get("note") or advice.get("reason"))
-    show("로컬 기술 근거", record.get("technical_reason") or record.get("quant_reason"))
-    show("기술 지표 점수", record.get("tv_score"))
-    show("기술 신호", record.get("tv_tags"))
-    show("ML 승률 기록", record.get("ml_win_prob"))
-    show("ML 근거", record.get("ml_reason"))
-    show("GPT 지연(ms)", model.get("latency_ms"))
-    show("전체 심사(ms)", model.get("review_ms"))
-    focus = model.get("next_focus")
-    show("다음 과제", TASKS[focus][0] if isinstance(focus, str) and focus in TASKS else focus)
+        def verdict(value):
+            return {True: "승인", False: "보류"}.get(value)
+
+        show("최종판정", "미체결" if st_code == "no_fill" else (st_label if st_code != "unknown" else verdict(record.get("approved"))))
+        show("최종 근거", record.get("reason") or record.get("ai_reason"))
+        show("Astra 자체 판정", verdict(model.get("approved")))
+        show("Astra 점수", model.get("score"))
+        show("Astra 이유", model.get("reason"))
+        show("기록 기준 손익비", rr_ratio_str)
+        show("Gemini 상태", advice.get("status") or model.get("gemini_status"))
+        show("Gemini 저장 자문", advice.get("note") or advice.get("reason"))
+        show("로컬 퀀트 점수", local_q.get("score"))
+        show("로컬 퀀트 요약", local_q.get("summary") or local_q.get("reason"))
+        return
+
+    # 1) Core verdict & reason
+    st.markdown(f"**최종 판정: `{st_label}`** · {reason_main}")
+
+    # 2) Risk & planned R:R
+    rr_txt = rr_ratio_str or "미확인"
+    price_line = f"기준가 {_fmt_num(ref_price)}"
+    if buy_price is not None and buy_price != ref_price:
+        price_line += f" (체결가 {_fmt_num(buy_price)})"
+    st.caption(
+        f"위험 관리 · {price_line} · 손절 {_fmt_num(stop)}{stop_pct_txt} · "
+        f"목표 {_fmt_num(target)}{target_pct_txt} · 계획 손익비 **{rr_txt}**"
+    )
+
+    # 3) 3-Model Opinions side-by-side (Local Quant / Gemini / Astra)
+    c_loc, c_gem, c_ast = st.columns(3)
+    with c_loc:
+        loc_score = local_q.get("score")
+        tv_sc = record.get("tv_score") if record.get("tv_score") is not None else local_q.get("tv_score")
+        ml_p = record.get("ml_win_prob") if record.get("ml_win_prob") is not None else local_q.get("ml_win_prob_pct")
+        loc_parts = []
+        if loc_score is not None:
+            loc_parts.append(f"퀀트 {loc_score}점")
+        if tv_sc is not None:
+            loc_parts.append(f"기술 {tv_sc}점")
+        if ml_p is not None:
+            loc_parts.append(f"ML {float(ml_p):.1f}%")
+        loc_header = " · ".join(loc_parts) if loc_parts else ("미호출" if local_q.get("status") == "uncalled" else "과거 미기록")
+        loc_body = local_q.get("summary") or local_q.get("reason") or record.get("tv_tags") or "저장된 로컬 근거 없음"
+        st.markdown(f"**로컬 퀀트** ({loc_header})")
+        st.caption(str(loc_body)[:180])
+
+    with c_gem:
+        g_raw = advice.get("status") or model.get("gemini_status") or "uncalled"
+        g_label = _GEMINI_LABELS.get(g_raw, str(g_raw))
+        g_body = advice.get("note") or advice.get("reason") or ("과거 자문 미기록" if g_raw in ("uncalled", "unavailable") else "응답 본문 없음")
+        st.markdown(f"**Gemini 자문** ({g_label})")
+        st.caption(str(g_body)[:180])
+
+    with c_ast:
+        a_st = str(model.get("status") or st_code)
+        a_score = model.get("score") if a_st == "ok" else None
+        a_head = f"{a_score}점" if a_score is not None else _STATUS_LABELS.get(a_st, "미산정")
+        a_body = model.get("reason") or reason_main
+        st.markdown(f"**Astra 최종** ({a_head})")
+        st.caption(str(a_body)[:180])
+
+    # 4) Compact traceability & outcome footnote
+    meta_bits = [f"시각 {str(ts_raw)[:19].replace('T', ' ')}"]
+    if record.get("decision_id"):
+        meta_bits.append(f"ID `{record['decision_id']}`")
+    if record.get("learning_id"):
+        meta_bits.append(f"추적 `{record['learning_id']}`")
+    if model.get("latency_ms"):
+        meta_bits.append(f"Astra {float(model['latency_ms'])/1000:.1f}초")
+    outcomes = record.get("outcomes") or []
+    mature = [f"{o['horizon']}일 {o['net']:+.2f}%" for o in outcomes if o.get("available_at") and o.get("net") is not None]
+    if mature:
+        meta_bits.append("사후복기 " + " / ".join(mature))
+    st.caption(" · ".join(meta_bits))
 
 
 def holding_reviews(st, account):
-    for ticker, position in account.get("holdings", {}).items():
-        with st.expander(f"{position.get('name') or ticker} · 보유분 판단 근거"):
-            if position.get("gpt_shadow") or position.get("gemini_advisory") or position.get("ai_reason") or position.get("reason"):
-                decision_details(st, position)
+    """Render one deduplicated decision card per holding (merging holding + matching BUY decision)."""
+    holdings = account.get("holdings") or {}
+    if not holdings:
+        return
+    decisions = account.get("ai_decisions") or []
+    for ticker, position in holdings.items():
+        merged, matched_idx = _merge_holding_and_decision(position, decisions)
+        with st.expander(f"{merged.get('name') or ticker} ({ticker}) · 진입 근거 및 모델 의견"):
+            if merged.get("gpt_shadow") or merged.get("local_quant") or merged.get("gemini_advisory") or merged.get("ai_reason") or merged.get("reason"):
+                decision_details(st, merged)
             else:
-                st.caption("보유분 직접 연결 근거 미기록")
-            history = [d for d in account.get("ai_decisions", []) if d.get("ticker") == ticker]
-            for item in reversed(history):
+                st.caption("보유분 연결 판단 근거 미기록")
+            followups = [
+                d for idx, d in enumerate(decisions)
+                if d.get("ticker") == ticker and idx != matched_idx and d.get("action") == "SELL"
+            ]
+            if followups:
                 st.divider()
-                st.caption("동일 종목 심사 기록")
-                decision_details(st, item)
+                st.caption(f"보유 중 매도 재심사 이력 ({len(followups)}건)")
+                for item in reversed(followups[-3:]):
+                    decision_details(st, item)
+
+
+def _merge_audit_records(market, account_decisions):
+    """Combine live account ai_decisions with permanent SQLite votes, deduplicated."""
+    from swing_lab import fetch_traceable_decisions
+
+    db_rows = fetch_traceable_decisions(market, limit=200)
+    merged: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_sig: set[tuple] = set()
+
+    def _add(rec):
+        did = rec.get("decision_id")
+        sig = (str(rec.get("timestamp") or "")[:19], str(rec.get("ticker") or ""), str(rec.get("action") or ""))
+        if did and did in seen_ids:
+            return
+        if not did and sig in seen_sig:
+            return
+        if did:
+            seen_ids.add(did)
+        seen_sig.add(sig)
+        merged.append(rec)
+
+    # Prefer DB rows first (they carry outcomes & permanent history), then enrich with live JSON rows
+    for r in db_rows:
+        _add(r)
+    for r in reversed(account_decisions or []):
+        _add(r)
+    return merged
 
 
 def audit(st,accounts,signals=None, *, selected_market=None,show_ledger=True):
-    st.subheader("Astra 주문 결정 기록")
+    st.subheader("통합 심사 이력 (로컬 퀀트 · Gemini · Astra)")
     market = selected_market or st.segmented_control("시장", ["KRX","US","UPBIT"],format_func=MARKETS.get,
                                   default="US",key="astra_orders_market",label_visibility="collapsed") or "US"
     a = accounts[market]
@@ -269,7 +470,6 @@ def audit(st,accounts,signals=None, *, selected_market=None,show_ledger=True):
     chosen=book.get("selection",{})
     if market=="KRX":
         st.caption(f"보유 {len(a.get('holdings',{}))}종목 · 직전 검색 {chosen.get('total','—')}개 · 일봉 확보 {chosen.get('with_bars','—')}개 · 신규 검토 {chosen.get('eligible','—')}개")
-        st.caption(f"신호 {book.get('scan_state','기존 기록')} · 키움 장중 시세 수신 {len(book.get('tape',{}))}개 · {book.get('flow_state','장중 수급 기록 대기')}")
     if book.get("checked"):
         checked = pd.Timestamp(book["checked"]).tz_convert("Asia/Seoul")
         latest = pd.Timestamp(book["last_scan"],unit="s",tz="UTC").tz_convert("Asia/Seoul") if book.get("last_scan") else None
@@ -277,60 +477,43 @@ def audit(st,accounts,signals=None, *, selected_market=None,show_ledger=True):
         st.caption(f"최근 점검 {checked:%m/%d %H:%M:%S} KST · 후보 검색 {stamp} KST · 보유 {len(a.get('holdings',{}))}종목")
         if book.get("scan_note"):
             st.info(book["scan_note"])
-        if book.get("quotes_seen"):
-            st.caption("시세 확인 · "+"   ".join(f"{t} {v}" for t,v in book["quotes_seen"].items()))
-        if market=="US":
-            st.caption("키움 미국 체결 시간은 분 단위로 표시될 수 있습니다. 3분을 넘긴 시세는 모의 체결에서 제외합니다.")
-    if market=="US" and signals and signals.is_file():
-        try:
-            data=json.loads(signals.read_text(encoding="utf-8"))
-            if data["key"][0]==datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d"):
-                st.caption(f'미국장 사전 분석　{data["key"][1]} 확정 일봉 · {len(data["frames"])}종목 중 기술 조건 통과 {len(data["candidates"])}개 · 개장 후 현재가와 Astra 판정으로 최종 심사')
-        except (OSError,KeyError,IndexError,ValueError,TypeError):
-            st.caption("미국장 사전 분석 자료 대기")
-    if market=="US" and a.get("session"):
-        r=a["session"]
-        if r.get("checked"):
-            st.caption(f"뉴욕 정규장 {r['checked'][:19].replace('T',' ')} · 기술 조건 통과 {r.get('technical',r.get('candidates',0))}개")
+    all_records = _merge_audit_records(market, a.get("ai_decisions", []))
     rows = []
-    for d in reversed(a.get("ai_decisions",[])):
+    for d in all_records:
         g = d.get("gpt_shadow") or {}
+        lq = d.get("local_quant") or {}
+        adv = d.get("gemini_advisory") or {}
         ts = pd.to_datetime(d.get("timestamp"),errors="coerce")
         when = "—" if pd.isna(ts) else (ts.tz_convert("Asia/Seoul") if ts.tzinfo else ts).strftime("%Y-%m-%d %H:%M:%S")
-        status = {"limit":"한도 대기","invalid":"데이터 보류","unavailable":"연결 대기","error":"통신 오류"}.get(g.get("status"))
-        rows.append({"record":d,"시간 (KST)":when,"종목":d.get("name") or d.get("ticker") or d.get("symbol"),
-                     "방향":"매도" if d.get("action")=="SELL" else "매수",
-                     "최종판정":status or ("승인" if d.get("approved") else ("미체결" if "미체결" in str(d.get("reason")) else "보류")),
-                     "점수":None if status else d.get("score"), "판단 근거":d.get("reason",""),
-                     "GPT(ms)":g.get("latency_ms"), "심사 전체(ms)":g.get("review_ms"), "시세 수신 후(ms)":g.get("quote_to_decision_ms"), "Gemini":{"ok":"참여","limit":"한도 대기","TimeoutError":"시간 초과"}.get((d.get("gemini_advisory") or {}).get("status") or g.get("gemini_status"),"미기록"),
-                     "다음 과제":TASKS.get(g.get("next_focus"),("—",))[0]})
+        st_code, st_label = _resolve_decision_status(d)
+        score_val = d.get("score") if st_code in ("approve", "reject", "no_fill") else None
+        g_raw = adv.get("status") or g.get("gemini_status") or "uncalled"
+        rows.append({
+            "record": d,
+            "시간 (KST)": when,
+            "종목": d.get("name") or d.get("ticker") or d.get("symbol"),
+            "방향": "매도" if d.get("action") == "SELL" else "매수",
+            "최종판정": st_label,
+            "Astra점수": score_val,
+            "로컬점수": lq.get("score") if lq.get("score") is not None else d.get("tv_score"),
+            "Gemini": _GEMINI_LABELS.get(g_raw, str(g_raw)),
+            "판단 근거": d.get("reason", ""),
+        })
     if rows:
-        st.caption("아래 시간은 Astra 주문 심사 시각입니다. 시세 감시와 기술 조건 검색은 위 점검 기록에 표시됩니다.")
         current = pd.DataFrame(rows).sort_values("시간 (KST)",ascending=False,kind="stable")
-        measured = current.dropna(subset=["심사 전체(ms)"])
-        if not measured.empty:
-            st.caption(f'보조 분석 포함 심사 시간 · 최근 {len(measured)}건 중앙값 {measured["심사 전체(ms)"].median()/1000:.1f}초 · 상위 10% 경계 {measured["심사 전체(ms)"].quantile(.9)/1000:.1f}초')
-        st.caption("행을 선택하면 저장된 근거와 심사 시간을 확인할 수 있습니다. 과거 기록은 원문 길이가 제한되어 있습니다.")
-        summary = current[["시간 (KST)","종목","방향","최종판정","점수"]]
-        event = st.dataframe(summary,hide_index=True,width="stretch",row_height=40,
-                             column_config={"시간 (KST)":st.column_config.TextColumn(width=190),
-                                            "종목":st.column_config.TextColumn(width=160)},
+        st.caption(f"영구 SQLite 원장 + 최근 장부 통합 {len(current)}건 · 행을 선택하면 3개 모델별 상세 근거를 확인할 수 있습니다.")
+        summary = current[["시간 (KST)","종목","방향","최종판정","Astra점수","로컬점수","Gemini"]]
+        event = st.dataframe(summary,hide_index=True,width="stretch",row_height=38,
+                             column_config={"시간 (KST)":st.column_config.TextColumn(width=175),
+                                            "종목":st.column_config.TextColumn(width=150)},
                              key=f"astra_rows_{market}",on_select="rerun",selection_mode="single-row")
-        chosen = event.selection.rows
-        if chosen and chosen[0] < len(current):
-            row = current.iloc[chosen[0]]
+        chosen_rows = event.selection.rows
+        if chosen_rows and chosen_rows[0] < len(current):
+            row = current.iloc[chosen_rows[0]]
             with st.expander(f"{row['종목']} · {row['시간 (KST)']} · {row['최종판정']}",expanded=True):
                 decision_details(st, row["record"])
-                st.caption(f"Gemini {row['Gemini']}  ·  다음 과제 {row['다음 과제']}")
-                timing = [f"{label} {float(row[col])/1000:.2f}초"
-                          for col,label in [("GPT(ms)","GPT"),("심사 전체(ms)","전체 심사"),
-                                            ("시세 수신 후(ms)","시세 수신 후")]
-                          if pd.notna(row[col])]
-                if timing:
-                    st.caption("  ·  ".join(timing))
     else:
-        st.info(f"{MARKETS[market]} Astra 심사 이력이 없습니다.")
-    st.caption("승인은 주문에 대한 판정입니다. 체결 가격과 수량은 해당 봇의 모의 체결 내역에서 확인하세요.")
+        st.info(f"{MARKETS[market]} 심사 이력이 없습니다.")
     if show_ledger:
         with st.expander(f"{MARKETS[market]} 모의 체결 원장"):
             events = a.get("trade_logs",[])

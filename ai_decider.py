@@ -647,6 +647,29 @@ async def _evaluate_gpt_primary_trade(
 ) -> AIDecision:
     """Astra owns the final order decision; Gemini and local quant only contribute evidence."""
     quant_details = dict((quant_decision.details or {}) if quant_decision else {})
+    local_quant = (
+        {
+            "status": "ok",
+            "model": str(quant_decision.model or "local-quant"),
+            "approved": bool(quant_decision.approved),
+            "score": int(quant_decision.score),
+            "reason": str(quant_decision.reason or ""),
+            "summary": str(quant_details.get("summary") or quant_decision.reason or ""),
+            "rr_ratio": quant_details.get("rr_ratio"),
+            "risk_grade": quant_details.get("risk_grade"),
+            "rsi14": quant_details.get("rsi14"),
+            "macd_state": quant_details.get("macd_state"),
+            "supertrend": quant_details.get("supertrend"),
+            "swing_3d_score": quant_details.get("swing_3d_score"),
+            "confluence_score": quant_details.get("confluence_score"),
+            "ml_win_prob_pct": quant_details.get("ml_win_prob_pct"),
+            "ml_top_drivers": quant_details.get("ml_top_drivers"),
+            "checklist": quant_details.get("checklist"),
+            "tv_score": tv_score,
+        }
+        if quant_decision is not None
+        else {"status": "uncalled", "reason": "로컬 퀀트 미실행"}
+    )
     advisory = {
         "gemini": gemini_advisory or {"status": "unavailable", "note": "Gemini 의견 없음"},
         "local_quant": {
@@ -675,25 +698,33 @@ async def _evaluate_gpt_primary_trade(
     )
     if not isinstance(result, dict) or result.get("status") != "ok":
         fail_reason = str((result or {}).get("reason") or "GPT Astra 응답 없음")
-        details = quant_details
+        gpt_fail = dict(result) if isinstance(result, dict) else {"status": "unavailable", "reason": fail_reason}
+        details = dict(quant_details)
         details.update({
-            "gpt_primary": result or {"status": "unavailable"},
+            "local_quant": local_quant,
+            "gpt_primary": gpt_fail,
+            "gpt_shadow": gpt_fail,
             "final_authority": "GPT Astra · 응답 실패로 주문 보류",
             "decision": "REJECT",
             "score": 0,
             "gemini_advisory": gemini_advisory,
         })
-        return AIDecision(False, 0, f"Astra 최종심사 실패 · 주문 보류: {fail_reason}", str((result or {}).get("model") or os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")), False, details)
+        return AIDecision(False, 0, f"Astra 최종심사 실패 · 주문 보류: {fail_reason}", str(gpt_fail.get("model") or os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")), False, details)
 
     score = int(result.get("score", 0))
-    approved = bool(result.get("approved")) and score >= min_score
+    raw_approved = bool(result.get("approved"))
+    approved = raw_approved and score >= min_score
     reason = str(result.get("reason") or "Astra 최종 판단")
-    if bool(result.get("approved")) and not approved:
+    verdict_record = dict(result)
+    if raw_approved and not approved:
         reason = f"Astra 점수 미달({score}<{min_score}) · {reason}"
-    details = quant_details
+        verdict_record["raw_approved"] = True
+        verdict_record["approved"] = False
+    details = dict(quant_details)
     details.update({
-        "gpt_primary": result,
-        "gpt_shadow": result,
+        "local_quant": local_quant,
+        "gpt_primary": verdict_record,
+        "gpt_shadow": verdict_record,
         "gemini_advisory": gemini_advisory,
         "final_authority": "GPT Astra · Gemini/로컬 퀀트는 자문",
         "decision": "APPROVE" if approved else "REJECT",
@@ -1336,7 +1367,7 @@ def evaluate_quant_ai_structured(
         ml_part = f" / ML승률 {ml_pred['win_prob_pct']:.1f}%" if ml_loaded else ""
         summary = f"{act} 승인 · 손익비 {rr_ratio or '-'}{ml_part} / RSI {rsi14_val or '-'} / {st_dir_label}"
     elif rr_ratio is not None and rr_ratio < 1.15:
-        summary = f"손익비 부족({rr_ratio:.2f}:1 < 1.2:1)으로 안전 보류"
+        summary = f"손익비 부족({rr_ratio:.2f}:1 < 1.15:1)으로 안전 보류"
     else:
         ml_part = f" · ML승률 {ml_pred['win_prob_pct']:.1f}%" if ml_loaded else ""
         summary = f"종합 점수 미달({total_score}<{min_score}){ml_part} · {st_dir_label} / MACD {macd_state}"
@@ -1414,13 +1445,51 @@ async def evaluate_trade_candidate(
 ) -> AIDecision:
     """Run Gemini/local analysis as advice and let GPT Astra make the final bot-order decision."""
     started = time.perf_counter()
+    import uuid
+    decision_id = uuid.uuid4().hex[:16]
     action = action.upper()
     status = get_gpt_quota_status()
     pool = _pool(caller_source.upper())
     model = os.getenv("GPT_SHADOW_MODEL", "gpt-6.3-astra")
+    p_num, stop_num, target_num = map(number, (price, stop_price, target_price))
+    planned_rr = (
+        round((target_num - p_num) / (p_num - stop_num), 3)
+        if (p_num and stop_num and target_num and 0 < stop_num < p_num < target_num)
+        else None
+    )
+    input_snapshot: dict[str, Any] = {
+        "market": market,
+        "action": action,
+        "symbol": symbol,
+        "name": name,
+        "price": p_num,
+        "stop_price": stop_num,
+        "target_price": target_num,
+        "planned_rr": planned_rr,
+        "tv_score": tv_score,
+        "regime": regime,
+        "signal_context": str(extra_context or "")[:300],
+    }
+
     def hold(reason, state="invalid"):
-        return AIDecision(False, 0, reason, model, False,
-                          {"gpt_primary":{"status":state, "reason":reason}, "decision":"REJECT","action":action})
+        guard_gpt = {"status": state, "reason": reason, "model": model, "approved": False}
+        return AIDecision(
+            False,
+            0,
+            reason,
+            model,
+            False,
+            {
+                "decision_id": decision_id,
+                "input_snapshot": input_snapshot,
+                "local_quant": {"status": "uncalled", "reason": f"사전 가드 보류({reason})"},
+                "gemini_advisory": {"status": "uncalled", "reason": f"사전 가드 보류({reason})"},
+                "gpt_primary": guard_gpt,
+                "gpt_shadow": guard_gpt,
+                "decision": "REJECT",
+                "action": action,
+            },
+        )
     if not os.getenv("OPENAI_API_KEY","").strip():
         return hold("Astra 연결 설정 없음", "unavailable")
     if action=="BUY" and pool!="UI" and status["caps"][pool]>=2:
@@ -1435,7 +1504,10 @@ async def evaluate_trade_candidate(
         horizon = "확정 일봉 스윙 · 3/5/10일봉 기준 평가"
         extra_context = f"{horizon} · {extra_context}"
     focus = status["tasks"].get(f"{market}:{action}", "risk")
+    input_snapshot["focus"] = focus
     data = snapshot(ohlcv, focus)
+    if data:
+        input_snapshot["observations"] = data
     if data.get("invalid") or (not data and pool != "UI" and action == "BUY"):
         return hold(data.get("invalid", "기준봉 누락"))
     if action not in {"BUY","SELL"} or (number(price) or 0) <= 0:
@@ -1451,8 +1523,14 @@ async def evaluate_trade_candidate(
                           price=price, stop_price=stop_price, target_price=target_price, tv_score=tv_score,
                           ohlcv=ohlcv, min_score=min_score, budget=budget, model_dir=model_dir),
         _fast_advice(focus, evidence, caller_source, quota_ledger_path), return_exceptions=True)
+    if isinstance(advice, dict):
+        gemini_adv = advice
+    elif isinstance(advice, BaseException):
+        gemini_adv = {"status": type(advice).__name__, "model": "", "note": "", "reason": f"Gemini 호출 오류({type(advice).__name__})"}
+    else:
+        gemini_adv = {"status": "unavailable", "model": "", "note": "", "reason": "Gemini 응답 없음"}
     if not isinstance(quant, AIDecision):
-        return hold("로컬 지표 계산 오류")
+        return hold("로컬 지표 계산 오류", "error")
     feedback = dict(feedback or {})
     if pool!="UI" and action=="BUY":
         try:
@@ -1480,7 +1558,9 @@ async def evaluate_trade_candidate(
     decision = await _evaluate_gpt_primary_trade(
         market=market, action=action, symbol=symbol, name=name, price=price, stop_price=stop_price,
         target_price=target_price, tv_score=tv_score, min_score=min_score, caller_source=caller_source,
-        quant_decision=quant, extra_context=extra_context, gemini_advisory=advice if isinstance(advice,dict) else None)
+        quant_decision=quant, extra_context=extra_context, gemini_advisory=gemini_adv)
+    decision.details["decision_id"] = decision_id
+    decision.details["input_snapshot"] = input_snapshot
     verdict = (decision.details or {}).get("gpt_primary")
     if verdict is not None:
         verdict["trial"] = trials
@@ -1488,14 +1568,14 @@ async def evaluate_trade_candidate(
         verdict["prepare_ms"] = prepared_ms
         verdict["review_ms"] = round(1000*(time.perf_counter()-started))
         verdict["focus"] = focus
-        verdict["gemini_status"] = (advice or {}).get("status") if isinstance(advice,dict) else "unavailable"
+        verdict["gemini_status"] = gemini_adv.get("status", "unavailable")
     return decision
 
 
 async def _fast_advice(focus, evidence, source, ledger=None):
     key = os.getenv("GEMINI_API_KEY","").strip()
     if not key:
-        return {"status":"unavailable"}
+        return {"status":"uncalled","model":"","note":"","reason":"GEMINI_API_KEY 미설정"}
     model = resolve_gemini_model()
     path = _resolve_quota_ledger_path(ledger)
     cfg = GeminiQuotaConfig.from_environment()
@@ -1504,10 +1584,10 @@ async def _fast_advice(focus, evidence, source, ledger=None):
     key_hash = hashlib.sha256((model+prompt).encode()).hexdigest()
     cached = _quota_lookup_cache(path,key_hash,cfg.cache_ttl_seconds)
     if cached:
-        return {k:cached[k] for k in ("status","model","note")}
+        return {k:cached.get(k, "") for k in ("status","model","note","reason")}
     allowed, delay, why = _quota_try_acquire(path, cfg, caller_source=source, model=model, max_wait=0.2)
     if not allowed:
-        return {"status":"limit"}
+        return {"status":"limit","model":model,"note":"","reason":str(why or "Gemini 일일/분당 한도")}
     async def request():
         await asyncio.sleep(delay)
         async with httpx.AsyncClient(timeout=2.8) as client:
@@ -1519,12 +1599,12 @@ async def _fast_advice(focus, evidence, source, ledger=None):
     try:
         note = await asyncio.wait_for(request(), timeout=1.5)
         if not note:
-            return {"status":"empty"}
-        result = {"status":"ok","model":model,"note":note}
+            return {"status":"empty","model":model,"note":"","reason":"Gemini 빈 응답"}
+        result = {"status":"ok","model":model,"note":note,"reason":""}
         _quota_store_cache(path,key_hash,result,cfg.cache_ttl_seconds)
         return result
     except Exception as exc:
-        return {"status":type(exc).__name__}
+        return {"status":type(exc).__name__,"model":model,"note":"","reason":f"Gemini 호출 실패({type(exc).__name__})"}
 
 
 def evaluate_trade_candidate_sync(**kwargs: Any) -> AIDecision:

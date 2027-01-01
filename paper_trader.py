@@ -174,14 +174,29 @@ def _close_position(
             "buy_date": position["buy_date"],
             "sell_date": trade_date,
             "buy_price": position["buy_price"],
+            "buy_fee": round(float(position.get("buy_fee") or 0.0), 2),
             "sell_price": round(price, 2),
             "shares": shares,
+            "stop_price": position.get("stop_price"),
+            "target_price": position.get("target_price"),
             "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
             "reason": reason,
             "learning_id": position.get("learning_id"),
+            "entry_decision_id": position.get("decision_id"),
             "gpt_shadow": position.get("gpt_shadow"),
         }
+    )
+    lab.link_closed_trade(
+        "KRX",
+        position.get("learning_id"),
+        {
+            "sell_date": trade_date,
+            "sell_price": round(price, 2),
+            "realized_pnl": round(realized_pnl, 2),
+            "return_pct": round(return_pct, 4),
+            "reason": reason,
+        },
     )
     log_reason = detail_reason or ("-2 ATR 손절" if reason == "손절" else ("+3 ATR 목표익절" if reason == "목표익절" else reason))
     record_trade_event(
@@ -433,21 +448,39 @@ def update_account(
                     tv_score=position.get("tv_score"), ohlcv=(held_frames or {}).get(ticker),
                     caller_source="KR_PAPER_EXIT", feedback=outcome_context("KRX",account),
                 )
-                account.setdefault("ai_decisions", []).append({
-                    "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
-                    "ticker": ticker, "name": str(position.get("name", ticker)),
-                    "action": "SELL", "approved": exit_check.approved,
-                    "score": exit_check.score, "reason": exit_check.reason,
-                    "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
-                })
-                lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["종가"])
+                dec_px = fill_price
+                recheck_ok = True
                 if session:
                     position["review_after"] = time.time()+1800
                     latest = _kr_quote(ticker) if exit_check.approved else None
                     if exit_check.approved:
-                        if not latest or latest["close"]<position["target_price"]:
-                            continue
-                        prices["종가"] = fill_price = latest["close"]
+                        if not latest or latest["close"] < position["target_price"]:
+                            recheck_ok = False
+                        else:
+                            prices["종가"] = fill_price = latest["close"]
+                sell_rec = lab.build_decision_record(
+                    market="KRX",
+                    ticker=ticker,
+                    name=str(position.get("name", ticker)),
+                    action="SELL",
+                    ai_decision=exit_check,
+                    decision_price=dec_px,
+                    entry_price=fill_price,
+                    stop_price=float(position.get("stop_price") or 0) or None,
+                    target_price=float(position.get("target_price") or 0) or None,
+                    lab_day=date_key,
+                    regime=account.get("session", {}).get("regime", "unknown"),
+                    approved_override=False if (exit_check.approved and not recheck_ok) else None,
+                    reason_override="재확인 실패 · 미체결" if (exit_check.approved and not recheck_ok) else None,
+                    final_status_override="no_fill" if (exit_check.approved and not recheck_ok) else None,
+                    learning_id=position.get("learning_id"),
+                    tv_score=position.get("tv_score"),
+                    tv_tags=position.get("tv_tags"),
+                )
+                account.setdefault("ai_decisions", []).append(sell_rec)
+                lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="KRX")
+                if exit_check.approved and not recheck_ok:
+                    continue
                 if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and int(position["shares"]) >= 2:
                     closed_info = _partial_close_position(
                         account, ticker, position, date_key, fill_price, prices["종가"]
@@ -462,6 +495,7 @@ def update_account(
                         "목표익절",
                         detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else None,
                     )
+                    lab.link_closed_trade("KRX", position.get("learning_id"), {"sell_date": date_key, "sell_price": fill_price, "exit_decision_id": sell_rec["decision_id"], "reason": "목표익절"})
                 else:
                     position["current_price"] = prices["종가"]
             else:
@@ -488,26 +522,45 @@ def update_account(
                         exit_signal=sig_reason, tv_score=position.get("tv_score"),
                         ohlcv=kr_frame, caller_source="KR_PAPER_EXIT", feedback=outcome_context("KRX",account),
                     )
-                    account.setdefault("ai_decisions", []).append({
-                        "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
-                        "ticker": ticker, "name": str(position.get("name", ticker)),
-                        "action": "SELL", "approved": exit_check.approved,
-                        "score": exit_check.score, "reason": exit_check.reason,
-                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
-                    })
-                    lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["종가"])
+                    dec_px = prices["종가"]
+                    recheck_ok = True
                     if session:
                         position["review_after"] = time.time()+1800
-                    if exit_check.approved:
-                        if session:
+                        if exit_check.approved:
                             latest = _kr_quote(ticker)
                             if not latest:
-                                continue
-                            prices["종가"] = latest["close"]
+                                recheck_ok = False
+                            else:
+                                prices["종가"] = latest["close"]
+                    sell_rec = lab.build_decision_record(
+                        market="KRX",
+                        ticker=ticker,
+                        name=str(position.get("name", ticker)),
+                        action="SELL",
+                        ai_decision=exit_check,
+                        decision_price=dec_px,
+                        entry_price=prices["종가"],
+                        stop_price=float(position.get("stop_price") or 0) or None,
+                        target_price=float(position.get("target_price") or 0) or None,
+                        lab_day=date_key,
+                        regime=account.get("session", {}).get("regime", "unknown"),
+                        approved_override=False if (exit_check.approved and not recheck_ok) else None,
+                        reason_override="재확인 실패 · 미체결" if (exit_check.approved and not recheck_ok) else None,
+                        final_status_override="no_fill" if (exit_check.approved and not recheck_ok) else None,
+                        learning_id=position.get("learning_id"),
+                        tv_score=position.get("tv_score"),
+                        tv_tags=position.get("tv_tags"),
+                    )
+                    account.setdefault("ai_decisions", []).append(sell_rec)
+                    lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="KRX")
+                    if exit_check.approved and not recheck_ok:
+                        continue
+                    if exit_check.approved:
                         closed_info = _close_position(
                             account, ticker, position, date_key, prices["종가"],
                             "시그널 매도", detail_reason=sig_reason,
                         )
+                        lab.link_closed_trade("KRX", position.get("learning_id"), {"sell_date": date_key, "sell_price": prices["종가"], "exit_decision_id": sell_rec["decision_id"], "reason": sig_reason})
                     else:
                         position["current_price"] = prices["종가"]
                 else:
@@ -643,6 +696,7 @@ def update_account(
                         if flow:
                             ai_kwargs["extra_context"] += (f" · 잠정 수급 {flow['as_of']} (일자 미제공, 참고용) "
                                 f"외인 {flow['foreign']} 기관 {flow['institution']}")
+                decision_price = close_price
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
                 if session:
                     status = ((ai_check.details or {}).get("gpt_primary") or {}).get("status")
@@ -661,25 +715,30 @@ def update_account(
                             shares = int(shares)
                         else:
                             ai_check = type(ai_check)(False,ai_check.score,"시세 재확인 실패 · 미체결",ai_check.model,False,ai_check.details)
+                cand_tv_score = int(candidate["3일 점수"]) if candidate.get("3일 점수") is not None and pd.notna(candidate.get("3일 점수")) else None
+                cand_tv_tags = str(candidate.get("추천 사유") or "")
+                cand_ml_prob = float(candidate["ML 승률(%)"]) if candidate.get("ML 승률(%)") is not None and pd.notna(candidate.get("ML 승률(%)")) else None
+                learn_id = f"KRX:{ticker}:{date_key}:{close_price:.4f}" if (not ai_check.skipped and ai_check.approved) else None
+                buy_rec = lab.build_decision_record(
+                    market="KRX",
+                    ticker=ticker,
+                    name=name,
+                    action="BUY",
+                    ai_decision=ai_check,
+                    decision_price=decision_price,
+                    entry_price=close_price,
+                    stop_price=stop_price,
+                    target_price=target_price,
+                    lab_day=date_key,
+                    regime=state_name,
+                    learning_id=learn_id,
+                    tv_score=cand_tv_score,
+                    tv_tags=cand_tv_tags,
+                    ml_win_prob=cand_ml_prob,
+                )
+                account.setdefault("ai_decisions", []).append(buy_rec)
+                lab.annotate(account, date_key, state_name, decision_price, market="KRX")
                 if not ai_check.skipped:
-                    account.setdefault("ai_decisions", []).append(
-                        {
-                            "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
-                            "ticker": ticker,
-                            "name": name,
-                            "action": "BUY",
-                            "approved": ai_check.approved,
-                            "score": ai_check.score,
-                            "reason": ai_check.reason,
-                            "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_primary") or (ai_check.details or {}).get("gpt_shadow"),
-                            "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
-                            "entry_price": close_price,
-                            "stop_price": stop_price,
-                            "target_price": target_price,
-                        }
-                    )
-                    lab.annotate(account,date_key,state_name,close_price)
                     if session and status=="limit":
                         break
                     if not ai_check.approved:
@@ -695,26 +754,37 @@ def update_account(
                     "name": name,
                     "buy_date": date_key,
                     "buy_price": close_price,
+                    "entry_price": decision_price,
                     "shares": shares,
                     "buy_fee": round(buy_fee, 2),
                     "stop_price": stop_price,
                     "target_price": target_price,
                     "current_price": close_price,
+                    "decision_id": buy_rec["decision_id"],
+                    "timestamp": buy_rec["timestamp"],
+                    "approved": True,
                 }
+                if cand_tv_score is not None:
+                    holding_record["tv_score"] = cand_tv_score
+                if cand_tv_tags:
+                    holding_record["tv_tags"] = cand_tv_tags
                 if candidate.get("SEPA"):
                     holding_record["sepa_score"] = str(candidate["SEPA"])
-                if candidate.get("ML 승률(%)") is not None and pd.notna(candidate.get("ML 승률(%)")):
-                    holding_record["ml_win_prob"] = float(candidate["ML 승률(%)"])
+                if cand_ml_prob is not None:
+                    holding_record["ml_win_prob"] = cand_ml_prob
                 if candidate.get("Half-Kelly(%)") is not None and pd.notna(candidate.get("Half-Kelly(%)")):
                     holding_record["kelly_weight_pct"] = float(candidate["Half-Kelly(%)"])
                 if not ai_check.skipped:
                     holding_record["ai_score"] = ai_check.score
                     holding_record["ai_reason"] = ai_check.reason
-                    holding_record["gpt_shadow"] = (ai_check.details or {}).get("gpt_shadow")
-                    holding_record["learning_id"] = f"KRX:{ticker}:{date_key}:{close_price:.4f}"
+                    holding_record["gpt_shadow"] = buy_rec.get("gpt_shadow")
+                    holding_record["gemini_advisory"] = buy_rec.get("gemini_advisory")
+                    holding_record["local_quant"] = buy_rec.get("local_quant")
+                    holding_record["learning_id"] = learn_id
                 if session:
                     holding_record.update(risk_group=group,regime=state_name,paper_slip=lab.COST["KRX"][2])
                 account["holdings"][ticker] = holding_record
+                lab.link_fill("KRX", buy_rec["decision_id"], learn_id, {"fill_status": "filled", "trade_date": date_key, "fill_price": close_price, "quantity": shares, "buy_fee": round(buy_fee, 2)})
                 entry_reason = (
                     f"스캔 통과 진입 · AI {ai_check.score}점 ({ai_check.reason})"
                     if not ai_check.skipped

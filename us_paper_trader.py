@@ -697,14 +697,29 @@ def _close_position(
             "buy_date": position["buy_date"],
             "sell_date": trade_date,
             "buy_price": position["buy_price"],
+            "buy_fee": round(float(position.get("buy_fee") or 0.0), 4),
             "sell_price": round(price, 4),
             "shares": quantity,
+            "stop_price": position.get("stop_price"),
+            "target_price": position.get("target_price"),
             "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
             "reason": trade_label,
             "learning_id": position.get("learning_id"),
+            "entry_decision_id": position.get("decision_id"),
             "gpt_shadow": position.get("gpt_shadow"),
         }
+    )
+    lab.link_closed_trade(
+        "US",
+        position.get("learning_id"),
+        {
+            "sell_date": trade_date,
+            "sell_price": round(price, 4),
+            "realized_pnl": round(realized_pnl, 2),
+            "return_pct": round(return_pct, 4),
+            "reason": trade_label,
+        },
     )
     log_reason = detail_reason or ("-2 ATR 손절" if trade_label == "손절" else ("+3 ATR 목표익절" if trade_label == "목표익절" else trade_label))
     record_trade_event(
@@ -886,25 +901,43 @@ def update_account(
                         tv_score=position.get("tv_score"), ohlcv=(daily_frames or {}).get(ticker),
                         caller_source="US_PAPER_EXIT", feedback=outcome_context("US",account),
                     )
-                    account.setdefault("ai_decisions", []).append({
-                        "timestamp": datetime.now(NY_TZ).isoformat(timespec="seconds"),
-                        "ticker": ticker, "name": str(position.get("name", ticker)),
-                        "action": "SELL", "approved": exit_check.approved,
-                        "score": exit_check.score, "reason": exit_check.reason,
-                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
-                    })
-                    lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
+                    dec_px = fill_price
+                    recheck_ok = True
                     if session:
                         position["review_after"] = datetime.now(NY_TZ).timestamp() + 1800
                         position["current_price"] = prices["close"]
                         if exit_check.approved:
                             latest = _session_bar(ticker)
-                            if not latest or latest["close"] < target_price or latest["timestamp"]<daily_bars[ticker]["timestamp"]:
-                                continue
-                            daily_bars[ticker] = prices = latest
-                            fill_price = prices["close"]
-                        if not fresh(ticker):
-                            continue
+                            if not latest or latest["close"] < target_price or latest["timestamp"] < daily_bars[ticker]["timestamp"]:
+                                recheck_ok = False
+                            else:
+                                daily_bars[ticker] = prices = latest
+                                fill_price = prices["close"]
+                        if recheck_ok and not fresh(ticker):
+                            recheck_ok = False
+                    sell_rec = lab.build_decision_record(
+                        market="US",
+                        ticker=ticker,
+                        name=str(position.get("name", ticker)),
+                        action="SELL",
+                        ai_decision=exit_check,
+                        decision_price=dec_px,
+                        entry_price=fill_price,
+                        stop_price=float(position.get("stop_price") or 0) or None,
+                        target_price=float(position.get("target_price") or 0) or None,
+                        lab_day=date_key,
+                        regime=account.get("session", {}).get("regime", "unknown"),
+                        approved_override=False if (exit_check.approved and not recheck_ok) else None,
+                        reason_override="재확인 실패 · 미체결" if (exit_check.approved and not recheck_ok) else None,
+                        final_status_override="no_fill" if (exit_check.approved and not recheck_ok) else None,
+                        learning_id=position.get("learning_id"),
+                        tv_score=position.get("tv_score"),
+                        tv_tags=position.get("tv_tags"),
+                    )
+                    account.setdefault("ai_decisions", []).append(sell_rec)
+                    lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="US")
+                    if session and (not recheck_ok):
+                        continue
                     if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and float(position["shares"]) >= 2:
                         closed_info = _partial_close_position(
                             account, ticker, position, date_key, fill_price, prices["close"]
@@ -919,6 +952,7 @@ def update_account(
                             "목표익절",
                             detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else None,
                         )
+                        lab.link_closed_trade("US", position.get("learning_id"), {"sell_date": date_key, "sell_price": fill_price, "exit_decision_id": sell_rec["decision_id"], "reason": "목표익절"})
                     else:
                         position["current_price"] = round(prices["close"], 4)
                 else:
@@ -945,28 +979,47 @@ def update_account(
                             exit_signal=sig_reason, tv_score=position.get("tv_score"),
                             ohlcv=(daily_frames or {}).get(ticker), caller_source="US_PAPER_EXIT", feedback=outcome_context("US",account),
                         )
-                        account.setdefault("ai_decisions", []).append({
-                            "timestamp": datetime.now(NY_TZ).isoformat(timespec="seconds"),
-                            "ticker": ticker, "name": str(position.get("name", ticker)),
-                            "action": "SELL", "approved": exit_check.approved,
-                            "score": exit_check.score, "reason": exit_check.reason,
-                            "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
-                        })
-                        lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
+                        dec_px = prices["close"]
+                        recheck_ok = True
                         if session:
                             position["review_after"] = datetime.now(NY_TZ).timestamp() + 1800
                             if exit_check.approved:
                                 latest = _session_bar(ticker)
-                                if not latest or latest["timestamp"]<daily_bars[ticker]["timestamp"]:
-                                    continue
-                                daily_bars[ticker] = prices = latest
-                            if not fresh(ticker):
-                                continue
+                                if not latest or latest["timestamp"] < daily_bars[ticker]["timestamp"]:
+                                    recheck_ok = False
+                                else:
+                                    daily_bars[ticker] = prices = latest
+                            if recheck_ok and not fresh(ticker):
+                                recheck_ok = False
+                        sell_rec = lab.build_decision_record(
+                            market="US",
+                            ticker=ticker,
+                            name=str(position.get("name", ticker)),
+                            action="SELL",
+                            ai_decision=exit_check,
+                            decision_price=dec_px,
+                            entry_price=prices["close"],
+                            stop_price=float(position.get("stop_price") or 0) or None,
+                            target_price=float(position.get("target_price") or 0) or None,
+                            lab_day=date_key,
+                            regime=account.get("session", {}).get("regime", "unknown"),
+                            approved_override=False if (exit_check.approved and not recheck_ok) else None,
+                            reason_override="재확인 실패 · 미체결" if (exit_check.approved and not recheck_ok) else None,
+                            final_status_override="no_fill" if (exit_check.approved and not recheck_ok) else None,
+                            learning_id=position.get("learning_id"),
+                            tv_score=position.get("tv_score"),
+                            tv_tags=position.get("tv_tags"),
+                        )
+                        account.setdefault("ai_decisions", []).append(sell_rec)
+                        lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="US")
+                        if session and (not recheck_ok):
+                            continue
                         if exit_check.approved:
                             closed_info = _close_position(
                                 account, ticker, position, date_key, prices["close"],
                                 "시그널 매도", detail_reason=sig_reason,
                             )
+                            lab.link_closed_trade("US", position.get("learning_id"), {"sell_date": date_key, "sell_price": prices["close"], "exit_decision_id": sell_rec["decision_id"], "reason": sig_reason})
                         else:
                             position["current_price"] = round(prices["close"], 4)
                     else:
@@ -1074,6 +1127,7 @@ def update_account(
                 if session:
                     ai_kwargs["regime"] = state_name
                     ai_kwargs["extra_context"] = f"시장={lab.STYLES[state_name]} · " + ai_kwargs["extra_context"]
+                decision_price = close_price
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
                 if session:
                     state = ((ai_check.details or {}).get("gpt_primary") or {}).get("status")
@@ -1101,25 +1155,29 @@ def update_account(
                     if verdict:
                         verdict["quote_to_decision_ms"] = round(1000*(time.time()-session["quotes_at"]))
 
+                cand_tv_score = int(tv_score) if tv_score is not None and pd.notna(tv_score) else None
+                cand_ml_prob = float(candidate["ml_win_prob"]) if candidate.get("ml_win_prob") is not None and pd.notna(candidate.get("ml_win_prob")) else None
+                learn_id = f"US:{ticker}:{date_key}:{round(close_price, 4):.4f}" if (not ai_check.skipped and ai_check.approved) else None
+                buy_rec = lab.build_decision_record(
+                    market="US",
+                    ticker=ticker,
+                    name=name,
+                    action="BUY",
+                    ai_decision=ai_check,
+                    decision_price=decision_price,
+                    entry_price=round(close_price, 4),
+                    stop_price=round(stop_price, 4),
+                    target_price=round(target_price, 4),
+                    lab_day=date_key,
+                    regime=state_name,
+                    learning_id=learn_id,
+                    tv_score=cand_tv_score,
+                    tv_tags=tv_tags,
+                    ml_win_prob=cand_ml_prob,
+                )
+                account.setdefault("ai_decisions", []).append(buy_rec)
+                lab.annotate(account, date_key, state_name, decision_price, market="US")
                 if not ai_check.skipped:
-                    account.setdefault("ai_decisions", []).append(
-                        {
-                            "timestamp": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(timespec="seconds"),
-                            "ticker": ticker,
-                            "name": name,
-                            "action": "BUY",
-                            "approved": ai_check.approved,
-                            "score": ai_check.score,
-                            "reason": ai_check.reason,
-                            "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_primary") or (ai_check.details or {}).get("gpt_shadow"),
-                            "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
-                            "entry_price": close_price,
-                            "stop_price": stop_price,
-                            "target_price": target_price,
-                        }
-                    )
-                    lab.annotate(account,date_key,state_name,close_price)
                     if session and state=="limit":
                         break
                     if not ai_check.approved:
@@ -1137,30 +1195,37 @@ def update_account(
                     "name": name,
                     "buy_date": date_key,
                     "buy_price": round(close_price, 4),
+                    "entry_price": round(decision_price, 4),
                     "shares": quantity,
                     "buy_fee": round(buy_fee, 4),
                     "stop_price": round(stop_price, 4),
                     "target_price": round(target_price, 4),
                     "current_price": round(close_price, 4),
+                    "decision_id": buy_rec["decision_id"],
+                    "timestamp": buy_rec["timestamp"],
+                    "approved": True,
                 }
-                if tv_score is not None and pd.notna(tv_score):
-                    holding_record["tv_score"] = int(tv_score)
+                if cand_tv_score is not None:
+                    holding_record["tv_score"] = cand_tv_score
                 if tv_tags:
                     holding_record["tv_tags"] = tv_tags
                 if candidate.get("sepa_score"):
                     holding_record["sepa_score"] = str(candidate["sepa_score"])
-                if candidate.get("ml_win_prob") is not None and pd.notna(candidate.get("ml_win_prob")):
-                    holding_record["ml_win_prob"] = float(candidate["ml_win_prob"])
+                if cand_ml_prob is not None:
+                    holding_record["ml_win_prob"] = cand_ml_prob
                 if candidate.get("kelly_weight_pct") is not None and pd.notna(candidate.get("kelly_weight_pct")):
                     holding_record["kelly_weight_pct"] = float(candidate["kelly_weight_pct"])
                 if not ai_check.skipped:
                     holding_record["ai_score"] = ai_check.score
                     holding_record["ai_reason"] = ai_check.reason
-                    holding_record["gpt_shadow"] = (ai_check.details or {}).get("gpt_shadow")
-                    holding_record["learning_id"] = f"US:{ticker}:{date_key}:{close_price:.4f}"
+                    holding_record["gpt_shadow"] = buy_rec.get("gpt_shadow")
+                    holding_record["gemini_advisory"] = buy_rec.get("gemini_advisory")
+                    holding_record["local_quant"] = buy_rec.get("local_quant")
+                    holding_record["learning_id"] = learn_id
                 if session:
                     holding_record.update(risk_group=group,regime=state_name,paper_slip=lab.COST["US"][2])
                 account["holdings"][ticker] = holding_record
+                lab.link_fill("US", buy_rec["decision_id"], learn_id, {"fill_status": "filled", "trade_date": date_key, "fill_price": round(close_price, 4), "quantity": quantity, "buy_fee": round(buy_fee, 4)})
                 reason_parts = ["스캔 통과 진입"]
                 if tv_score is not None and pd.notna(tv_score) and tv_tags:
                     reason_parts.append(f"TV {int(tv_score)}점 ({tv_tags})")

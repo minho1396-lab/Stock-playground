@@ -1017,14 +1017,29 @@ def _close_position(
             "sell_date": trade_date,
             "strategy": position.get("strategy","legacy"),
             "buy_price": position["buy_price"],
+            "buy_fee": round(float(position.get("buy_fee") or 0.0), 2),
             "sell_price": round(price, 8),
             "shares": quantity,
+            "stop_price": position.get("stop_price"),
+            "target_price": position.get("target_price"),
             "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
             "reason": trade_label,
             "learning_id": position.get("learning_id"),
+            "entry_decision_id": position.get("decision_id"),
             "gpt_shadow": position.get("gpt_shadow"),
         }
+    )
+    lab.link_closed_trade(
+        "UPBIT",
+        position.get("learning_id"),
+        {
+            "sell_date": trade_date,
+            "sell_price": round(price, 8),
+            "realized_pnl": round(realized_pnl, 2),
+            "return_pct": round(return_pct, 4),
+            "reason": trade_label,
+        },
     )
     log_reason = detail_reason or ("-2 ATR 손절" if trade_label == "손절" else ("+3 ATR 목표익절" if trade_label == "목표익절" else trade_label))
     record_trade_event(
@@ -1115,24 +1130,43 @@ def update_account(
                         tv_score=position.get("tv_score"), ohlcv=(daily_frames or {}).get(ticker),
                         caller_source="UPBIT_PAPER_EXIT", feedback=outcome_context("UPBIT",account),
                     )
+                    dec_px = fill_price
+                    recheck_ok = True
                     if quote_source:
                         position["review_after"]=time.time()+1800
                         position["current_price"]=prices["close"]
-                    account.setdefault("ai_decisions", []).append({
-                        "timestamp": datetime.now(KST).isoformat(timespec="seconds"),
-                        "ticker": ticker, "name": str(position.get("name", ticker)),
-                        "action": "SELL", "approved": exit_check.approved,
-                        "score": exit_check.score, "reason": exit_check.reason,
-                        "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
-                    })
-                    lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
-                    if exit_check.approved:
-                        if quote_source:
+                        if exit_check.approved:
                             latest = swing_quotes(quote_source,[ticker]).get(ticker)
-                            if not latest or latest<target_price:
-                                continue
-                            fill_price = latest
+                            if not latest or latest < target_price:
+                                recheck_ok = False
+                            else:
+                                fill_price = latest
+                    sell_rec = lab.build_decision_record(
+                        market="UPBIT",
+                        ticker=ticker,
+                        name=str(position.get("name", ticker)),
+                        action="SELL",
+                        ai_decision=exit_check,
+                        decision_price=dec_px,
+                        entry_price=fill_price,
+                        stop_price=float(position.get("stop_price") or 0) or None,
+                        target_price=float(position.get("target_price") or 0) or None,
+                        lab_day=date_key,
+                        regime=account.get("session", {}).get("regime", "unknown"),
+                        approved_override=False if (exit_check.approved and not recheck_ok) else None,
+                        reason_override="재확인 실패 · 미체결" if (exit_check.approved and not recheck_ok) else None,
+                        final_status_override="no_fill" if (exit_check.approved and not recheck_ok) else None,
+                        learning_id=position.get("learning_id"),
+                        tv_score=position.get("tv_score"),
+                        tv_tags=position.get("tv_tags"),
+                    )
+                    account.setdefault("ai_decisions", []).append(sell_rec)
+                    lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="UPBIT")
+                    if exit_check.approved and not recheck_ok:
+                        continue
+                    if exit_check.approved:
                         closed_info = _close_position(account, ticker, position, date_key, fill_price, "목표익절")
+                        lab.link_closed_trade("UPBIT", position.get("learning_id"), {"sell_date": date_key, "sell_price": fill_price, "exit_decision_id": sell_rec["decision_id"], "reason": "목표익절"})
                     else:
                         position["current_price"] = prices["close"]
                 else:
@@ -1151,24 +1185,45 @@ def update_account(
                             exit_signal=sig_reason, tv_score=position.get("tv_score"),
                             ohlcv=(daily_frames or {}).get(ticker), caller_source="UPBIT_PAPER_EXIT", feedback=outcome_context("UPBIT",account),
                         )
-                        account.setdefault("ai_decisions", []).append({
-                            "timestamp": datetime.now(KST).isoformat(timespec="seconds"),
-                            "ticker": ticker, "name": str(position.get("name", ticker)),
-                            "action": "SELL", "approved": exit_check.approved,
-                            "score": exit_check.score, "reason": exit_check.reason,
-                            "model": exit_check.model, "gpt_shadow": (exit_check.details or {}).get("gpt_primary") or (exit_check.details or {}).get("gpt_shadow"),
-                        })
-                        lab.annotate(account,date_key,account.get("session",{}).get("regime","unknown"),prices["close"])
-                        if exit_check.approved:
-                            if quote_source:
+                        dec_px = prices["close"]
+                        recheck_ok = True
+                        if quote_source:
+                            position["review_after"] = time.time() + 1800
+                            if exit_check.approved:
                                 latest = swing_quotes(quote_source,[ticker]).get(ticker)
                                 if not latest:
-                                    continue
-                                prices["close"] = latest
+                                    recheck_ok = False
+                                else:
+                                    prices["close"] = latest
+                        sell_rec = lab.build_decision_record(
+                            market="UPBIT",
+                            ticker=ticker,
+                            name=str(position.get("name", ticker)),
+                            action="SELL",
+                            ai_decision=exit_check,
+                            decision_price=dec_px,
+                            entry_price=prices["close"],
+                            stop_price=float(position.get("stop_price") or 0) or None,
+                            target_price=float(position.get("target_price") or 0) or None,
+                            lab_day=date_key,
+                            regime=account.get("session", {}).get("regime", "unknown"),
+                            approved_override=False if (exit_check.approved and not recheck_ok) else None,
+                            reason_override="재확인 실패 · 미체결" if (exit_check.approved and not recheck_ok) else None,
+                            final_status_override="no_fill" if (exit_check.approved and not recheck_ok) else None,
+                            learning_id=position.get("learning_id"),
+                            tv_score=position.get("tv_score"),
+                            tv_tags=position.get("tv_tags"),
+                        )
+                        account.setdefault("ai_decisions", []).append(sell_rec)
+                        lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="UPBIT")
+                        if exit_check.approved and not recheck_ok:
+                            continue
+                        if exit_check.approved:
                             closed_info = _close_position(
                                 account, ticker, position, date_key, prices["close"],
                                 "시그널 매도", detail_reason=sig_reason,
                             )
+                            lab.link_closed_trade("UPBIT", position.get("learning_id"), {"sell_date": date_key, "sell_price": prices["close"], "exit_decision_id": sell_rec["decision_id"], "reason": sig_reason})
                         else:
                             position["current_price"] = prices["close"]
                     else:
@@ -1280,16 +1335,18 @@ def update_account(
                 if quote_source:
                     ai_kwargs["regime"] = state_name
                     ai_kwargs["extra_context"] = f"시장={lab.STYLES[state_name]} · " + ai_kwargs["extra_context"]
+                decision_price = close_price
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
+                status = ((ai_check.details or {}).get("gpt_primary") or {}).get("status")
+                hit_limit = False
                 if quote_source is not None:
                     review_attempts+=1
-                    status=((ai_check.details or {}).get("gpt_primary") or {}).get("status")
                     if status not in {"limit","unavailable","error"} or ai_check.approved:
                         checks[ticker]=dict(at=time.time(),price=close_price,count=checks.get(ticker,{}).get("count",0)+1)
                     if status=="limit":
                         account["session"]["scan_note"] += " · 심사 한도 대기"
-                        break
-                if ai_check.approved and quote_source is not None:
+                        hit_limit = True
+                if not hit_limit and ai_check.approved and quote_source is not None:
                     try:
                         latest = coin_book(quote_source,ticker)
                     except Exception:
@@ -1301,25 +1358,31 @@ def update_account(
                     else:
                         ai_check = type(ai_check)(False,ai_check.score,"승인 후 시세·가격 범위 재확인 실패 · 미체결",
                                                  ai_check.model,False,ai_check.details)
+                cand_tv_score = int(tv_score) if tv_score is not None and pd.notna(tv_score) else None
+                cand_ml_prob = float(candidate["ml_win_prob"]) if candidate.get("ml_win_prob") is not None and pd.notna(candidate.get("ml_win_prob")) else None
+                learn_id = f"UPBIT:{ticker}:{date_key}:{close_price:.8f}" if (not ai_check.skipped and ai_check.approved and not hit_limit) else None
+                buy_rec = lab.build_decision_record(
+                    market="UPBIT",
+                    ticker=ticker,
+                    name=name,
+                    action="BUY",
+                    ai_decision=ai_check,
+                    decision_price=decision_price,
+                    entry_price=close_price,
+                    stop_price=stop_price,
+                    target_price=target_price,
+                    lab_day=date_key,
+                    regime=state_name,
+                    learning_id=learn_id,
+                    tv_score=cand_tv_score,
+                    tv_tags=tv_tags,
+                    ml_win_prob=cand_ml_prob,
+                )
+                account.setdefault("ai_decisions", []).append(buy_rec)
+                lab.annotate(account, date_key, state_name, decision_price, market="UPBIT")
+                if hit_limit:
+                    break
                 if not ai_check.skipped:
-                    account.setdefault("ai_decisions", []).append(
-                        {
-                            "timestamp": datetime.now(KST).isoformat(timespec="seconds"),
-                            "ticker": ticker,
-                            "name": name,
-                            "action": "BUY",
-                            "approved": ai_check.approved,
-                            "score": ai_check.score,
-                            "reason": ai_check.reason,
-                            "model": ai_check.model,
-                            "gpt_shadow": (ai_check.details or {}).get("gpt_primary") or (ai_check.details or {}).get("gpt_shadow"),
-                            "gemini_advisory": (ai_check.details or {}).get("gemini_advisory"),
-                            "entry_price": close_price,
-                            "stop_price": stop_price,
-                            "target_price": target_price,
-                        }
-                    )
-                    lab.annotate(account,date_key,state_name,close_price)
                     if not ai_check.approved:
                         LOGGER.info("코인 AI 필터 거절(%s): %s", ticker, ai_check.reason)
                         continue
@@ -1337,30 +1400,37 @@ def update_account(
                     "buy_date": date_key,
                     "strategy": "swing",
                     "buy_price": close_price,
+                    "entry_price": decision_price,
                     "shares": quantity,
                     "buy_fee": round(buy_fee, 2),
                     "stop_price": stop_price,
                     "target_price": target_price,
                     "current_price": close_price,
+                    "decision_id": buy_rec["decision_id"],
+                    "timestamp": buy_rec["timestamp"],
+                    "approved": True,
                 }
-                if tv_score is not None and pd.notna(tv_score):
-                    holding_record["tv_score"] = int(tv_score)
+                if cand_tv_score is not None:
+                    holding_record["tv_score"] = cand_tv_score
                 if tv_tags:
                     holding_record["tv_tags"] = tv_tags
                 if candidate.get("sepa_score"):
                     holding_record["sepa_score"] = str(candidate["sepa_score"])
-                if candidate.get("ml_win_prob") is not None and pd.notna(candidate.get("ml_win_prob")):
-                    holding_record["ml_win_prob"] = float(candidate["ml_win_prob"])
+                if cand_ml_prob is not None:
+                    holding_record["ml_win_prob"] = cand_ml_prob
                 if candidate.get("kelly_weight_pct") is not None and pd.notna(candidate.get("kelly_weight_pct")):
                     holding_record["kelly_weight_pct"] = float(candidate["kelly_weight_pct"])
                 if not ai_check.skipped:
                     holding_record["ai_score"] = ai_check.score
                     holding_record["ai_reason"] = ai_check.reason
-                    holding_record["gpt_shadow"] = (ai_check.details or {}).get("gpt_shadow")
-                    holding_record["learning_id"] = f"UPBIT:{ticker}:{date_key}:{close_price:.8f}"
+                    holding_record["gpt_shadow"] = buy_rec.get("gpt_shadow")
+                    holding_record["gemini_advisory"] = buy_rec.get("gemini_advisory")
+                    holding_record["local_quant"] = buy_rec.get("local_quant")
+                    holding_record["learning_id"] = learn_id
                 if quote_source:
                     holding_record.update(risk_group=group,regime=state_name,paper_slip=lab.COST["UPBIT"][2])
                 account["holdings"][ticker] = holding_record
+                lab.link_fill("UPBIT", buy_rec["decision_id"], learn_id, {"fill_status": "filled", "trade_date": date_key, "fill_price": close_price, "quantity": quantity, "buy_fee": round(buy_fee, 2)})
                 reason_parts = ["스캔 통과 진입"]
                 if tv_score is not None and pd.notna(tv_score) and tv_tags:
                     reason_parts.append(f"TV {int(tv_score)}점 ({tv_tags})")

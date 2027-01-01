@@ -68,9 +68,17 @@ def follow(market):
             continue
         try:
             names = [ticker+".KS",ticker+".KQ"] if market=="KRX" else [ticker]
+            oldest_ts = pd.Timestamp(items[0]["day"])
+            need_full = (lab.session_day(market)-oldest_ts.date()).days>135
+            frame = None
             for t in names:
-                frame = arena.history(market,t,short=False if (lab.session_day(market)-pd.Timestamp(items[0]["day"]).date()).days>135 else True)
-                if frame is not None and not frame.empty:
+                cand = arena.history(market,t,short=not need_full)
+                if cand is not None and not cand.empty and cand.index[0] > oldest_ts and not need_full:
+                    full_cand = arena.history(market,t,short=False)
+                    if full_cand is not None and not full_cand.empty:
+                        cand = full_cand
+                if cand is not None and not cand.empty:
+                    frame = cand
                     break
             if frame is None:
                 continue
@@ -163,8 +171,15 @@ def review(market):
     with lab.db() as db:
         counts = [dict(r) for r in db.execute("""SELECT action,result,count(*) AS n FROM votes WHERE market=?
                   AND day=? GROUP BY action,result""",(market,day))]
-        if not counts or not db.execute("INSERT OR IGNORE INTO reviews VALUES(?,?,?,?)",(market,day,"pending","")).rowcount:
+        if not counts:
             return
+        existing = db.execute("SELECT status FROM reviews WHERE market=? AND day=?", (market, day)).fetchone()
+        if existing is not None:
+            if existing["status"] in ("ok", "pending"):
+                return
+            db.execute("UPDATE reviews SET status='pending', note='' WHERE market=? AND day=?", (market, day))
+        else:
+            db.execute("INSERT OR IGNORE INTO reviews VALUES(?,?,?,?)", (market, day, "pending", ""))
     from ai_decider import _evaluate_openai_shadow
     evidence = dict(market=market,day=day,today=counts,historical_simulations=summaries(market)[:12])
     source = ("KR" if market=="KRX" else market)+"_PAPER_REVIEW"

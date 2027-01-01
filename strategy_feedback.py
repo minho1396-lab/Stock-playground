@@ -94,7 +94,7 @@ def suggest_gpt_score_threshold(
             row["buy_date"] = min(row["buy_date"], buy_dt)
             row["date"] = max(row["date"], sell_dt)
             row["pnl"] += float(trade.get("realized_pnl") or 0.0)
-            row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
+            row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0) + float(trade.get("buy_fee") or 0.0)
     samples = [r for r in grouped.values() if r["notional"] > 0 and r["buy_date"] <= r["date"]]
     samples.sort(key=lambda r: (r["date"], r["buy_date"]))
     if len(samples) < minimum_samples:
@@ -168,15 +168,17 @@ def outcome_context(market: str, account: dict[str, Any]) -> dict[str, Any]:
             continue
         if market == "UPBIT" and trade.get("strategy") != "swing":
             continue
-        cost = float(trade.get("buy_price") or 0) * float(trade.get("shares") or 0)
+        cost = float(trade.get("buy_price") or 0) * float(trade.get("shares") or 0) + float(trade.get("buy_fee") or 0)
         pnl = trade.get("realized_pnl")
         if cost <= 0 or pnl is None or not math.isfinite(cost + float(pnl)):
             continue
         row = samples.setdefault(key, {"cost": 0., "net": 0., "exit": "", "day": "", "score": entry.get("score")})
         row["cost"] += cost
         row["net"] += float(pnl)
-        row["day"] = str(trade.get("sell_date", ""))
-        row["exit"] = trade.get("reason") or "기타"
+        sell_d = str(trade.get("sell_date") or "")
+        if sell_d >= row["day"]:
+            row["day"] = sell_d
+            row["exit"] = trade.get("reason") or "기타"
     recent = sorted(samples.values(), key=lambda x: x["day"])[-100:]
     out = {"closed": len(recent), "market": market}
     if len(recent) < 10:

@@ -743,4 +743,192 @@ def test_p3_legacy_scalper_has_no_implicit_live_executor_and_aborts_fail_closed(
     assert urs is not None
 
 
+# ---------------------------------------------------------------------------
+# Traceable 3-Model Decision Pipeline & Deduplicated UI Tests
+# ---------------------------------------------------------------------------
+
+
+def test_traceable_3model_decision_preserves_local_gemini_astra_and_guards(tmp_path, monkeypatch):
+    import asyncio
+    import numpy as np
+    import ai_decider as ai
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GPT_SHADOW_LEDGER_PATH", str(tmp_path / "gpt_ledger.json"))
+    monkeypatch.setenv("GPT_SHADOW_DAILY_LIMIT", "100")
+    monkeypatch.setenv("GPT_DAILY_BUDGET_USD", "2")
+
+    idx = pd.bdate_range("2026-09-01", periods=60)
+    close = np.linspace(90.0, 100.0, 60)
+    ohlcv = pd.DataFrame(
+        {"open": close - 0.5, "high": close + 1.5, "low": close - 1.5, "close": close, "volume": 100_000.0},
+        index=idx,
+    )
+
+    # 1) Normal full review: Astra returns APPROVE with score 55 (< min_score=60) -> must stay consistent
+    async def fake_astra(_prompt, **_kw):
+        return {
+            "status": "ok",
+            "model": "gpt-6.3-astra",
+            "approved": True,
+            "score": 55,
+            "reason": "단기 저항 근접",
+            "next_focus": "risk",
+            "latency_ms": 120,
+        }
+
+    monkeypatch.setattr(ai, "_evaluate_openai_shadow", fake_astra)
+    dec = asyncio.run(
+        ai.evaluate_trade_candidate(
+            market="US",
+            action="BUY",
+            symbol="TSLA",
+            name="테슬라",
+            price=100.0,
+            stop_price=95.0,
+            target_price=112.0,
+            tv_score=78,
+            ohlcv=ohlcv,
+            min_score=60,
+            caller_source="US_PAPER_BOT",
+            regime="pullback",
+        )
+    )
+    assert dec.approved is False
+    assert dec.details["gpt_primary"]["approved"] is False
+    assert dec.details["gpt_primary"]["raw_approved"] is True
+    assert dec.details["decision_id"]
+    assert dec.details["input_snapshot"]["planned_rr"] == pytest.approx(2.4, abs=0.01)
+    # Local quant opinion MUST survive intact (not overwritten by Astra)
+    lq = dec.details["local_quant"]
+    assert lq["status"] == "ok"
+    assert isinstance(lq["score"], int)
+    assert lq["summary"]
+    # Gemini uncalled reason preserved explicitly
+    gem = dec.details["gemini_advisory"]
+    assert gem["status"] == "uncalled"
+    assert "GEMINI_API_KEY" in gem["reason"]
+
+    # 2) Early hold (R:R < 1.15): still preserves decision_id, input_snapshot, and uncalled statuses
+    held = asyncio.run(
+        ai.evaluate_trade_candidate(
+            market="US",
+            action="BUY",
+            symbol="AAPL",
+            name="애플",
+            price=100.0,
+            stop_price=90.0,
+            target_price=105.0,
+            ohlcv=ohlcv,
+            caller_source="US_PAPER_BOT",
+        )
+    )
+    assert held.approved is False
+    assert held.details["decision_id"]
+    assert held.details["input_snapshot"]["planned_rr"] == pytest.approx(0.5, abs=0.01)
+    assert held.details["local_quant"]["status"] == "uncalled"
+    assert held.details["gemini_advisory"]["status"] == "uncalled"
+    assert held.details["gpt_primary"]["status"] == "invalid"
+
+
+def test_traceable_upbit_limit_recorded_and_permanent_sqlite_retention(tmp_path, monkeypatch):
+    import ai_decider as ai
+    import swing_lab as lab
+    import astra_ui
+
+    monkeypatch.setattr(lab, "LAB", tmp_path / "lab")
+    lab._INITIALIZED_DBS.clear()
+    monkeypatch.setenv("LIVE_TRADING", "false")
+    monkeypatch.setenv("TRADING_KILL_SWITCH", "false")
+
+    # 1) UPBIT rate-limited BUY must be recorded to ai_decisions AND SQLite with detail_status='limit'
+    def limit_eval(**_kw):
+        return ai.AIDecision(
+            False,
+            0,
+            "Astra UPBIT 일일 한도 · 주문 보류",
+            "gpt-6.3-astra",
+            False,
+            {
+                "decision_id": "dec-upbit-lim-1",
+                "local_quant": {"status": "uncalled", "reason": "한도 보류"},
+                "gemini_advisory": {"status": "uncalled", "reason": "한도 보류"},
+                "gpt_primary": {"status": "limit", "reason": "한도 보류"},
+                "gpt_shadow": {"status": "limit", "reason": "한도 보류"},
+            },
+        )
+
+    cands = pd.DataFrame(
+        [{"ticker": "KRW-BTC", "name": "비트코인", "current_price": 100_000_000.0, "stop_price": 95_000_000.0, "target_price": 115_000_000.0, "turnover_24h": 1e11}]
+    )
+    acct = upbit_paper_trader.update_account(
+        "20270102",
+        cands,
+        {"KRW-BTC": {"open": 100_000_000.0, "high": 101_000_000.0, "low": 99_000_000.0, "close": 100_000_000.0}},
+        tmp_path / "upbit.json",
+        ai_evaluator=limit_eval,
+        quote_source=object(),
+        regime="range",
+    )
+    assert len(acct["ai_decisions"]) == 1
+    assert acct["ai_decisions"][0]["final_status"] == "limit"
+    db_rows = lab.fetch_traceable_decisions("UPBIT")
+    assert len(db_rows) == 1
+    assert db_rows[0]["decision_id"] == "dec-upbit-lim-1"
+    assert db_rows[0]["final_status"] == "limit"
+    assert db_rows[0]["local_quant"]["status"] == "uncalled"
+
+    # 2) Permanent SQLite retention beyond 200-item JSON window + audit deduplication
+    acct_bulk = {"ai_decisions": []}
+    for i in range(215):
+        rec = {
+            "decision_id": f"bulk-{i:04d}",
+            "timestamp": f"2027-01-02T10:{i // 60:02d}:{i % 60:02d}.123+09:00",
+            "ticker": "TSLA",
+            "name": "테슬라",
+            "action": "BUY",
+            "approved": False,
+            "final_status": "reject",
+            "score": 50,
+            "reason": f"사유 {i}",
+            "decision_price": 400.0,
+            "stop_price": 380.0,
+            "target_price": 450.0,
+            "local_quant": {"status": "ok", "score": 62, "summary": "로컬 요약"},
+            "gemini_advisory": {"status": "ok", "note": "제미나이 메모"},
+            "gpt_shadow": {"status": "ok", "score": 50, "approved": False, "reason": f"사유 {i}"},
+        }
+        acct_bulk["ai_decisions"].append(rec)
+        lab.annotate(acct_bulk, "20270102", "range", 400.0, market="US")
+
+    # JSON window capped at 200, but SQLite holds ALL 215 with zero loss!
+    assert len(acct_bulk["ai_decisions"]) == 200
+    with lab.db() as c:
+        total_us = c.execute("SELECT COUNT(*) FROM votes WHERE market='US'").fetchone()[0]
+    assert total_us == 215
+
+    # UI merge combines DB + JSON with zero duplicates by decision_id
+    merged_audit = astra_ui._merge_audit_records("US", acct_bulk["ai_decisions"])
+    ids = [r["decision_id"] for r in merged_audit if r.get("decision_id")]
+    assert len(ids) == len(set(ids))
+
+    # 3) Holding + BUY decision merge deduplicates entry card cleanly
+    pos = {
+        "ticker": "TSLA",
+        "name": "테슬라",
+        "buy_date": "20270102",
+        "buy_price": 401.0,
+        "stop_price": 380.0,
+        "target_price": 450.0,
+        "decision_id": "bulk-0214",
+    }
+    merged_h, matched_idx = astra_ui._merge_holding_and_decision(pos, acct_bulk["ai_decisions"])
+    assert matched_idx == len(acct_bulk["ai_decisions"]) - 1
+    assert merged_h["local_quant"]["score"] == 62
+    assert merged_h["gemini_advisory"]["note"] == "제미나이 메모"
+    assert merged_h["decision_price"] == 400.0
+
+
+
 
