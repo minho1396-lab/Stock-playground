@@ -107,6 +107,23 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_status_next
     ON deliveries(status, next_attempt_at);
+CREATE TABLE IF NOT EXISTS group_deliveries (
+    fill_id TEXT PRIMARY KEY,
+    market TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    event_ts TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    sent_at REAL,
+    telegram_message_id INTEGER,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_group_deliveries_status_next
+    ON group_deliveries(status, next_attempt_at);
 """
 
 
@@ -125,9 +142,28 @@ def sanitize_text(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> str:
     env_tok = os.getenv("TELEGRAM_TOKEN", "").strip()
     if env_tok and len(env_tok) >= 10:
         text = text.replace(env_tok, "[REDACTED]")
+    for env_key in ("TELEGRAM_CHAT_ID", "TELEGRAM_GROUP_CHAT_ID"):
+        val = os.getenv(env_key, "").strip()
+        if val and len(val) >= 6:
+            text = text.replace(val, "[REDACTED]")
     if len(text) > 220:
         return text[:217] + "..."
     return text
+
+
+def validate_telegram_group_config(token: str | None, group_chat_id: str | None) -> tuple[bool, str]:
+    """Validate Telegram bot token and approved private group/supergroup (negative integer) chat ID."""
+    tok = str(token or "").strip()
+    gid = str(group_chat_id or "").strip()
+    if not tok:
+        return False, "TELEGRAM_TOKEN 미설정"
+    if not _TOKEN_FORMAT_RE.match(tok):
+        return False, "TELEGRAM_TOKEN 형식 오류"
+    if not gid:
+        return False, "TELEGRAM_GROUP_CHAT_ID 미설정"
+    if not re.fullmatch(r"-\d+", gid) or int(gid) >= 0:
+        return False, "TELEGRAM_GROUP_CHAT_ID는 음의 정수 그룹 채팅 ID여야 합니다"
+    return True, "OK"
 
 
 def validate_telegram_config(token: str | None, chat_id: str | None) -> tuple[bool, str]:
@@ -296,6 +332,82 @@ def format_fill_message(market: str, event: dict[str, Any], direction: str) -> s
         lines.append(f"실현손익 {_format_money(pnl, market, allow_sub_krw=False)}")
         lines.append(f"수익률 {_format_return_pct(ret)}")
     return "\n".join(lines)
+
+
+def _format_kst_time_full_year(raw_ts: Any) -> str:
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) and raw_ts > 0:
+        return datetime.fromtimestamp(float(raw_ts), tz=KST).strftime("%Y.%m.%d %H:%M KST")
+    if not raw_ts or not isinstance(raw_ts, str):
+        return "미확인"
+    cleaned = raw_ts.strip()
+    if not cleaned:
+        return "미확인"
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return "미확인"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    else:
+        dt = dt.astimezone(KST)
+    return dt.strftime("%Y.%m.%d %H:%M KST")
+
+
+def format_group_fill_message(
+    market: str,
+    event: dict[str, Any],
+    direction: str,
+    ledger: dict[str, Any] | None = None,
+) -> str:
+    """Format a confirmed paper BUY/SELL fill for the approved private group (mock account data only)."""
+    market_label = MARKET_LABELS.get(market, market)
+    action_label = "모의매수" if direction == "BUY" else "모의매도"
+    when_txt = _format_kst_time_full_year(event.get("timestamp"))
+    symbol_txt = _display_symbol(market, event)
+
+    fill_price = _finite_float(event.get("fill_price"))
+    quantity = _finite_float(event.get("quantity"))
+    amount = _finite_float(event.get("amount"))
+    if amount is None and fill_price is not None and quantity is not None:
+        amount = fill_price * quantity
+
+    price_txt = _format_money(fill_price, market, allow_sub_krw=True)
+    qty_txt = _format_quantity(quantity, market)
+    amount_txt = _format_money(amount, market, allow_sub_krw=False)
+
+    acct_summary = summarize_paper_account(market, ledger) if isinstance(ledger, dict) else None
+    cash_val = acct_summary["cash"] if acct_summary and acct_summary["available"] else None
+    cum_ret = acct_summary["cumulative_return_pct"] if acct_summary and acct_summary["available"] else None
+
+    lines = [
+        f"[민호뷰 | {market_label} | {action_label}]",
+        when_txt,
+        f"{symbol_txt} | {price_txt} × {qty_txt}",
+    ]
+    if direction == "BUY":
+        lines.append(f"매수금액: {amount_txt}")
+    else:
+        pnl = _finite_float(event.get("realized_pnl"))
+        ret = _finite_float(event.get("return_pct"))
+        lines.append(f"매도금액: {amount_txt}")
+        lines.append(f"실현손익: {_format_money(pnl, market, allow_sub_krw=False)}")
+        lines.append(f"수익률: {_format_return_pct(ret)}")
+    lines.append(f"현금잔고: {_format_money(cash_val, market, allow_sub_krw=False)}")
+    lines.append(f"계좌 누적수익률: {_format_return_pct(cum_ret)}")
+    return "\n".join(lines)
+
+
+def format_group_test_message(now: datetime | None = None) -> str:
+    """Format an explicit, clearly labeled test push message for the approved private group."""
+    ts = (now or datetime.now(KST)).astimezone(KST).strftime("%Y.%m.%d %H:%M KST")
+    return "\n".join(
+        [
+            "[테스트 | 민호뷰 모의매매 그룹 알림]",
+            ts,
+            "한국·미국·코인 모의매매 체결 공유 그룹 연결 테스트입니다.",
+            "실제 주문 및 실계좌와 무관한 모의투자 전용 알림입니다.",
+        ]
+    )
 
 
 def format_test_message(now: datetime | None = None) -> str:
@@ -556,29 +668,18 @@ def fetch_telegram_updates(
         return None
 
 
-def send_telegram_bot_message(
+def _post_telegram_message(
     token: str,
-    chat_id: str,
+    chat_id_int: int,
     text: str,
     *,
     timeout: float = HTTP_TIMEOUT_SECONDS,
 ) -> tuple[str, int | None, int | None, str]:
-    """Send one message via free Telegram Bot API.
-
-    Returns ``(outcome, message_id, retry_after_sec, detail)`` where outcome is one of:
-      - ``"sent"``: confirmed HTTP 200 and ``ok: true``
-      - ``"retry"``: HTTP 429 / 5xx / pre-delivery connection failure
-      - ``"uncertain"``: timeout or unreadable response after request transmission
-      - ``"failed"``: invalid config or permanent HTTP 4xx
-    """
-    ok_cfg, cfg_reason = validate_telegram_config(token, chat_id)
-    if not ok_cfg:
-        return "failed", None, None, cfg_reason
-
+    """Low-level Telegram sendMessage POST (caller must validate personal vs group chat_id first)."""
     url = f"https://api.telegram.org/bot{token.strip()}/sendMessage"
     body = json.dumps(
         {
-            "chat_id": int(chat_id.strip()),
+            "chat_id": chat_id_int,
             "text": text,
             "disable_web_page_preview": True,
         },
@@ -631,6 +732,34 @@ def send_telegram_bot_message(
         return "uncertain", None, None, f"unexpected:{sanitize_text(type(exc).__name__)}"
 
 
+def send_telegram_bot_message(
+    token: str,
+    chat_id: str,
+    text: str,
+    *,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+) -> tuple[str, int | None, int | None, str]:
+    """Send one message to the operator's personal chat (positive integer chat_id only)."""
+    ok_cfg, cfg_reason = validate_telegram_config(token, chat_id)
+    if not ok_cfg:
+        return "failed", None, None, cfg_reason
+    return _post_telegram_message(token, int(chat_id.strip()), text, timeout=timeout)
+
+
+def send_telegram_group_message(
+    token: str,
+    group_chat_id: str,
+    text: str,
+    *,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+) -> tuple[str, int | None, int | None, str]:
+    """Send one message to the approved private group chat (negative integer chat_id only)."""
+    ok_cfg, cfg_reason = validate_telegram_group_config(token, group_chat_id)
+    if not ok_cfg:
+        return "failed", None, None, cfg_reason
+    return _post_telegram_message(token, int(group_chat_id.strip()), text, timeout=timeout)
+
+
 class TelegramFillNotifier:
     """Persistent, idempotent watcher that sends Telegram alerts for new confirmed paper fills."""
 
@@ -642,7 +771,9 @@ class TelegramFillNotifier:
         ledger_files: dict[str, str] | None = None,
         token: str | None = None,
         chat_id: str | None = None,
+        group_chat_id: str | None = None,
         sender: Callable[[str, str, str], tuple[str, int | None, int | None, str]] = send_telegram_bot_message,
+        group_sender: Callable[[str, str, str], tuple[str, int | None, int | None, str]] | None = None,
         update_fetcher: Callable[[str, int | None], list[dict[str, Any]] | None] = fetch_telegram_updates,
         clock: Callable[[], float] = time.time,
         max_attempts: int = MAX_DELIVERY_ATTEMPTS,
@@ -656,7 +787,13 @@ class TelegramFillNotifier:
         self.ledger_files = dict(ledger_files or DEFAULT_LEDGER_FILES)
         self._token_override = token
         self._chat_id_override = chat_id
+        self._group_chat_id_override = group_chat_id
         self.sender = sender
+        self.group_sender = (
+            group_sender
+            if group_sender is not None
+            else (send_telegram_group_message if sender is send_telegram_bot_message else sender)
+        )
         self.update_fetcher = update_fetcher
         self.clock = clock
         self.max_attempts = max(1, int(max_attempts))
@@ -669,6 +806,15 @@ class TelegramFillNotifier:
         tok = self._token_override if self._token_override is not None else os.getenv("TELEGRAM_TOKEN", "")
         cid = self._chat_id_override if self._chat_id_override is not None else os.getenv("TELEGRAM_CHAT_ID", "")
         return tok.strip(), cid.strip()
+
+    def _group_credentials(self) -> tuple[str, str]:
+        tok = self._token_override if self._token_override is not None else os.getenv("TELEGRAM_TOKEN", "")
+        gid = (
+            self._group_chat_id_override
+            if self._group_chat_id_override is not None
+            else os.getenv("TELEGRAM_GROUP_CHAT_ID", "")
+        )
+        return tok.strip(), gid.strip()
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -688,12 +834,17 @@ class TelegramFillNotifier:
     def recover_interrupted(self) -> int:
         """Mark any in-flight 'sending' rows from a prior crash as 'uncertain' (never double-send)."""
         with closing(self._connect()) as db, db:
-            cur = db.execute(
+            cur1 = db.execute(
                 """UPDATE deliveries
                    SET status='uncertain', last_error='process_interrupted_during_send'
                    WHERE status='sending'"""
             )
-            return int(cur.rowcount)
+            cur2 = db.execute(
+                """UPDATE group_deliveries
+                   SET status='uncertain', last_error='process_interrupted_during_send'
+                   WHERE status='sending'"""
+            )
+            return int(cur1.rowcount) + int(cur2.rowcount)
 
     def _read_ledger(self, market: str) -> dict[str, Any] | None:
         path = self.data_dir / self.ledger_files[market]
@@ -841,10 +992,19 @@ class TelegramFillNotifier:
         now = self.clock()
         seeded_count = 0
         queued_count = 0
+        group_seeded = 0
+        group_queued = 0
+        token_g, group_cid = self._group_credentials()
+        group_enabled, _ = validate_telegram_group_config(token_g, group_cid)
+
         with closing(self._connect()) as db, db:
             for market in self.ledger_files:
                 meta_key = f"seeded:{market}"
+                group_meta_key = f"seeded_group:{market}"
                 already_seeded = db.execute("SELECT value FROM meta WHERE key=?", (meta_key,)).fetchone() is not None
+                already_seeded_group = (
+                    db.execute("SELECT value FROM meta WHERE key=?", (group_meta_key,)).fetchone() is not None
+                )
                 path = self.data_dir / self.ledger_files[market]
                 fingerprint: tuple[int, int] | None = None
                 try:
@@ -852,13 +1012,19 @@ class TelegramFillNotifier:
                     fingerprint = (int(st.st_mtime_ns), int(st.st_size))
                 except OSError:
                     fingerprint = (-1, -1)
-                if already_seeded and self._ledger_fingerprints.get(market) == fingerprint:
+                if (
+                    already_seeded
+                    and (not group_enabled or already_seeded_group)
+                    and self._ledger_fingerprints.get(market) == fingerprint
+                ):
                     continue
                 logs = self._read_trade_logs(market)
                 if logs is None:
                     continue
+                ledger_data = self._read_ledger(market) if group_enabled else None
                 fills = self._extract_fills(market, logs)
                 target_status = "pending" if already_seeded else "seeded"
+                group_target_status = "pending" if already_seeded_group else "seeded"
                 for fill_id, direction, event in fills:
                     msg = format_fill_message(market, event, direction)
                     cur = db.execute(
@@ -882,23 +1048,61 @@ class TelegramFillNotifier:
                             seeded_count += 1
                         else:
                             queued_count += 1
+                    if group_enabled:
+                        g_msg = format_group_fill_message(market, event, direction, ledger=ledger_data)
+                        g_cur = db.execute(
+                            """INSERT OR IGNORE INTO group_deliveries
+                               (fill_id, market, direction, ticker, event_ts, message, status, attempts, next_attempt_at, created_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                            (
+                                fill_id,
+                                market,
+                                direction,
+                                str(event.get("ticker") or ""),
+                                str(event.get("timestamp") or ""),
+                                g_msg,
+                                group_target_status,
+                                now,
+                                now,
+                            ),
+                        )
+                        if g_cur.rowcount:
+                            if group_target_status == "seeded":
+                                group_seeded += 1
+                            else:
+                                group_queued += 1
                 if not already_seeded:
                     db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (meta_key, str(now)))
+                if group_enabled and not already_seeded_group:
+                    db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (group_meta_key, str(now)))
                 self._ledger_fingerprints[market] = fingerprint
-        return {"seeded": seeded_count, "queued": queued_count}
+        return {
+            "seeded": seeded_count,
+            "queued": queued_count,
+            "group_seeded": group_seeded,
+            "group_queued": group_queued,
+        }
 
-    def dispatch_due(self, *, max_batch: int = 10) -> dict[str, int]:
-        """Deliver due pending/retry fill notifications safely with backoff and uncertain tracking."""
+    def _dispatch_table(
+        self,
+        table: str,
+        *,
+        token: str,
+        target_chat_id: str,
+        cfg_ok: bool,
+        cfg_reason: str,
+        sender_fn: Callable[[str, str, str], tuple[str, int | None, int | None, str]],
+        max_batch: int = 10,
+    ) -> dict[str, int]:
+        assert table in ("deliveries", "group_deliveries")
         counts = {"sent": 0, "retry": 0, "uncertain": 0, "failed": 0, "skipped_config": 0}
-        token, chat_id = self._credentials()
-        cfg_ok, cfg_reason = validate_telegram_config(token, chat_id)
         now = self.clock()
 
         with closing(self._connect()) as db:
             due_rows = db.execute(
-                """SELECT fill_id, message, attempts FROM deliveries
-                   WHERE status IN ('pending', 'retry') AND next_attempt_at <= ?
-                   ORDER BY created_at ASC, rowid ASC LIMIT ?""",
+                f"""SELECT fill_id, message, attempts FROM {table}
+                    WHERE status IN ('pending', 'retry') AND next_attempt_at <= ?
+                    ORDER BY created_at ASC, rowid ASC LIMIT ?""",
                 (now, max_batch),
             ).fetchall()
 
@@ -906,13 +1110,12 @@ class TelegramFillNotifier:
             return counts
 
         if not cfg_ok:
-            # Keep pending fills safely queued until valid credentials are supplied; record sanitized reason
             with closing(self._connect()) as db, db:
                 for row in due_rows:
                     db.execute(
-                        """UPDATE deliveries
-                           SET status='retry', next_attempt_at=?, last_error=?
-                           WHERE fill_id=? AND status IN ('pending', 'retry')""",
+                        f"""UPDATE {table}
+                            SET status='retry', next_attempt_at=?, last_error=?
+                            WHERE fill_id=? AND status IN ('pending', 'retry')""",
                         (now + 60.0, sanitize_text(cfg_reason), row["fill_id"]),
                     )
                     counts["skipped_config"] += 1
@@ -922,33 +1125,36 @@ class TelegramFillNotifier:
             fill_id = row["fill_id"]
             with closing(self._connect()) as db, db:
                 cur = db.execute(
-                    """UPDATE deliveries
-                       SET status='sending', attempts=attempts+1
-                       WHERE fill_id=? AND status IN ('pending', 'retry')""",
+                    f"""UPDATE {table}
+                        SET status='sending', attempts=attempts+1
+                        WHERE fill_id=? AND status IN ('pending', 'retry')""",
                     (fill_id,),
                 )
                 if not cur.rowcount:
                     continue
                 attempt_num = int(row["attempts"]) + 1
 
-            outcome, msg_id, retry_after, detail = self.sender(token, chat_id, row["message"])
+            try:
+                outcome, msg_id, retry_after, detail = sender_fn(token, target_chat_id, row["message"])
+            except Exception as exc:
+                outcome, msg_id, retry_after, detail = "uncertain", None, None, f"sender_exception:{type(exc).__name__}"
             done_ts = self.clock()
             safe_detail = sanitize_text(detail)
 
             with closing(self._connect()) as db, db:
                 if outcome == "sent":
                     db.execute(
-                        """UPDATE deliveries
-                           SET status='sent', sent_at=?, telegram_message_id=?, last_error=NULL
-                           WHERE fill_id=?""",
+                        f"""UPDATE {table}
+                            SET status='sent', sent_at=?, telegram_message_id=?, last_error=NULL
+                            WHERE fill_id=?""",
                         (done_ts, msg_id, fill_id),
                     )
                     counts["sent"] += 1
                 elif outcome == "uncertain":
                     db.execute(
-                        """UPDATE deliveries
-                           SET status='uncertain', last_error=?
-                           WHERE fill_id=?""",
+                        f"""UPDATE {table}
+                            SET status='uncertain', last_error=?
+                            WHERE fill_id=?""",
                         (safe_detail, fill_id),
                     )
                     counts["uncertain"] += 1
@@ -959,21 +1165,60 @@ class TelegramFillNotifier:
                         else float(BACKOFF_SCHEDULE_SECONDS[min(attempt_num - 1, len(BACKOFF_SCHEDULE_SECONDS) - 1)])
                     )
                     db.execute(
-                        """UPDATE deliveries
-                           SET status='retry', next_attempt_at=?, last_error=?
-                           WHERE fill_id=?""",
+                        f"""UPDATE {table}
+                            SET status='retry', next_attempt_at=?, last_error=?
+                            WHERE fill_id=?""",
                         (done_ts + delay, safe_detail, fill_id),
                     )
                     counts["retry"] += 1
                 else:
                     db.execute(
-                        """UPDATE deliveries
-                           SET status='failed', last_error=?
-                           WHERE fill_id=?""",
+                        f"""UPDATE {table}
+                            SET status='failed', last_error=?
+                            WHERE fill_id=?""",
                         (safe_detail, fill_id),
                     )
                     counts["failed"] += 1
         return counts
+
+    def dispatch_due(self, *, max_batch: int = 10) -> dict[str, int]:
+        """Deliver personal and group fill notifications independently (group errors never impact personal)."""
+        token, chat_id = self._credentials()
+        cfg_ok, cfg_reason = validate_telegram_config(token, chat_id)
+        personal = self._dispatch_table(
+            "deliveries",
+            token=token,
+            target_chat_id=chat_id,
+            cfg_ok=cfg_ok,
+            cfg_reason=cfg_reason,
+            sender_fn=self.sender,
+            max_batch=max_batch,
+        )
+        # Isolated group dispatch: never affects personal notification delivery
+        g_counts = {"sent": 0, "retry": 0, "uncertain": 0, "failed": 0, "skipped_config": 0}
+        try:
+            g_tok, g_cid = self._group_credentials()
+            g_ok, g_reason = validate_telegram_group_config(g_tok, g_cid)
+            g_counts = self._dispatch_table(
+                "group_deliveries",
+                token=g_tok,
+                target_chat_id=g_cid,
+                cfg_ok=g_ok,
+                cfg_reason=g_reason,
+                sender_fn=self.group_sender,
+                max_batch=max_batch,
+            )
+        except Exception as exc:
+            LOGGER.warning("그룹 체결 알림 발송 격리 오류(%s): %s", type(exc).__name__, sanitize_text(exc))
+            g_counts["failed"] += 1
+        return {
+            **personal,
+            "group_sent": g_counts["sent"],
+            "group_retry": g_counts["retry"],
+            "group_uncertain": g_counts["uncertain"],
+            "group_failed": g_counts["failed"],
+            "group_skipped_config": g_counts["skipped_config"],
+        }
 
     def step(self) -> dict[str, Any]:
         scanned = self.scan_ledgers()
@@ -983,16 +1228,24 @@ class TelegramFillNotifier:
     def status_summary(self) -> dict[str, Any]:
         token, chat_id = self._credentials()
         cfg_ok, cfg_reason = validate_telegram_config(token, chat_id)
+        g_tok, g_cid = self._group_credentials()
+        g_ok, g_reason = validate_telegram_group_config(g_tok, g_cid)
         with closing(self._connect()) as db:
             by_status = dict(db.execute("SELECT status, count(*) FROM deliveries GROUP BY status").fetchall())
             by_market = dict(db.execute("SELECT market, count(*) FROM deliveries GROUP BY market").fetchall())
             seeded = [r[0] for r in db.execute("SELECT key FROM meta WHERE key LIKE 'seeded:%' ORDER BY key").fetchall()]
+            g_by_status = dict(db.execute("SELECT status, count(*) FROM group_deliveries GROUP BY status").fetchall())
+            g_seeded = [r[0] for r in db.execute("SELECT key FROM meta WHERE key LIKE 'seeded_group:%' ORDER BY key").fetchall()]
         return {
             "config_ready": cfg_ok,
             "config_status": cfg_reason,
             "seeded_markets": seeded,
             "by_status": by_status,
             "by_market": by_market,
+            "group_config_ready": g_ok,
+            "group_config_status": g_reason,
+            "group_seeded_markets": g_seeded,
+            "group_by_status": g_by_status,
         }
 
     def send_test(self) -> tuple[bool, str]:
@@ -1001,6 +1254,16 @@ class TelegramFillNotifier:
         if not cfg_ok:
             return False, cfg_reason
         outcome, msg_id, _, detail = self.sender(token, chat_id, format_test_message())
+        if outcome == "sent":
+            return True, f"sent (message_id={msg_id})"
+        return False, f"{outcome}: {sanitize_text(detail)}"
+
+    def send_group_test(self) -> tuple[bool, str]:
+        token, group_cid = self._group_credentials()
+        cfg_ok, cfg_reason = validate_telegram_group_config(token, group_cid)
+        if not cfg_ok:
+            return False, cfg_reason
+        outcome, msg_id, _, detail = self.group_sender(token, group_cid, format_group_test_message())
         if outcome == "sent":
             return True, f"sent (message_id={msg_id})"
         return False, f"{outcome}: {sanitize_text(detail)}"
@@ -1014,7 +1277,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser = argparse.ArgumentParser(description="MinhoView independent Telegram paper fill notifier")
     parser.add_argument("--once", action="store_true", help="Run one scan+dispatch cycle and exit.")
-    parser.add_argument("--send-test", action="store_true", help="Send one clearly labeled test message and exit.")
+    parser.add_argument("--send-test", action="store_true", help="Send one clearly labeled test message to personal chat and exit.")
+    parser.add_argument("--send-group-test", action="store_true", help="Send one clearly labeled test message to approved group chat and exit.")
     parser.add_argument("--status", action="store_true", help="Print sanitized notifier status JSON and exit.")
     parser.add_argument("--account-status", action="store_true", help="Print read-only 3-market paper account status and exit.")
     parser.add_argument("--interval", type=float, default=POLL_INTERVAL_SECONDS, help="Polling interval in seconds.")
@@ -1038,6 +1302,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": ok, "detail": msg}, ensure_ascii=False))
         return 0 if ok else 1
 
+    if args.send_group_test:
+        ok, msg = notifier.send_group_test()
+        print(json.dumps({"ok": ok, "detail": msg}, ensure_ascii=False))
+        return 0 if ok else 1
+
     if args.once:
         res = notifier.step()
         print(json.dumps(res, ensure_ascii=False))
@@ -1055,9 +1324,11 @@ def main(argv: list[str] | None = None) -> int:
 
     st = notifier.status_summary()
     LOGGER.info(
-        "MinhoView 텔레그램 체결 알림 서비스 시작: config_ready=%s (%s), poll=%.1fs",
+        "MinhoView 텔레그램 체결 알림 서비스 시작: personal=%s (%s), group=%s (%s), poll=%.1fs",
         st["config_ready"],
         st["config_status"],
+        st["group_config_ready"],
+        st["group_config_status"],
         max(0.5, float(args.interval)),
     )
     poll_sec = max(0.5, float(args.interval))
@@ -1065,15 +1336,15 @@ def main(argv: list[str] | None = None) -> int:
         try:
             res = notifier.step()
             sc, dp = res["scanned"], res["dispatched"]
-            if sc["seeded"] or sc["queued"] or dp["sent"] or dp["uncertain"] or dp["failed"]:
+            if (
+                sc["seeded"] or sc["queued"] or dp["sent"] or dp["uncertain"] or dp["failed"]
+                or sc["group_seeded"] or sc["group_queued"] or dp["group_sent"] or dp["group_uncertain"] or dp["group_failed"]
+            ):
                 LOGGER.info(
-                    "체결 알림 주기 처리: seeded=%d queued=%d sent=%d retry=%d uncertain=%d failed=%d",
-                    sc["seeded"],
-                    sc["queued"],
-                    dp["sent"],
-                    dp["retry"],
-                    dp["uncertain"],
-                    dp["failed"],
+                    "체결 알림 주기 처리: personal(seeded=%d queued=%d sent=%d retry=%d uncertain=%d failed=%d) "
+                    "group(seeded=%d queued=%d sent=%d retry=%d uncertain=%d failed=%d)",
+                    sc["seeded"], sc["queued"], dp["sent"], dp["retry"], dp["uncertain"], dp["failed"],
+                    sc["group_seeded"], sc["group_queued"], dp["group_sent"], dp["group_retry"], dp["group_uncertain"], dp["group_failed"],
                 )
         except Exception as exc:
             LOGGER.warning("체결 알림 주기 오류(%s): %s", type(exc).__name__, sanitize_text(exc))

@@ -829,3 +829,284 @@ def test_poll_commands_authorization_first_boot_seed_read_only_and_trade_rejecti
     assert r_fill["dispatched"]["sent"] == 1
     assert "[코인 | 모의 매수]" in sent[-1][1]
 
+
+def test_group_fill_message_format_all_3_markets_and_missing_values():
+    us_ledger = {
+        "initial_capital": 10_000.0,
+        "cash": 7_900.0,
+        "holdings": {"TSLA": {"shares": 5.0, "buy_price": 420.0, "current_price": 470.6}},
+    }
+    us_buy = tfn.format_group_fill_message(
+        "US",
+        {
+            "timestamp": "2027-01-25T23:45:00+09:00",
+            "side": "매수",
+            "ticker": "TSLA",
+            "name": "테슬라",
+            "fill_price": 420.0,
+            "quantity": 5.0,
+            "amount": 2100.0,
+        },
+        "BUY",
+        ledger=us_ledger,
+    )
+    assert us_buy == (
+        "[민호뷰 | 미국주식 | 모의매수]\n"
+        "2027.01.25 23:45 KST\n"
+        "TSLA | $420.00 × 5주\n"
+        "매수금액: $2,100.00\n"
+        "현금잔고: $7,900.00\n"
+        "계좌 누적수익률: +2.53%"
+    )
+
+    us_sell_ledger = {"initial_capital": 10_000.0, "cash": 10_150.0, "holdings": {}}
+    us_sell = tfn.format_group_fill_message(
+        "US",
+        {
+            "timestamp": "2027-01-30T23:40:00+09:00",
+            "side": "목표익절",
+            "ticker": "TSLA",
+            "fill_price": 450.0,
+            "quantity": 5.0,
+            "amount": 2250.0,
+            "realized_pnl": 150.0,
+            "return_pct": 7.1429,
+        },
+        "SELL",
+        ledger=us_sell_ledger,
+    )
+    assert "[민호뷰 | 미국주식 | 모의매도]" in us_sell
+    assert "매도금액: $2,250.00" in us_sell
+    assert "실현손익: $150.00" in us_sell
+    assert "수익률: +7.14%" in us_sell
+    assert "현금잔고: $10,150.00" in us_sell
+    assert "계좌 누적수익률: +1.50%" in us_sell
+
+    kr_buy = tfn.format_group_fill_message(
+        "KRX",
+        {
+            "timestamp": "2027-01-26T14:20:00+09:00",
+            "side": "매수",
+            "ticker": "005930",
+            "name": "삼성전자",
+            "fill_price": 70_000.0,
+            "quantity": 10.0,
+            "amount": 700_000.0,
+        },
+        "BUY",
+        ledger={"initial_capital": 10_000_000.0, "cash": 9_300_000.0, "holdings": {"005930": {"shares": 10, "buy_price": 70_000.0, "current_price": 70_000.0}}},
+    )
+    assert "[민호뷰 | 한국주식 | 모의매수]" in kr_buy
+    assert "005930 삼성전자 | 70,000원 × 10주" in kr_buy
+    assert "현금잔고: 9,300,000원" in kr_buy
+
+    coin_buy = tfn.format_group_fill_message(
+        "UPBIT",
+        {
+            "timestamp": "2027-01-27T09:05:00+09:00",
+            "side": "매수",
+            "ticker": "KRW-BTC",
+            "fill_price": 100_000_000.0,
+            "quantity": 0.0123456,
+            "amount": 1_234_560.0,
+        },
+        "BUY",
+        ledger={"initial_capital": 10_000_000.0, "cash": 8_765_440.0, "holdings": {"KRW-BTC": {"shares": 0.0123456, "buy_price": 100_000_000.0, "current_price": 100_000_000.0}}},
+    )
+    assert "[민호뷰 | 코인 | 모의매수]" in coin_buy
+    assert "KRW-BTC | 100,000,000원 × 0.0123456개" in coin_buy
+
+    # Missing ledger or NaN fields render strictly as 미확인 (never fabricated)
+    missing = tfn.format_group_fill_message(
+        "US",
+        {"timestamp": "bad", "side": "손절", "ticker": "NVDA", "fill_price": float("nan")},
+        "SELL",
+        ledger=None,
+    )
+    assert "현금잔고: 미확인" in missing
+    assert "계좌 누적수익률: 미확인" in missing
+    assert "실현손익: 미확인" in missing
+    assert "테스트" in tfn.format_group_test_message()
+    assert "모의" in tfn.format_group_test_message()
+
+
+def test_dual_personal_and_group_delivery_fault_isolation_and_command_blocking(tmp_path, monkeypatch):
+    VALID_GROUP_ID = "-1001234567890"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    db_path = tmp_path / "notifier.sqlite3"
+
+    # Initial historical fill (must NEVER be sent to either personal or newly attached group)
+    _write_ledger(
+        data_dir,
+        "KRX",
+        {
+            "initial_capital": 10_000_000.0,
+            "cash": 9_300_000.0,
+            "holdings": {"005930": {"shares": 10, "buy_price": 70_000.0, "current_price": 70_000.0}},
+            "trade_logs": [
+                {
+                    "timestamp": "2026-12-30T10:00:00+09:00",
+                    "side": "매수",
+                    "ticker": "005930",
+                    "name": "삼성전자",
+                    "fill_price": 70_000.0,
+                    "quantity": 10.0,
+                    "amount": 700_000.0,
+                }
+            ],
+        },
+    )
+    _write_ledger(data_dir, "US", {"initial_capital": 10_000.0, "cash": 10_000.0, "holdings": {}, "trade_logs": []})
+    _write_ledger(data_dir, "UPBIT", {"initial_capital": 10_000_000.0, "cash": 10_000_000.0, "holdings": {}, "trade_logs": []})
+
+    personal_sent: list[tuple[str, str]] = []
+    group_sent: list[tuple[str, str]] = []
+    group_outcomes = [
+        ("retry", None, 10, "HTTP 429: Too Many Requests"),
+        ("sent", 901, None, "ok"),
+    ]
+
+    def fake_personal_send(token: str, chat_id: str, text: str):
+        personal_sent.append((chat_id, text))
+        return "sent", 100 + len(personal_sent), None, "ok"
+
+    def fake_group_send(token: str, chat_id: str, text: str):
+        outcome = group_outcomes.pop(0) if group_outcomes else ("sent", 999, None, "ok")
+        if outcome[0] == "sent":
+            group_sent.append((chat_id, text))
+        return outcome
+
+    now = [1_798_900_000.0]
+    notifier = tfn.TelegramFillNotifier(
+        data_dir=data_dir,
+        db_path=db_path,
+        token=VALID_TOKEN,
+        chat_id=VALID_CHAT_ID,
+        group_chat_id=VALID_GROUP_ID,
+        sender=fake_personal_send,
+        group_sender=fake_group_send,
+        clock=lambda: now[0],
+    )
+
+    # 1) First boot seeds BOTH personal and group without sending historical fill
+    r0 = notifier.step()
+    assert r0["scanned"]["seeded"] == 1
+    assert r0["scanned"]["group_seeded"] == 1
+    assert personal_sent == []
+    assert group_sent == []
+
+    # 2) New US fill: personal succeeds immediately while group hits 429 retry (independent!)
+    _write_ledger(
+        data_dir,
+        "US",
+        {
+            "initial_capital": 10_000.0,
+            "cash": 7_900.0,
+            "holdings": {"TSLA": {"shares": 5.0, "buy_price": 420.0, "current_price": 420.0}},
+            "trade_logs": [
+                {
+                    "timestamp": "2027-01-25T23:45:00+09:00",
+                    "side": "매수",
+                    "ticker": "TSLA",
+                    "fill_price": 420.0,
+                    "quantity": 5.0,
+                    "amount": 2100.0,
+                }
+            ],
+        },
+    )
+    r1 = notifier.step()
+    assert r1["dispatched"]["sent"] == 1
+    assert r1["dispatched"]["group_retry"] == 1
+    assert len(personal_sent) == 1 and "[미국주식 | 모의 매수]" in personal_sent[0][1]
+    assert len(group_sent) == 0
+
+    # After 12s, ONLY group retries and succeeds; personal is NOT duplicated!
+    now[0] += 12.0
+    r2 = notifier.step()
+    assert r2["dispatched"]["sent"] == 0
+    assert r2["dispatched"]["group_sent"] == 1
+    assert len(personal_sent) == 1
+    assert len(group_sent) == 1
+    assert group_sent[0][0] == VALID_GROUP_ID
+    assert "[민호뷰 | 미국주식 | 모의매수]" in group_sent[0][1]
+    assert "현금잔고: $7,900.00" in group_sent[0][1]
+
+    # 3) Group sender crash exception must NEVER affect personal notification delivery
+    notifier.group_sender = lambda *_a: (_ for _ in ()).throw(RuntimeError("group socket boom"))
+    _write_ledger(
+        data_dir,
+        "UPBIT",
+        {
+            "initial_capital": 10_000_000.0,
+            "cash": 9_000_000.0,
+            "holdings": {"KRW-BTC": {"shares": 0.01, "buy_price": 100_000_000.0, "current_price": 100_000_000.0}},
+            "trade_logs": [
+                {
+                    "timestamp": "2027-01-26T09:05:00+09:00",
+                    "side": "매수",
+                    "ticker": "KRW-BTC",
+                    "fill_price": 100_000_000.0,
+                    "quantity": 0.01,
+                    "amount": 1_000_000.0,
+                }
+            ],
+        },
+    )
+    r3 = notifier.step()
+    assert r3["dispatched"]["sent"] == 1
+    assert r3["dispatched"]["group_uncertain"] == 1
+    assert len(personal_sent) == 2
+
+    # 4) Restart preserves both personal & group state (zero duplicates) + recovers sending->uncertain in group_deliveries
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """INSERT INTO group_deliveries
+               (fill_id, market, direction, ticker, event_ts, message, status, attempts, next_attempt_at, created_at)
+               VALUES ('g-crash-1', 'US', 'BUY', 'NVDA', '2027-01-26T23:40:00+09:00', 'msg', 'sending', 1, 0, 1)"""
+        )
+    restarted = tfn.TelegramFillNotifier(
+        data_dir=data_dir,
+        db_path=db_path,
+        token=VALID_TOKEN,
+        chat_id=VALID_CHAT_ID,
+        group_chat_id=VALID_GROUP_ID,
+        sender=fake_personal_send,
+        group_sender=fake_group_send,
+        clock=lambda: now[0] + 5.0,
+    )
+    assert restarted.recover_interrupted() == 1
+    r4 = restarted.step()
+    assert r4["dispatched"]["sent"] == 0
+    assert r4["dispatched"]["group_sent"] == 0
+
+    # 5) Group commands (even from approved group!) are strictly blocked; config rejects positive IDs
+    assert tfn.validate_telegram_group_config(VALID_TOKEN, VALID_CHAT_ID)[0] is False
+    assert tfn.validate_telegram_group_config(VALID_TOKEN, "")[0] is False
+    assert tfn.validate_telegram_group_config(VALID_TOKEN, VALID_GROUP_ID)[0] is True
+
+    monkeypatch.setenv("TELEGRAM_GROUP_CHAT_ID", VALID_GROUP_ID)
+    assert VALID_GROUP_ID not in tfn.sanitize_text(f"err chat={VALID_GROUP_ID}")
+
+    batches = [
+        [],  # first boot seed offset
+        [
+            {"update_id": 21, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": int(VALID_CHAT_ID), "is_bot": False}, "text": "계좌현황"}},
+            {"update_id": 22, "message": {"chat": {"id": int(VALID_GROUP_ID), "type": "supergroup"}, "from": {"id": int(VALID_CHAT_ID), "is_bot": False}, "text": "매수 삼성전자"}},
+            {"update_id": 23, "message": {"chat": {"id": -1009999999999, "type": "supergroup"}, "from": {"id": 555, "is_bot": False}, "text": "/start"}},
+        ],
+    ]
+    restarted.update_fetcher = lambda _t, _o: batches.pop(0) if batches else []
+    restarted.poll_commands()  # seed offset
+    cmd_res = restarted.poll_commands()
+    assert cmd_res["unauthorized"] == 3
+    assert cmd_res["replied"] == 0
+    assert cmd_res["rejected_trade"] == 0
+
+    # 6) Group test message sends cleanly ONLY when group_chat_id is valid negative ID
+    ok_g, detail_g = restarted.send_group_test()
+    assert ok_g is True
+    assert "sent" in detail_g
+
+
