@@ -490,3 +490,342 @@ def test_retry_429_backoff_uncertain_crash_recovery_and_credential_guards(tmp_pa
     assert VALID_TOKEN not in redacted
     assert "bot[REDACTED]" in redacted
     assert "테스트" in tfn.format_test_message()
+
+
+def test_format_account_status_all_three_markets_and_missing_fields():
+    ledgers = {
+        "KRX": {
+            "initial_capital": 10_000_000.0,
+            "cash": 9_216_834.79,
+            "holdings": {
+                "010120": {
+                    "ticker": "010120",
+                    "name": "LS ELECTRIC",
+                    "shares": 2,
+                    "buy_price": 156_509.48,
+                    "current_price": 156_700.0,
+                },
+                "009420": {
+                    "ticker": "009420",
+                    "name": "한올바이오파마",
+                    "shares": 5,
+                    "buy_price": 61_743.19,
+                    "current_price": 62_400.0,
+                },
+            },
+            "session": {"checked": "2026-12-31T11:57:03+09:00"},
+        },
+        "US": {
+            "initial_capital": 10_000.0,
+            "cash": 6_000.0446,
+            "holdings": {
+                "MA": {
+                    "ticker": "MA",
+                    "name": "마스터카드",
+                    "shares": 2.9182,
+                    "buy_price": 684.86,
+                    "current_price": 664.335,
+                },
+                "AMZN": {
+                    "ticker": "AMZN",
+                    "name": "아마존",
+                    "shares": 7.3249,
+                    "buy_price": 272.85,
+                    "current_price": 269.97,
+                },
+            },
+            "session": {
+                "checked": "2026-12-31T15:59:05-05:00",
+                "quotes_at": 1798750758.93,
+            },
+        },
+        "UPBIT": {
+            "initial_capital": 10_000_000.0,
+            "cash": 9_000_000.0,
+            "holdings": {
+                "KRW-BTC": {
+                    "ticker": "KRW-BTC",
+                    "name": "비트코인",
+                    "shares": 0.0123456,
+                    "buy_price": 100_000_000.0,
+                    "current_price": 105_000_000.0,
+                }
+            },
+            "session": {"checked": "2027-01-01T14:33:04+09:00"},
+        },
+    }
+
+    now = datetime.fromisoformat("2027-01-01T14:35:00+09:00")
+    msg = tfn.format_account_status_message(ledgers, now=now)
+
+    assert "[MinhoView | 모의투자 계좌현황]" in msg
+    assert "조회 27.01.01 14:35 KST (모의투자 · 읽기 전용)" in msg
+
+    # KRX: cash 9,216,834.79 + 313,400 + 312,000 = 9,842,234.79 (-1.58%)
+    assert "■ 한국주식 (모의)" in msg
+    assert "시세갱신: 26.12.31 11:57 KST" in msg
+    assert "누적수익률: -1.58% | 평가자산: 9,842,235원 | 현금: 9,216,835원" in msg
+    assert "• 010120 LS ELECTRIC | 2주" in msg
+    assert "평단 156,509원 · 현재가 156,700원 (+0.12%)" in msg
+    assert "• 009420 한올바이오파마 | 5주" in msg
+    assert "평단 61,743원 · 현재가 62,400원 (+1.06%)" in msg
+
+    # US: cash 6000.0446 + 1938.662397 + 1977.503253 = 9916.21025 (-0.84%)
+    assert "■ 미국주식 (모의)" in msg
+    assert "시세갱신: 27.01.01 05:59 KST" in msg
+    assert "누적수익률: -0.84% | 평가자산: $9,916.21 | 현금: $6,000.04" in msg
+    assert "• MA 마스터카드 | 2.9182주" in msg
+    assert "평단 $684.86 · 현재가 $664.34 (-3.00%)" in msg
+    assert "• AMZN 아마존 | 7.3249주" in msg
+    assert "평단 $272.85 · 현재가 $269.97 (-1.06%)" in msg
+
+    # UPBIT: cash 9,000,000 + 0.0123456 * 105,000,000 = 10,296,288 (+2.96%)
+    assert "■ 코인 (모의)" in msg
+    assert "시세갱신: 27.01.01 14:33 KST" in msg
+    assert "누적수익률: +2.96% | 평가자산: 10,296,288원 | 현금: 9,000,000원" in msg
+    assert "• KRW-BTC 비트코인 | 0.0123456개" in msg
+    assert "평단 100,000,000원 · 현재가 105,000,000원 (+5.00%)" in msg
+
+    # Missing current_price and missing ledger render explicitly as 미확인
+    partial_msg = tfn.format_account_status_message(
+        {
+            "KRX": {
+                "initial_capital": 10_000_000.0,
+                "cash": 5_000_000.0,
+                "holdings": {"005930": {"name": "삼성전자", "shares": 10, "buy_price": 70_000.0}},
+            },
+            "US": None,
+            "UPBIT": {"initial_capital": 10_000_000.0, "cash": 10_000_000.0, "holdings": {}},
+        },
+        now=now,
+    )
+    assert "평가자산: 미확인" in partial_msg
+    assert "현재가 미확인 (미확인)" in partial_msg
+    assert "장부 상태: 미확인" in partial_msg
+    assert "보유종목: 없음" in partial_msg
+
+    # Splitting long messages preserves all lines within max_chars
+    long_text = "\n".join(f"line-{i:03d}-" + ("x" * 40) for i in range(120))
+    chunks = tfn.split_telegram_message(long_text, max_chars=500)
+    assert len(chunks) > 1
+    assert all(len(c) <= 500 for c in chunks)
+    assert "\n".join(chunks) == long_text
+
+
+def test_poll_commands_authorization_first_boot_seed_read_only_and_trade_rejection(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    db_path = tmp_path / "notifier.sqlite3"
+
+    kr_path = _write_ledger(
+        data_dir,
+        "KRX",
+        {
+            "initial_capital": 10_000_000.0,
+            "cash": 10_000_000.0,
+            "holdings": {},
+            "trade_logs": [],
+            "session": {"checked": "2027-01-01T14:00:00+09:00"},
+        },
+    )
+    us_path = _write_ledger(
+        data_dir,
+        "US",
+        {
+            "initial_capital": 10_000.0,
+            "cash": 10_000.0,
+            "holdings": {},
+            "trade_logs": [],
+            "session": {"checked": "2027-01-01T05:59:00+09:00"},
+        },
+    )
+    up_path = _write_ledger(
+        data_dir,
+        "UPBIT",
+        {
+            "initial_capital": 10_000_000.0,
+            "cash": 10_000_000.0,
+            "holdings": {},
+            "trade_logs": [],
+            "session": {"checked": "2027-01-01T14:30:00+09:00"},
+        },
+    )
+    snapshots_before = {p: p.read_bytes() for p in (kr_path, us_path, up_path)}
+
+    sent: list[tuple[str, str]] = []
+    seen_offsets: list[int | None] = []
+    batches: list[list[dict]] = [
+        # Batch 1 (first boot): historical '계좌현황' must be seeded, NOT answered
+        [
+            {
+                "update_id": 10,
+                "message": {
+                    "chat": {"id": int(VALID_CHAT_ID), "type": "private"},
+                    "from": {"id": int(VALID_CHAT_ID), "is_bot": False},
+                    "text": "계좌현황",
+                },
+            }
+        ],
+        # Batch 2: unauthorized users/groups/bots must be ignored with 0 replies
+        [
+            {
+                "update_id": 11,
+                "message": {
+                    "chat": {"id": 111222333, "type": "private"},
+                    "from": {"id": 111222333, "is_bot": False},
+                    "text": "계좌현황",
+                },
+            },
+            {
+                "update_id": 12,
+                "message": {
+                    "chat": {"id": -100999888, "type": "supergroup"},
+                    "from": {"id": int(VALID_CHAT_ID), "is_bot": False},
+                    "text": "계좌현황",
+                },
+            },
+            {
+                "update_id": 13,
+                "message": {
+                    "chat": {"id": int(VALID_CHAT_ID), "type": "private"},
+                    "from": {"id": int(VALID_CHAT_ID), "is_bot": True},
+                    "text": "계좌현황",
+                },
+            },
+        ],
+        # Batch 3: authorized '계좌현황' + casual message
+        [
+            {
+                "update_id": 14,
+                "message": {
+                    "chat": {"id": int(VALID_CHAT_ID), "type": "private"},
+                    "from": {"id": int(VALID_CHAT_ID), "is_bot": False},
+                    "text": "안녕",
+                },
+            },
+            {
+                "update_id": 15,
+                "message": {
+                    "chat": {"id": int(VALID_CHAT_ID), "type": "private"},
+                    "from": {"id": int(VALID_CHAT_ID), "is_bot": False},
+                    "text": " 계좌 현황 ",
+                },
+            },
+        ],
+        # Batch 4: authorized trading commands -> explicit refusal, zero ledger write
+        [
+            {
+                "update_id": 16,
+                "message": {
+                    "chat": {"id": int(VALID_CHAT_ID), "type": "private"},
+                    "from": {"id": int(VALID_CHAT_ID), "is_bot": False},
+                    "text": "매수 삼성전자 10주",
+                },
+            },
+            {
+                "update_id": 17,
+                "message": {
+                    "chat": {"id": int(VALID_CHAT_ID), "type": "private"},
+                    "from": {"id": int(VALID_CHAT_ID), "is_bot": False},
+                    "text": "/sell TSLA",
+                },
+            },
+        ],
+        # Batch 5 (after restart): empty
+        [],
+    ]
+
+    def fake_send(token: str, chat_id: str, text: str):
+        sent.append((chat_id, text))
+        return "sent", 500 + len(sent), None, "ok"
+
+    def fake_fetch(token: str, offset: int | None):
+        seen_offsets.append(offset)
+        return batches.pop(0) if batches else []
+
+    notifier = tfn.TelegramFillNotifier(
+        data_dir=data_dir,
+        db_path=db_path,
+        token=VALID_TOKEN,
+        chat_id=VALID_CHAT_ID,
+        sender=fake_send,
+        update_fetcher=fake_fetch,
+        clock=lambda: 1_798_781_700.0,
+    )
+
+    # First boot seeds offset=11 without replying
+    r0 = notifier.poll_commands()
+    assert r0["seeded"] == 1
+    assert r0["replied"] == 0
+    assert sent == []
+    assert seen_offsets == [None]
+
+    # Unauthorized chats get zero replies
+    r1 = notifier.poll_commands()
+    assert r1["unauthorized"] == 3
+    assert r1["replied"] == 0
+    assert sent == []
+    assert seen_offsets[-1] == 11
+
+    # Authorized '계좌 현황' gets 3-market paper status reply; '안녕' ignored
+    r2 = notifier.poll_commands()
+    assert r2["replied"] == 1
+    assert r2["ignored"] == 1
+    assert len(sent) == 1
+    assert sent[0][0] == VALID_CHAT_ID
+    assert "[MinhoView | 모의투자 계좌현황]" in sent[0][1]
+    assert "■ 한국주식 (모의)" in sent[0][1]
+    assert "■ 미국주식 (모의)" in sent[0][1]
+    assert "■ 코인 (모의)" in sent[0][1]
+
+    # Trading commands are rejected (deduped to 1 notice per batch)
+    r3 = notifier.poll_commands()
+    assert r3["rejected_trade"] == 1
+    assert len(sent) == 2
+    assert "매매·주문 명령은 지원하지 않습니다" in sent[1][1]
+
+    # Restart preserves persisted offset=18 and does not re-reply
+    restarted = tfn.TelegramFillNotifier(
+        data_dir=data_dir,
+        db_path=db_path,
+        token=VALID_TOKEN,
+        chat_id=VALID_CHAT_ID,
+        sender=fake_send,
+        update_fetcher=fake_fetch,
+        clock=lambda: 1_798_781_710.0,
+    )
+    r4 = restarted.poll_commands()
+    assert seen_offsets[-1] == 18
+    assert r4["seeded"] == 0
+    assert r4["replied"] == 0
+    assert len(sent) == 2
+
+    # Strictly read-only: ledger files untouched byte-for-byte
+    for p, before in snapshots_before.items():
+        assert p.read_bytes() == before
+
+    # Existing fill alerts continue operating unaffected alongside command polling
+    restarted.step()  # seed fills
+    _write_ledger(
+        data_dir,
+        "UPBIT",
+        {
+            "initial_capital": 10_000_000.0,
+            "cash": 9_000_000.0,
+            "holdings": {},
+            "trade_logs": [
+                {
+                    "timestamp": "2027-01-02T09:05:00+09:00",
+                    "side": "매수",
+                    "ticker": "KRW-BTC",
+                    "fill_price": 100_000_000.0,
+                    "quantity": 0.01,
+                    "amount": 1_000_000.0,
+                }
+            ],
+        },
+    )
+    r_fill = restarted.step()
+    assert r_fill["dispatched"]["sent"] == 1
+    assert "[코인 | 모의 매수]" in sent[-1][1]
+

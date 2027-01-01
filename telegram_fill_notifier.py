@@ -50,6 +50,33 @@ MARKET_LABELS: dict[str, str] = {
 BUY_SIDES = {"매수", "BUY"}
 SELL_KEYWORDS = ("매도", "손절", "익절", "청산", "SELL")
 
+ACCOUNT_STATUS_COMMANDS = {"계좌현황", "/계좌현황"}
+TRADE_COMMAND_FIRST_TOKENS = {
+    "/buy",
+    "/sell",
+    "/order",
+    "/trade",
+    "/close",
+    "buy",
+    "sell",
+    "order",
+    "trade",
+    "매수",
+    "매도",
+    "주문",
+    "청산",
+    "손절",
+    "익절",
+}
+TRADE_COMMAND_PREFIXES = ("매수", "매도", "주문", "청산", "손절", "익절")
+TRADE_REJECT_MESSAGE = (
+    "[MinhoView | 읽기 전용 안내]\n"
+    "매매·주문 명령은 지원하지 않습니다.\n"
+    "모의계좌 조회는 '계좌현황' 메시지를 보내주세요."
+)
+COMMAND_OFFSET_META_KEY = "telegram_update_offset"
+TELEGRAM_MAX_MESSAGE_CHARS = 3900
+
 POLL_INTERVAL_SECONDS = 2.0
 MAX_DELIVERY_ATTEMPTS = 5
 BACKOFF_SCHEDULE_SECONDS: tuple[int, ...] = (5, 15, 45, 120, 300)
@@ -137,11 +164,22 @@ def _finite_float(val: Any) -> float | None:
 
 
 def _format_kst_time(raw_ts: Any) -> str:
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) and raw_ts > 0:
+        return datetime.fromtimestamp(float(raw_ts), tz=KST).strftime("%y.%m.%d %H:%M KST")
     if not raw_ts or not isinstance(raw_ts, str):
         return "미확인"
+    cleaned = raw_ts.strip()
+    if not cleaned:
+        return "미확인"
     try:
-        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
     except ValueError:
+        if len(cleaned) == 8 and cleaned.isdigit():
+            try:
+                dt = datetime.strptime(cleaned, "%Y%m%d")
+                return dt.strftime("%y.%m.%d")
+            except ValueError:
+                return "미확인"
         return "미확인"
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=KST)
@@ -266,6 +304,251 @@ def format_test_message(now: datetime | None = None) -> str:
     )
 
 
+def _extract_quote_updated_at(ledger: dict[str, Any] | None) -> str:
+    if not isinstance(ledger, dict):
+        return "미확인"
+    session = ledger.get("session") if isinstance(ledger.get("session"), dict) else {}
+    for candidate in (
+        session.get("quotes_at"),
+        session.get("checked"),
+        session.get("last_scan"),
+        ledger.get("last_updated_date"),
+    ):
+        formatted = _format_kst_time(candidate)
+        if formatted != "미확인":
+            return formatted
+    return "미확인"
+
+
+def _display_holding_symbol(ticker: str, holding: dict[str, Any]) -> str:
+    tk = str(holding.get("ticker") or ticker or "").strip()
+    name = str(holding.get("name") or "").strip()
+    if tk and name and name != tk:
+        return f"{tk} {name}"
+    return tk or name or "미확인"
+
+
+def summarize_paper_account(market: str, ledger: dict[str, Any] | None) -> dict[str, Any]:
+    """Read-only summary of one paper trading account ledger (no AI calls, no writes)."""
+    if not isinstance(ledger, dict):
+        return {
+            "market": market,
+            "available": False,
+            "quote_updated_at": "미확인",
+            "cash": None,
+            "equity": None,
+            "cumulative_return_pct": None,
+            "holdings": [],
+        }
+
+    cash = _finite_float(ledger.get("cash"))
+    initial_capital = _finite_float(ledger.get("initial_capital"))
+    holdings_raw = ledger.get("holdings") if isinstance(ledger.get("holdings"), dict) else {}
+
+    holdings_list: list[dict[str, Any]] = []
+    holdings_value = 0.0
+    all_holdings_priced = True
+
+    for raw_ticker, pos in holdings_raw.items():
+        if not isinstance(pos, dict):
+            continue
+        shares = _finite_float(pos.get("shares"))
+        if shares is None or shares <= 0:
+            continue
+        buy_price = _finite_float(pos.get("buy_price"))
+        current_price = _finite_float(pos.get("current_price"))
+        if current_price is not None and current_price > 0:
+            valuation: float | None = shares * current_price
+            holdings_value += valuation
+            pnl_pct = (
+                ((current_price / buy_price) - 1.0) * 100.0
+                if (buy_price is not None and buy_price > 0)
+                else None
+            )
+        else:
+            valuation = None
+            pnl_pct = None
+            all_holdings_priced = False
+        holdings_list.append(
+            {
+                "ticker": str(pos.get("ticker") or raw_ticker),
+                "symbol": _display_holding_symbol(str(raw_ticker), pos),
+                "shares": shares,
+                "buy_price": buy_price,
+                "current_price": current_price,
+                "valuation": valuation,
+                "pnl_pct": pnl_pct,
+            }
+        )
+
+    holdings_list.sort(
+        key=lambda item: (
+            item["valuation"] is None,
+            -(item["valuation"] or 0.0),
+            item["ticker"],
+        )
+    )
+
+    if cash is not None and all_holdings_priced:
+        equity: float | None = cash + holdings_value
+    else:
+        equity = None
+
+    cumulative_return_pct: float | None = None
+    if equity is not None and initial_capital is not None and initial_capital > 0:
+        cumulative_return_pct = ((equity / initial_capital) - 1.0) * 100.0
+
+    return {
+        "market": market,
+        "available": True,
+        "quote_updated_at": _extract_quote_updated_at(ledger),
+        "cash": cash,
+        "equity": equity,
+        "cumulative_return_pct": cumulative_return_pct,
+        "holdings": holdings_list,
+    }
+
+
+def format_account_status_message(
+    ledgers: dict[str, dict[str, Any] | None],
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Format a read-only paper-account status reply across all 3 markets."""
+    queried_at = (now or datetime.now(KST)).astimezone(KST).strftime("%y.%m.%d %H:%M KST")
+    lines = [
+        "[MinhoView | 모의투자 계좌현황]",
+        f"조회 {queried_at} (모의투자 · 읽기 전용)",
+    ]
+    for market in ("KRX", "US", "UPBIT"):
+        label = MARKET_LABELS.get(market, market)
+        summary = summarize_paper_account(market, ledgers.get(market))
+        lines.append("")
+        lines.append(f"■ {label} (모의)")
+        if not summary["available"]:
+            lines.append("장부 상태: 미확인")
+            continue
+        lines.append(f"시세갱신: {summary['quote_updated_at']}")
+        ret_txt = _format_return_pct(summary["cumulative_return_pct"])
+        eq_txt = _format_money(summary["equity"], market, allow_sub_krw=False)
+        cash_txt = _format_money(summary["cash"], market, allow_sub_krw=False)
+        lines.append(f"누적수익률: {ret_txt} | 평가자산: {eq_txt} | 현금: {cash_txt}")
+        holdings = summary["holdings"]
+        if not holdings:
+            lines.append("보유종목: 없음")
+        else:
+            lines.append(f"보유종목 ({len(holdings)}):")
+            for item in holdings:
+                qty_txt = _format_quantity(item["shares"], market)
+                avg_txt = _format_money(item["buy_price"], market, allow_sub_krw=True)
+                cur_txt = _format_money(item["current_price"], market, allow_sub_krw=True)
+                pnl_txt = _format_return_pct(item["pnl_pct"])
+                lines.append(f"• {item['symbol']} | {qty_txt}")
+                lines.append(f"  평단 {avg_txt} · 현재가 {cur_txt} ({pnl_txt})")
+    return "\n".join(lines)
+
+
+def split_telegram_message(text: str, max_chars: int = TELEGRAM_MAX_MESSAGE_CHARS) -> list[str]:
+    """Split a long Telegram message cleanly along line boundaries."""
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    buf: list[str] = []
+    cur_len = 0
+    for line in text.splitlines():
+        add_len = len(line) + (1 if buf else 0)
+        if buf and cur_len + add_len > max_chars:
+            chunks.append("\n".join(buf))
+            buf = [line]
+            cur_len = len(line)
+        else:
+            buf.append(line)
+            cur_len += add_len
+    if buf:
+        chunks.append("\n".join(buf))
+    return chunks
+
+
+def classify_incoming_command(text: Any) -> str | None:
+    """Classify an authorized user's message into read-only status, rejected trade, or ignore."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw:
+        return None
+    compact = re.sub(r"\s+", "", raw)
+    if compact in ACCOUNT_STATUS_COMMANDS:
+        return "account_status"
+    first_token = raw.split()[0].lower()
+    if first_token in TRADE_COMMAND_FIRST_TOKENS or any(compact.startswith(p) for p in TRADE_COMMAND_PREFIXES):
+        return "trade_rejected"
+    return None
+
+
+def is_authorized_private_message(update: Any, allowed_chat_id: str) -> dict[str, Any] | None:
+    """Return the message dict only if it came from the single registered personal private chat."""
+    cid_str = str(allowed_chat_id or "").strip()
+    if not cid_str.isdigit() or int(cid_str) <= 0:
+        return None
+    if not isinstance(update, dict):
+        return None
+    msg = update.get("message")
+    if not isinstance(msg, dict):
+        return None
+    chat = msg.get("chat")
+    if not isinstance(chat, dict):
+        return None
+    if chat.get("type") != "private":
+        return None
+    chat_id = chat.get("id")
+    if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id <= 0:
+        return None
+    if str(chat_id) != cid_str:
+        return None
+    sender = msg.get("from")
+    if isinstance(sender, dict) and sender.get("is_bot") is True:
+        return None
+    return msg
+
+
+def fetch_telegram_updates(
+    token: str,
+    offset: int | None = None,
+    *,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+) -> list[dict[str, Any]] | None:
+    """Non-blocking Telegram getUpdates poll (returns None on transport/API error)."""
+    tok = str(token or "").strip()
+    if not _TOKEN_FORMAT_RE.match(tok):
+        return None
+    url = f"https://api.telegram.org/bot{tok}/getUpdates"
+    payload: dict[str, Any] = {
+        "limit": 50,
+        "timeout": 0,
+        "allowed_updates": ["message"],
+    }
+    if offset is not None:
+        payload["offset"] = int(offset)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    opener = build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(262144)
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict) and data.get("ok") is True and isinstance(data.get("result"), list):
+                return [item for item in data["result"] if isinstance(item, dict)]
+            return None
+    except Exception as exc:
+        LOGGER.warning("텔레그램 수신 확인 실패(%s): %s", type(exc).__name__, sanitize_text(exc))
+        return None
+
+
 def send_telegram_bot_message(
     token: str,
     chat_id: str,
@@ -353,6 +636,7 @@ class TelegramFillNotifier:
         token: str | None = None,
         chat_id: str | None = None,
         sender: Callable[[str, str, str], tuple[str, int | None, int | None, str]] = send_telegram_bot_message,
+        update_fetcher: Callable[[str, int | None], list[dict[str, Any]] | None] = fetch_telegram_updates,
         clock: Callable[[], float] = time.time,
         max_attempts: int = MAX_DELIVERY_ATTEMPTS,
     ) -> None:
@@ -362,6 +646,7 @@ class TelegramFillNotifier:
         self._token_override = token
         self._chat_id_override = chat_id
         self.sender = sender
+        self.update_fetcher = update_fetcher
         self.clock = clock
         self.max_attempts = max(1, int(max_attempts))
         self._init_db()
@@ -396,19 +681,121 @@ class TelegramFillNotifier:
             )
             return int(cur.rowcount)
 
-    def _read_trade_logs(self, market: str) -> list[dict[str, Any]] | None:
+    def _read_ledger(self, market: str) -> dict[str, Any] | None:
         path = self.data_dir / self.ledger_files[market]
         if not path.is_file():
-            return []
+            return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             LOGGER.warning("%s 장부 읽기 보류(%s)", market, type(exc).__name__)
             return None
-        logs = data.get("trade_logs") if isinstance(data, dict) else None
+        return data if isinstance(data, dict) else None
+
+    def _read_trade_logs(self, market: str) -> list[dict[str, Any]] | None:
+        path = self.data_dir / self.ledger_files[market]
+        if not path.is_file():
+            return []
+        data = self._read_ledger(market)
+        if data is None:
+            return None
+        logs = data.get("trade_logs")
         if not isinstance(logs, list):
             return []
         return [item for item in logs if isinstance(item, dict)]
+
+    def build_account_status_message(self, *, now: datetime | None = None) -> str:
+        """Build a read-only 3-market paper account status report from existing ledgers."""
+        ledgers = {market: self._read_ledger(market) for market in self.ledger_files}
+        dt = now if now is not None else datetime.fromtimestamp(self.clock(), tz=KST)
+        return format_account_status_message(ledgers, now=dt)
+
+    def poll_commands(self) -> dict[str, int]:
+        """Poll incoming Telegram messages and answer read-only '계좌현황' for the registered personal chat only."""
+        counts = {
+            "seeded": 0,
+            "replied": 0,
+            "rejected_trade": 0,
+            "ignored": 0,
+            "unauthorized": 0,
+            "errors": 0,
+        }
+        token, chat_id = self._credentials()
+        cfg_ok, _ = validate_telegram_config(token, chat_id)
+        if not cfg_ok:
+            return counts
+
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT value FROM meta WHERE key=?", (COMMAND_OFFSET_META_KEY,)).fetchone()
+        stored_offset = int(row["value"]) if (row is not None and str(row["value"]).isdigit()) else None
+
+        updates = self.update_fetcher(token, stored_offset)
+        if updates is None:
+            counts["errors"] += 1
+            return counts
+
+        max_update_id: int | None = None
+        for upd in updates:
+            uid = upd.get("update_id")
+            if isinstance(uid, int) and not isinstance(uid, bool):
+                if max_update_id is None or uid > max_update_id:
+                    max_update_id = uid
+
+        # First run: advance offset past any historical messages without replying
+        if stored_offset is None:
+            next_offset = (max_update_id + 1) if max_update_id is not None else 0
+            with closing(self._connect()) as db, db:
+                db.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                    (COMMAND_OFFSET_META_KEY, str(next_offset)),
+                )
+            counts["seeded"] = len(updates)
+            return counts
+
+        if not updates:
+            return counts
+
+        next_offset = max(stored_offset, (max_update_id + 1) if max_update_id is not None else stored_offset)
+        with closing(self._connect()) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (COMMAND_OFFSET_META_KEY, str(next_offset)),
+            )
+
+        need_account_status = False
+        need_trade_reject = False
+        for upd in updates:
+            msg = is_authorized_private_message(upd, chat_id)
+            if msg is None:
+                counts["unauthorized"] += 1
+                continue
+            cmd = classify_incoming_command(msg.get("text"))
+            if cmd == "account_status":
+                need_account_status = True
+            elif cmd == "trade_rejected":
+                need_trade_reject = True
+            else:
+                counts["ignored"] += 1
+
+        if need_account_status:
+            report = self.build_account_status_message()
+            all_ok = True
+            for chunk in split_telegram_message(report):
+                outcome, _, _, _ = self.sender(token, chat_id, chunk)
+                if outcome != "sent":
+                    all_ok = False
+                    counts["errors"] += 1
+            if all_ok:
+                counts["replied"] += 1
+
+        if need_trade_reject:
+            outcome, _, _, _ = self.sender(token, chat_id, TRADE_REJECT_MESSAGE)
+            if outcome == "sent":
+                counts["rejected_trade"] += 1
+            else:
+                counts["errors"] += 1
+
+        return counts
 
     def _extract_fills(self, market: str, logs: list[dict[str, Any]]) -> list[tuple[str, str, dict[str, Any]]]:
         seen_base: dict[str, int] = {}
@@ -594,6 +981,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true", help="Run one scan+dispatch cycle and exit.")
     parser.add_argument("--send-test", action="store_true", help="Send one clearly labeled test message and exit.")
     parser.add_argument("--status", action="store_true", help="Print sanitized notifier status JSON and exit.")
+    parser.add_argument("--account-status", action="store_true", help="Print read-only 3-market paper account status and exit.")
     parser.add_argument("--interval", type=float, default=POLL_INTERVAL_SECONDS, help="Polling interval in seconds.")
     args = parser.parse_args(argv)
 
@@ -604,6 +992,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.status:
         print(json.dumps(notifier.status_summary(), ensure_ascii=False))
+        return 0
+
+    if args.account_status:
+        print(notifier.build_account_status_message())
         return 0
 
     if args.send_test:
@@ -650,6 +1042,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
         except Exception as exc:
             LOGGER.warning("체결 알림 주기 오류(%s): %s", type(exc).__name__, sanitize_text(exc))
+        try:
+            cmd_res = notifier.poll_commands()
+            if cmd_res["seeded"] or cmd_res["replied"] or cmd_res["rejected_trade"] or cmd_res["unauthorized"]:
+                LOGGER.info(
+                    "텔레그램 수신 처리: seeded=%d replied=%d rejected_trade=%d ignored=%d unauthorized=%d errors=%d",
+                    cmd_res["seeded"],
+                    cmd_res["replied"],
+                    cmd_res["rejected_trade"],
+                    cmd_res["ignored"],
+                    cmd_res["unauthorized"],
+                    cmd_res["errors"],
+                )
+        except Exception as exc:
+            LOGGER.warning("텔레그램 수신 주기 오류(%s): %s", type(exc).__name__, sanitize_text(exc))
         time.sleep(poll_sec)
     LOGGER.info("MinhoView 텔레그램 체결 알림 서비스 정상 종료")
     return 0
