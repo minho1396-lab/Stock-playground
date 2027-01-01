@@ -375,6 +375,8 @@ def research(st,accounts,q):
             lab_details(st,accounts,mode="model")
     with review:
         if review.open:
+            from gemini_review_ui import render
+            render(st)
             st.caption("실제 주문을 만들지 않은 후보·승인·거절의 가상 사후평가입니다. 모의 체결과 분리해 해석하세요.")
             lab_details(st,accounts,mode="review")
 
