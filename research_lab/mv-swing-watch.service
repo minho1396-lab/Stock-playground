@@ -4,7 +4,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-DynamicUser=yes
+User=mv-swing-watch
+Group=mv-swing-watch
 WorkingDirectory=/opt/mv-swing-watch
 ExecStart=/usr/bin/python3 -IB /opt/mv-swing-watch/observer.py
 StateDirectory=mv-swing-watch
