@@ -172,6 +172,9 @@ echo "Daily swing and US paper session jobs registered"
 if systemctl cat minho-upbit-scalper.service >/dev/null 2>&1; then
     sudo systemctl disable --now minho-upbit-scalper.service
 fi
+if systemctl cat minho-api.service >/dev/null 2>&1; then
+    sudo systemctl disable --now minho-api.service
+fi
 sudo systemctl restart minho-playground
 for attempt in $(seq 1 30); do
     if curl --fail --silent --show-error --max-time 2 http://127.0.0.1:8501/_stcore/health; then

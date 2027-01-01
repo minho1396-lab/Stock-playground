@@ -85,8 +85,20 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     import os
-    if os.getenv("UPBIT_BOT_MODE","swing").lower() != "scalp":
+    from live_executor import load_broker_ledger
+    import swing_lab as lab
+
+    if os.getenv("UPBIT_BOT_MODE", "swing").strip().lower() != "scalp":
         return 0
+    # Strict fail-closed paper-only gate: never start when live trading or kill switch is active
+    try:
+        lab.paper_only()
+    except RuntimeError as exc:
+        logging.error("실시간 스캘퍼 기동 차단(paper_only): %s", exc)
+        return 1
+    if load_broker_ledger().get("kill_switch"):
+        logging.error("실시간 스캘퍼 기동 차단: kill_switch 활성 상태")
+        return 1
     args = _parse_args(argv)
     eff_ai_mode = args.ai_mode or get_effective_scalp_ai_mode()
     logging.info(

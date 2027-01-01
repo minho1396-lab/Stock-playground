@@ -40,8 +40,34 @@ def resolve_stock_broker(override: str | None = None) -> str:
     return "KIWOOM"
 
 
+_TRUTHY_VALUES = {"1", "true", "yes", "on"}
+_FALSY_VALUES = {"0", "false", "no", "off"}
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
-    return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
+    """Fail-closed boolean env parser: empty or unrecognized/typo values preserve safe default."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned in _TRUTHY_VALUES:
+        return True
+    if cleaned in _FALSY_VALUES:
+        return False
+    return default
+
+
+def _env_kill_switch(name: str = "TRADING_KILL_SWITCH") -> bool:
+    """Fail-closed kill switch: any non-empty value outside explicit falsy set engages kill switch."""
+    raw = os.getenv(name)
+    if raw is None:
+        return False
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in _FALSY_VALUES:
+        return False
+    return True
 
 
 def _b64url(data: bytes) -> str:
@@ -65,7 +91,7 @@ class RiskGuardConfig:
     max_order_krw: float = 200_000.0
     max_order_usd: float = 200.0
     daily_max_orders: int = 5
-    scalp_unlimited_daily: bool = True
+    scalp_unlimited_daily: bool = False
     daily_max_notional_krw: float = 2_000_000.0
     daily_max_notional_usd: float = 1_000.0
     max_orders_per_10min: int = 12
@@ -76,11 +102,11 @@ class RiskGuardConfig:
     def from_environment(cls) -> RiskGuardConfig:
         return cls(
             live_trading=_env_bool("LIVE_TRADING", False),
-            kill_switch=_env_bool("TRADING_KILL_SWITCH", False),
+            kill_switch=_env_kill_switch("TRADING_KILL_SWITCH"),
             max_order_krw=float(os.getenv("MAX_ORDER_KRW", "200000")),
             max_order_usd=float(os.getenv("MAX_ORDER_USD", "200")),
             daily_max_orders=int(os.getenv("DAILY_MAX_ORDER_COUNT", "5")),
-            scalp_unlimited_daily=_env_bool("SCALP_UNLIMITED_DAILY_ORDERS", True),
+            scalp_unlimited_daily=_env_bool("SCALP_UNLIMITED_DAILY_ORDERS", False),
             daily_max_notional_krw=float(os.getenv("DAILY_MAX_NOTIONAL_KRW", "2000000")),
             daily_max_notional_usd=float(os.getenv("DAILY_MAX_NOTIONAL_USD", "1000")),
             max_orders_per_10min=int(os.getenv("MAX_ORDERS_PER_10MIN", "12")),

@@ -663,3 +663,84 @@ def test_p2_systemd_readonly_hardening_logrotate_and_atomic_security_audit(tmp_p
     assert events[0]["event"] == "TEST_EVT"
 
 
+# ---------------------------------------------------------------------------
+# P3 Tests: Live-Order Fail-Closed Guards & Legacy Scalper Auto-Start Block
+# ---------------------------------------------------------------------------
+
+
+def test_p3_env_bool_and_broker_adapters_fail_closed_on_blank_or_typo(monkeypatch):
+    import broker_adapters as ba
+
+    # Blank or malformed values MUST preserve safe defaults (never fail open to live/real!)
+    for bad in ("", "   ", "ture", "paper", "enabled", "maybe"):
+        monkeypatch.setenv("LIVE_TRADING", bad)
+        monkeypatch.setenv("KIWOOM_IS_PAPER", bad)
+        monkeypatch.setenv("KIS_IS_PAPER", bad)
+        monkeypatch.setenv("LIVE_TRADING_REQUIRE_DASHBOARD_LOCK", bad)
+        monkeypatch.setenv("SCALP_UNLIMITED_DAILY_ORDERS", bad)
+
+        cfg = ba.RiskGuardConfig.from_environment()
+        assert cfg.live_trading is False
+        assert cfg.require_dashboard_lock_for_live is True
+        assert cfg.scalp_unlimited_daily is False
+
+        kw = ba.KiwoomBrokerAdapter(app_key="k", app_secret="s", account_no="12345678")
+        assert kw.is_paper is True
+        assert kw.base_url == ba.KIWOOM_PAPER_BASE
+
+        kis = ba.KISBrokerAdapter(app_key="k", app_secret="s", account_no="12345678")
+        assert kis.is_paper is True
+        assert kis.base_url == ba.KIS_PAPER_BASE
+
+    # Kill switch fails closed on ANY non-empty typo (e.g. "enabled", "typo")
+    for ks_bad in ("enabled", "typo", "1", "true", "ON"):
+        monkeypatch.setenv("TRADING_KILL_SWITCH", ks_bad)
+        assert ba.RiskGuardConfig.from_environment().kill_switch is True
+    for ks_off in ("", "false", "0", "off", "no"):
+        monkeypatch.setenv("TRADING_KILL_SWITCH", ks_off)
+        assert ba.RiskGuardConfig.from_environment().kill_switch is False
+
+    # Even with keys set, LIVE_TRADING=false returns DRY-* without any HTTP call
+    monkeypatch.setenv("LIVE_TRADING", "false")
+    monkeypatch.setenv("TRADING_KILL_SWITCH", "false")
+    monkeypatch.setenv("KIWOOM_IS_PAPER", "")
+    kw = ba.KiwoomBrokerAdapter(app_key="k", app_secret="s", account_no="12345678", session=object())
+    resp = kw.submit_kr_order(ticker="005930", side="BUY", quantity=1, price=70000)
+    assert resp.dry_run is True
+    assert resp.order_id.startswith("DRY-")
+
+
+def test_p3_legacy_scalper_has_no_implicit_live_executor_and_aborts_fail_closed(monkeypatch):
+    import run_upbit_realtime_bot
+    import upbit_realtime_scalper as urs
+
+    # Source-level check: scalper loops and one-shot helper must NOT implicitly bind execute_signal_order
+    src = (Path(__file__).resolve().parent / "upbit_realtime_scalper.py").read_text(encoding="utf-8")
+    assert "else execute_signal_order" not in src
+    assert "execute_signal_order if api is None" not in src
+
+    # run_upbit_realtime_bot refuses to boot when LIVE_TRADING=true even if UPBIT_BOT_MODE=scalp
+    monkeypatch.setenv("UPBIT_BOT_MODE", "scalp")
+    monkeypatch.setenv("LIVE_TRADING", "true")
+    monkeypatch.setenv("TRADING_KILL_SWITCH", "false")
+    assert run_upbit_realtime_bot.main(["--once"]) == 1
+
+    # Also refuses to boot when TRADING_KILL_SWITCH=true
+    monkeypatch.setenv("LIVE_TRADING", "false")
+    monkeypatch.setenv("TRADING_KILL_SWITCH", "true")
+    assert run_upbit_realtime_bot.main(["--once"]) == 1
+
+    # Deploy & env-sync scripts must NEVER start/restart minho-upbit-scalper or minho-api
+    root = Path(__file__).resolve().parent
+    for script_name in ("deploy.ps1", "sync_env_to_aws.ps1"):
+        txt = (root / script_name).read_text(encoding="utf-8")
+        assert "restart minho-upbit-scalper" not in txt
+        assert "start minho-upbit-scalper" not in txt
+        assert "restart minho-api" not in txt
+        assert "start minho-api" not in txt
+        assert "disable --now minho-upbit-scalper.service" in txt
+        assert "disable --now minho-api.service" in txt
+    assert urs is not None
+
+
+

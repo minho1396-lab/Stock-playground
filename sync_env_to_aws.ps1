@@ -54,8 +54,14 @@ set -euo pipefail
 sed -i '1s/^\xEF\xBB\xBF//' "$HOME/Stock-playground/.env"
 chmod 600 "$HOME/Stock-playground/.env"
 sudo systemctl restart minho-playground
-if systemctl list-unit-files | grep -q '^minho-upbit-scalper\.service'; then
-    sudo systemctl restart minho-upbit-scalper
+if systemctl cat minho-upbit-scalper.service >/dev/null 2>&1; then
+    sudo systemctl disable --now minho-upbit-scalper.service
+fi
+if systemctl cat minho-api.service >/dev/null 2>&1; then
+    sudo systemctl disable --now minho-api.service
+fi
+if systemctl is-active --quiet minho-telegram-notifier.service; then
+    sudo systemctl restart minho-telegram-notifier.service
 fi
 for attempt in $(seq 1 20); do
     if curl --fail --silent --max-time 2 http://127.0.0.1:8501/_stcore/health > /dev/null; then

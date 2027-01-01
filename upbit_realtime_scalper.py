@@ -1500,9 +1500,8 @@ class UpbitRealtimeScalper:
                 self.ws_connected = False
 
     async def _fast_exit_loop(self) -> None:
-        from live_executor import execute_signal_order
-
-        executor = self.broker_executor if self.broker_executor is not None else execute_signal_order
+        # Paper-only by default: never implicitly wire live execute_signal_order
+        executor = self.broker_executor
         while not self._stop_event.is_set():
             try:
                 now_t = time.time()
@@ -1536,9 +1535,8 @@ class UpbitRealtimeScalper:
                 pass
 
     async def _entry_loop(self) -> None:
-        from live_executor import execute_signal_order
-
-        executor = self.broker_executor if self.broker_executor is not None else execute_signal_order
+        # Paper-only by default: never implicitly wire live execute_signal_order
+        executor = self.broker_executor
         while not self._stop_event.is_set():
             try:
                 if self.markets and self.frames_1m and self.btc_regime_ok:
@@ -1694,7 +1692,8 @@ def run_hybrid_once_sync(
         ai_mode_override=ai_mode,
     )
     exchange = api or UpbitPublicAPI(delay_seconds=0.1)
-    executor = broker_executor if broker_executor is not None else (execute_signal_order if api is None else None)
+    # Paper-only by default: never implicitly wire live execute_signal_order
+    executor = broker_executor
     scalper = UpbitRealtimeScalper(cfg, api=exchange, broker_executor=executor)
 
     async def _one_shot() -> dict[str, Any]:
