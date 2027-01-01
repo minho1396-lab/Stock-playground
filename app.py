@@ -115,6 +115,7 @@ from us_stock_scanner import (
     run_us_scanner,
 )
 import astra_ui
+import minhoview_ui_v2 as mv2
 from astra_research import TASKS, fill_points
 
 MODERN_PINE_PATH = (
@@ -781,6 +782,8 @@ def _recent_weekday_fallback() -> date:
 
 
 def _signed_number_style(value: float) -> str:
+    if value is None or pd.isna(value):
+        return ""
     if value > 0:
         return "color: #089981; font-variant-numeric: tabular-nums;"
     if value < 0:
@@ -1172,12 +1175,8 @@ def _render_swing_podium(st: Any, df: pd.DataFrame, *, is_us: bool) -> None:
         chg_cls = "flow-positive" if chg > 0 else ("flow-negative" if chg < 0 else "flow-neutral")
         if is_us:
             price_txt = f"${float(row['현재가($)']):,.2f}"
-            stop_txt = f"${float(row['추천손절($)']):,.2f}"
-            tgt_txt = f"${float(row['목표가($)']):,.2f}"
         else:
             price_txt = f"₩{int(row['현재가']):,}"
-            stop_txt = f"₩{int(row['추천손절']):,}"
-            tgt_txt = f"₩{int(row['3일목표가']):,}"
         exp_move = float(row.get("3일 기대폭(%)", 0.0))
         sepa_val = str(row.get("SEPA") or "")
         ml_wp = row.get("ML 승률(%)")
@@ -1205,7 +1204,7 @@ def _render_swing_podium(st: Any, df: pd.DataFrame, *, is_us: bool) -> None:
             f'    <span class="{chg_cls}">{chg:+.2f}%</span>'
             f'    <span class="podium-move">3일 기대 ±{exp_move:.1f}%</span>'
             f'  </div>'
-            f'  <div class="podium-levels">손절 {stop_txt} &nbsp;·&nbsp; 3일 목표 {tgt_txt}{extra_html}</div>'
+            f'  <div class="podium-levels">기술 지표{extra_html}</div>'
             f'</div>'
         )
     st.markdown('<div class="podium-grid">' + "".join(cards) + "</div>", unsafe_allow_html=True)
@@ -1224,9 +1223,6 @@ def _render_quant_execution_plan(
     name = str(top_row.get("종목명", ""))
     ticker = str(top_row.get("티커", ""))
     price = float(top_row["현재가($)"] if is_us else top_row["현재가"])
-    stop = float(top_row["추천손절($)"] if is_us else top_row["추천손절"])
-    t1 = float(top_row["목표가($)"] if is_us else top_row["3일목표가"])
-    t2 = float(top_row.get("2차목표($)" if is_us else "2차목표가") or (price + (t1 - price) * 1.65))
     sepa = str(top_row.get("SEPA") or "—")
     ml_wp = top_row.get("ML 승률(%)")
     kelly_w = top_row.get("Half-Kelly(%)")
@@ -1234,10 +1230,6 @@ def _render_quant_execution_plan(
     rec_amt = float(top_row.get("추천 금액($)" if is_us else "추천 금액") or 0.0)
     rem_cash = max(0.0, budget - rec_amt)
 
-    t1_pct = (t1 / price - 1.0) * 100.0 if price > 0 else 0.0
-    t2_pct = (t2 / price - 1.0) * 100.0 if price > 0 else 0.0
-    sl_pct = (stop / price - 1.0) * 100.0 if price > 0 else 0.0
-    rr = (t1 - price) / max(price - stop, 1e-6) if t1 > price > stop else 0.0
 
     fmt_p = (lambda v: f"${v:,.2f}") if is_us else (lambda v: f"₩{v:,.0f}")
     fmt_m = (lambda v: f"${v:,.0f}") if is_us else (lambda v: f"₩{v:,.0f}")
@@ -1252,17 +1244,15 @@ def _render_quant_execution_plan(
     with st.container(border=True):
         st.markdown(
             f'<div class="bot-header-meta" style="margin-bottom:6px;">'
-            f'  <span class="sub-label" style="margin:0;">🏆 검증 기준 1순위 실행표 (Half-Kelly · 변동성 타겟 · ATR 분할청산)</span>'
+            f'  <span class="sub-label" style="margin:0;">🏆 1순위 후보 · 내부 산정 비중</span>'
             f'  <span class="soft-pill">예산 {html.escape(fmt_m(budget))}</span>'
             f'  <span class="soft-pill">SEPA {html.escape(sepa)} · {html.escape(ml_txt)}</span>'
             f'</div>',
             unsafe_allow_html=True,
         )
-        e1, e2, e3, e4 = st.columns(4, gap="small")
+        e1, e2 = st.columns(2, gap="small")
         e1.metric("1순위 후보", f"{name} ({ticker})", f"현재가 {fmt_p(price)}", delta_color="off", delta_arrow="off")
         e2.metric("Half-Kelly 매수 계획", f"비중 {kelly_txt}", qty_plan, delta_color="off", delta_arrow="off")
-        e3.metric("1차 · 2차 익절 기준", f"{fmt_p(t1)} ({t1_pct:+.1f}%)", f"2차 확장 {fmt_p(t2)} ({t2_pct:+.1f}%)", delta_color="off", delta_arrow="off")
-        e4.metric("ATR 칼손절 기준", f"{fmt_p(stop)} ({sl_pct:+.1f}%)", f"1차 손익비 {rr:.2f} : 1", delta_color="off", delta_arrow="off")
 
 
 def _render_inline_swing_chart(
@@ -1293,10 +1283,9 @@ def _render_inline_swing_chart(
                     pts = fill_points(acct.get("trade_logs",[]),code,data_sym,tv_res.enriched.index)
                     _, assess = extract_numbered_trade_points(tv_res.enriched)
                 fmt = (lambda v: f"${v:,.2f}") if currency == "USD" else (lambda v: f"₩{v:,.0f}")
-                k1, k2, k3 = st.columns(3, gap="small")
+                k1, k2 = st.columns(2, gap="small")
                 k1.metric("참고 기술 점수", f"{assess['buy_score']} / 100", assess["verdict"], delta_color="off", delta_arrow="off")
                 k2.metric("현재가 · RSI/MACD", fmt(tv_res.close), f"RSI {assess['rsi14']:.1f} · {assess['macd_state']}", delta_color="off", delta_arrow="off")
-                k3.metric("동적 손절 / 목표", f"{fmt(tv_res.dynamic_stop)} / {fmt(tv_res.dynamic_target)}", f"컨플루언스 {tv_res.confluence_score}점", delta_color="off", delta_arrow="off")
                 st.plotly_chart(
                     _build_tv_pro_chart(tv_res, tv_sym, currency=currency, trade_points=pts),
                     width="stretch",
@@ -1418,7 +1407,7 @@ def _render_kr_3day_scanner_tab(
             <span class="pill-chip">3거래일 단기 스윙 · CONNORS RSI(2) · 변동성 응축 · 3일 외인·기관 수급</span>
           </div>
           <h3>🇰🇷 한국주식 3거래일 스윙 검색기</h3>
-          <p>3거래일 안에 목표 수익에 도달하기 좋은 종목(단기 눌림 스냅백 · 응축 돌파 · 3일 외인/기관 수급 · 타이트 -1.2ATR 손절 / +1.8ATR 목표)을 선별합니다.</p>
+          <p>3거래일 안에 목표 수익에 도달하기 좋은 종목(단기 눌림 스냅백 · 응축 돌파 · 3일 외인/기관 수급)을 선별합니다.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1555,8 +1544,8 @@ def _render_kr_3day_scanner_tab(
                             "ADX14": st.column_config.NumberColumn("ADX14", format="%.1f", width="small"),
                             "외인(억)": st.column_config.NumberColumn("외인 수급", format="%+,.0f억", width="small"),
                             "기관(억)": st.column_config.NumberColumn("기관 수급", format="%+,.0f억", width="small"),
-                            "추천손절(-2ATR)": st.column_config.NumberColumn("3일 손절", format="%,d원", width="small"),
-                            "1차익절(+3ATR)": st.column_config.NumberColumn("3일 목표", format="%,d원", width="small"),
+                            "추천손절(-2ATR)": None,
+                            "1차익절(+3ATR)": None,
                             "추천 사유": st.column_config.TextColumn("추천 사유", width="large"),
                             "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
                         },
@@ -1673,7 +1662,6 @@ def _render_kr_3day_scanner_tab(
                     <div>현재가<br><strong>{int(row['현재가']):,}원</strong></div>
                     <div>등락률<br><strong class="{chg_cls}">{chg:+.2f}%</strong></div>
                     <div>3일 외인 / 기관<br><strong>{format(row['3일 외인(억)'],'+,.0f')+'억' if pd.notna(row['3일 외인(억)']) else '—'} / {format(row['3일 기관(억)'],'+,.0f')+'억' if pd.notna(row['3일 기관(억)']) else '—'}</strong></div>
-                    <div>손절 / 3일목표<br><strong>{int(row['추천손절']):,} / {int(row['3일목표가']):,}</strong></div>
                   </div>
                   <div style="color:#CBD5E1; font-size:.8rem;">{html.escape(str(row['추천 사유']))}</div>
                   <a href="{html.escape(str(row['차트']), quote=True)}" target="_blank" rel="noopener noreferrer">트레이딩뷰 차트 열기 ↗</a>
@@ -1710,9 +1698,9 @@ def _render_kr_3day_scanner_tab(
                 "3일 기대폭(%)": st.column_config.NumberColumn("3일 기대폭", format="±%.1f%%", width="small"),
                 "3일 외인(억)": st.column_config.NumberColumn("3일 외인", format="%+,.0f억", width="small"),
                 "3일 기관(억)": st.column_config.NumberColumn("3일 기관", format="%+,.0f억", width="small"),
-                "추천손절": st.column_config.NumberColumn("3일 손절", format="%,d원", width="small"),
-                "3일목표가": st.column_config.NumberColumn("1차 목표", format="%,d원", width="small"),
-                "2차목표가": st.column_config.NumberColumn("2차 목표", format="%,d원", width="small"),
+                "추천손절": None,
+                "3일목표가": None,
+                "2차목표가": None,
                 "추천 사유": st.column_config.TextColumn("3일 스윙 판단 사유", width="large"),
                 "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
             },
@@ -1910,8 +1898,6 @@ def _render_us_scanner_tab(st: Any) -> None:
             setup = html.escape(str(row.get("셋업 유형", "")))
             rsi2 = float(row.get("RSI(2)",float("nan")))
             rvol = float(row["RVOL"])
-            stop = float(row["추천손절($)"])
-            target = float(row["목표가($)"])
             reason = html.escape(str(row["추천 사유"]))
             chart_url = html.escape(str(row["차트"]), quote=True)
             st.markdown(
@@ -1923,7 +1909,6 @@ def _render_us_scanner_tab(st: Any) -> None:
                     <div>현재가<br><strong>${price:,.2f}</strong></div>
                     <div>등락률<br><strong class="{chg_cls}">{chg:+.2f}%</strong></div>
                     <div>RSI(2) / RVOL<br><strong>{format(rsi2,'.1f') if pd.notna(rsi2) else '—'} / {rvol:.2f}x</strong></div>
-                    <div>3일 손절 / 목표<br><strong>${stop:,.2f} / ${target:,.2f}</strong></div>
                   </div>
                   <div style="color:#CBD5E1; font-size:.8rem;">{reason}</div>
                   <a href="{chart_url}" target="_blank" rel="noopener noreferrer">트레이딩뷰 차트 열기 ↗</a>
@@ -1956,9 +1941,9 @@ def _render_us_scanner_tab(st: Any) -> None:
                 "RSI14": st.column_config.NumberColumn("RSI14", format="%.1f", width="small"),
                 "RVOL": st.column_config.NumberColumn("RVOL", format="%.2fx", width="small"),
                 "3일 기대폭(%)": st.column_config.NumberColumn("3일 기대폭", format="±%.1f%%", width="small"),
-                "추천손절($)": st.column_config.NumberColumn("3일 손절", format="$%,.2f", width="small"),
-                "목표가($)": st.column_config.NumberColumn("1차 목표", format="$%,.2f", width="small"),
-                "2차목표($)": st.column_config.NumberColumn("2차 목표", format="$%,.2f", width="small"),
+                "추천손절($)": None,
+                "목표가($)": None,
+                "2차목표($)": None,
                 "추천 사유": st.column_config.TextColumn("3일 스윙 판단 사유", width="large"),
                 "차트": st.column_config.LinkColumn("차트", display_text="열기 ↗", width="small"),
             },
@@ -2030,11 +2015,11 @@ def _summarize_bot_account(
     except Exception:
         return {
             "ok": False,
-            "equity": default_initial,
-            "pnl": 0.0,
-            "return_pct": 0.0,
-            "holdings_count": 0,
-            "closed_count": 0,
+            "equity": None,
+            "pnl": None,
+            "return_pct": None,
+            "holdings_count": None,
+            "closed_count": None,
             "last_updated": "오류",
             "currency": currency,
             "is_live": False,
@@ -2044,6 +2029,7 @@ def _summarize_bot_account(
     history = account.get("history", [])
     holdings = account.get("holdings", {}) or {}
     is_live = False
+    quote_count = 0
     if holdings and live_quotes:
         live_holdings_val = 0.0
         for ticker, pos in holdings.items():
@@ -2051,6 +2037,7 @@ def _summarize_bot_account(
             if q is not None and q.price > 0:
                 price = q.price
                 is_live = True
+                quote_count += 1
             else:
                 price = float(pos.get("current_price", pos.get("buy_price", 0.0)))
             live_holdings_val += price * float(pos.get("shares", 0.0))
@@ -2069,6 +2056,8 @@ def _summarize_bot_account(
         "last_updated": account.get("last_updated_date") or "대기 중",
         "currency": currency,
         "is_live": is_live,
+        "valuation_state": mv2.valuation_label(quote_count,len(holdings)),
+        "holding_details": mv2.holding_details(holdings, live_quotes or {}, equity),
         "holdings_tickers": tuple(sorted(holdings.keys())),
         "invested_ratio": max(0.0, min(100.0, (1.0 - float(account.get("cash", 0.0)) / equity) * 100.0)) if equity > 0 else 0.0,
     }
@@ -2143,7 +2132,8 @@ def _render_paper_dashboard(
             LOGGER.warning("%s 실시간 시세 트래킹 실패: %s", title, exc)
             live_quotes = {}
 
-    live_tracked = bool(holdings and any(t in live_quotes for t in holdings))
+    live_quotes = {t:q for t,q in live_quotes.items() if t in holdings and getattr(q,"price",0)>0}
+    live_tracked = bool(holdings and live_quotes)
     live_time = next((q.fetched_at for q in live_quotes.values() if q.fetched_at), "")
 
     if live_tracked:
@@ -2158,7 +2148,6 @@ def _render_paper_dashboard(
     return_pct = (pnl / base_capital * 100.0) if base_capital else 0.0
     account_start_date = str(account.get("start_date", start_date_label)).replace("-", ".")
     winning_trades = sum(float(trade["realized_pnl"]) > 0 for trade in trades)
-    win_rate = winning_trades / len(trades) * 100.0 if trades else 0.0
     cash_ratio = float(account["cash"]) / equity * 100.0 if equity else 0.0
 
     mode_state_key = f"bot_strategy_mode_{account_id}"
@@ -2179,7 +2168,7 @@ def _render_paper_dashboard(
 
     quote_label = "업비트" if crypto_format else "키움증권"
     tracking_pill = (
-        f'<span class="soft-pill" style="color:#10B981;border-color:rgba(16,185,129,0.35);">{quote_label} 시세 · {html.escape(live_time)}</span>'
+        f'<span class="soft-pill" style="color:#10B981;border-color:rgba(16,185,129,0.35);">{quote_label} {html.escape(mv2.valuation_label(len(live_quotes),len(holdings)))} · {html.escape(live_time)}</span>'
         if live_tracked
         else f'<span class="soft-pill">{quote_label} · 대기/종가 기준</span>'
     )
@@ -2213,7 +2202,7 @@ def _render_paper_dashboard(
         )
     with head_mid:
         if st.button(
-            "⚡ 시세 갱신",
+            "시세 조회 새로고침",
             key=f"refresh_live_{account_id}",
             width="stretch",
         ):
@@ -2223,8 +2212,8 @@ def _render_paper_dashboard(
             st.rerun()
     with head_right:
         if st.button(
-            "↻ 지금 업데이트",
-            key=f"manual_update_{account_id}", disabled=exec_st["kill_switch"],
+            "모의 전략 실행",
+            key=f"manual_update_{account_id}", disabled=exec_st["kill_switch"] or exec_st["live_trading"],
             type="primary",
             width="stretch",
         ):
@@ -2286,7 +2275,8 @@ def _render_paper_dashboard(
         delta_color="off" if pnl_zero else "normal",
         delta_arrow="off" if pnl_zero else "auto",
     )
-    kpis[2].metric("승률", f"{win_rate:.1f}%", f"완료 {len(trades)}건", delta_color="off", delta_arrow="off")
+    win_text, win_note = mv2.completed_metric(len(trades), winning_trades)
+    kpis[2].metric("청산 기록 승률", win_text, win_note, delta_color="off", delta_arrow="off")
     kpis[3].metric("보유 종목", f"{len(holdings)} / 5", f"현금 {cash_ratio:.1f}%", delta_color="off", delta_arrow="off")
 
     tab_overview, tab_logs, tab_settings = st.tabs(
@@ -2389,7 +2379,7 @@ def _render_paper_dashboard(
             for ticker, position in holdings.items():
                 quantity = float(position["shares"])
                 buy_p = float(position["buy_price"])
-                buy_cost = buy_p * quantity + float(position["buy_fee"])
+                buy_cost = buy_p * quantity + float(position.get("buy_fee") or 0)
                 quote = live_quotes.get(ticker)
                 live_price = quote.price if (quote is not None and quote.price > 0) else float(position["current_price"])
                 marked_value = live_price * quantity
@@ -2447,7 +2437,8 @@ def _render_paper_dashboard(
                     "매수가": position["buy_price"],
                     "실시간 현재가": live_price,
                     "평가손익(%)": unrealized_pct,
-                    "당일(%)": quote.change_pct if (quote is not None and quote.change_pct is not None) else 0.0,
+                    "당일(%)": quote.change_pct if (quote is not None and quote.change_pct is not None) else None,
+                    "총매수금액": buy_cost,
                     "트래킹 상태": track_status,
                     "손절가": stop_p,
                     "목표가": target_p,
@@ -2464,6 +2455,7 @@ def _render_paper_dashboard(
                 holding_rows.append(row_data)
             st.markdown('<div class="pos-track-grid">' + "".join(track_cards_html) + "</div>", unsafe_allow_html=True)
             holdings_df = pd.DataFrame(holding_rows)
+            st.caption("총매수금액은 현재 보유분 매입 원금(기록된 매수 수수료 포함)입니다. 당일 등락률 미수신은 빈칸으로 표시합니다.")
             st.dataframe(
                 holdings_df.style.map(_signed_number_style, subset=["평가손익(%)", "당일(%)"]),
                 width="stretch",
@@ -2473,6 +2465,7 @@ def _render_paper_dashboard(
                     "실시간 현재가": st.column_config.NumberColumn(format=price_format),
                     "평가손익(%)": st.column_config.NumberColumn(format="%+.2f%%"),
                     "당일(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                    "총매수금액": st.column_config.NumberColumn(format=amount_col_format,help="현재 보유분 매입 원금: 단가 × 보유수량 + 기록된 매수 수수료"),
                     "트래킹 상태": st.column_config.TextColumn(width="medium"),
                     "손절가": st.column_config.NumberColumn(format=price_format),
                     "목표가": st.column_config.NumberColumn(format=price_format),
@@ -2671,9 +2664,12 @@ def _render_paper_dashboard(
     with tab_overview:
         if tab_overview.open:
             _render_sub_overview()
+            astra_ui.holding_reviews(st, account)
     with tab_logs:
         if tab_logs.open:
             _render_sub_logs()
+            astra_ui.audit(st,{chart_exchange:account},Path(__file__).resolve().parent/"data"/"us_swing_signals.json",
+                           selected_market=chart_exchange, show_ledger=False)
     with tab_settings:
         if tab_settings.open:
             _render_sub_settings()
@@ -3302,32 +3298,29 @@ def _paper_accounts():
     return data
 
 
-def _render_ai_center_tab(st: Any) -> None:
-    astra_ui.research(st,_paper_accounts(),get_gpt_quota_status())
+def _render_manual_scenario(st: Any) -> None:
     with st.container(border=True):
-        st.subheader("구조화 검색기 · Astra 심사")
-        st.caption("가격과 손절·목표가를 입력하거나 시세를 불러오세요. 예시 값은 현재가와 다를 수 있습니다. 심사 결과는 모의 계좌에 주문을 넣지 않습니다.")
+        st.subheader("가상 매매 시나리오 · Astra 심사")
+        st.caption("종목 검색과 별개의 선택 기능입니다. 예시값은 현재가가 아닙니다. 가상 심사는 API 한도를 사용하지만 모의계좌에도 주문을 제출하지 않습니다.")
         market_presets = {
-            "🇺🇸 미국주식 (US)": ("NVDA", 141.8, 126.0, 174.0, 1000.0),
-            "🇰🇷 한국주식 (KRX)": ("삼성전자", 183900.0, 173000.0, 205000.0, 1000000.0),
-            "🪙 코인 (UPBIT)": ("KRW-BTC", 66260000.0, 62500000.0, 74000000.0, 1000000.0),
+            "🇺🇸 미국주식 (US)": ("NVDA", 141.8, 126.0, 174.0),
+            "🇰🇷 한국주식 (KRX)": ("삼성전자", 183900.0, 173000.0, 205000.0),
+            "🪙 코인 (UPBIT)": ("KRW-BTC", 66260000.0, 62500000.0, 74000000.0),
         }
 
         def _on_ai_market_change() -> None:
             mk = st.session_state.get("ai_sim_market", "🇺🇸 미국주식 (US)")
-            sym, p, sp, tp, bdg = market_presets.get(mk, ("NVDA", 141.8, 126.0, 174.0, 1000.0))
+            sym, p, sp, tp = market_presets.get(mk, ("NVDA", 141.8, 126.0, 174.0))
             st.session_state["ai_sim_symbol"] = sym
             st.session_state["ai_sim_price"] = p
             st.session_state["ai_sim_stop"] = sp
             st.session_state["ai_sim_target"] = tp
-            st.session_state["ai_sim_budget"] = bdg
 
         if "ai_sim_symbol" not in st.session_state:
             st.session_state["ai_sim_symbol"] = "NVDA"
             st.session_state["ai_sim_price"] = 141.8
             st.session_state["ai_sim_stop"] = 126.0
             st.session_state["ai_sim_target"] = 174.0
-            st.session_state["ai_sim_budget"] = 1000.0
 
         market_choice = st.selectbox(
             "대상 시장",
@@ -3335,7 +3328,7 @@ def _render_ai_center_tab(st: Any) -> None:
             key="ai_sim_market",
             on_change=_on_ai_market_change,
         )
-        c1, c2, c3 = st.columns([0.75, 1.15, 0.95])
+        c1, c2 = st.columns([0.75, 1.8])
         with c1:
             sim_action = st.selectbox("방향", ["BUY", "SELL"], key="ai_sim_action")
         with c2:
@@ -3344,11 +3337,7 @@ def _render_ai_center_tab(st: Any) -> None:
                 key="ai_sim_symbol",
                 placeholder="NVDA, 삼성전자, KRW-BTC...",
             )
-        with c3:
-            budget_lbl = "예산 (USD)" if market_choice.startswith("🇺🇸") else "예산 (원)"
-            sim_budget = st.number_input(budget_lbl, min_value=0.0, step=100.0 if market_choice.startswith("🇺🇸") else 100000.0, key="ai_sim_budget")
-
-        if st.button("📡 실시간 현재가 · 추천 손절/목표 자동 채우기", width="stretch", key="ai_autofill_btn"):
+        if st.button("시세 조회 및 기술분석 참고값 채우기", width="stretch", key="ai_autofill_btn"):
             raw_sym = str(st.session_state.get("ai_sim_symbol") or "").strip()
             resolved = _resolve_symbol_query(raw_sym)
             if resolved is None:
@@ -3373,7 +3362,7 @@ def _render_ai_center_tab(st: Any) -> None:
         with p3:
             sim_target = st.number_input("목표가", min_value=0.0, step=1.0, key="ai_sim_target")
 
-        if st.button("Astra 구조화 심사 실행", type="primary", width="stretch", key="run_ai_sim"):
+        if st.button("Astra 가상 심사 실행 (주문 없음)", type="primary", width="stretch", key="run_ai_sim"):
             raw_sym = sim_symbol.strip()
             resolved = _resolve_symbol_query(raw_sym)
             mkt_code = "US" if market_choice.startswith("🇺🇸") else ("KRX" if market_choice.startswith("🇰🇷") else "UPBIT")
@@ -3404,15 +3393,15 @@ def _render_ai_center_tab(st: Any) -> None:
                     force=True,
                     ohlcv=live_df,
                     allow_local_fallback=True,
-                    budget=float(sim_budget) if sim_budget > 0 else None,
+                    budget=None,
                     deep_analysis=True,
                     caller_source="UI",
                 )
-            st.session_state["ai_last_inputs"] = (market_choice,sim_symbol,sim_action,sim_price,sim_stop,sim_target,sim_budget)
+            st.session_state["ai_last_inputs"] = (market_choice,sim_symbol,sim_action,sim_price,sim_stop,sim_target)
             st.session_state["ai_last_decision"] = decision
 
         decision = st.session_state.get("ai_last_decision")
-        if decision and st.session_state.get("ai_last_inputs")== (market_choice,sim_symbol,sim_action,sim_price,sim_stop,sim_target,sim_budget):
+        if decision and st.session_state.get("ai_last_inputs")== (market_choice,sim_symbol,sim_action,sim_price,sim_stop,sim_target):
             d = decision.details or {}
             result = d.get("gpt_primary") or {}
             gemini = d.get("gemini_advisory") or {}
@@ -5560,20 +5549,23 @@ def _render_streamlit_app() -> None:
 
     # Keep portfolio data on the same account snapshot across the three panels.
     # 4. Sleek Primary Workspace Tabs (Lazy On-Demand Loading — Only Active Tab Runs)
-    (
-        home_tab,
-        superchart_tab,
-        screener_tab,
-        market_tab,
-        kr_bot_tab,
-        us_bot_tab,
-        coin_bot_tab,
-        ai_tab,
-    ) = st.tabs(
-        list(astra_ui.NAV),
-        key="mv_main_tab",
-        on_change="rerun",
+    home_tab, bot_workspace, ai_tab, market_workspace = st.tabs(
+        list(astra_ui.NAV), key="mv_main_tab", on_change="rerun",
     )
+    kr_bot_tab = us_bot_tab = coin_bot_tab = None
+    superchart_tab = screener_tab = market_tab = scenario_tab = None
+    if bot_workspace.open:
+        with bot_workspace:
+            st.caption("한 시장만 선택하여 자산·보유·체결·판단 사유를 조회합니다.")
+            kr_bot_tab, us_bot_tab, coin_bot_tab = st.tabs(
+                ["한국주식", "미국주식", "코인"], key="mv_market_bots", on_change="rerun",
+            )
+    if market_workspace.open:
+        with market_workspace:
+            superchart_tab, screener_tab, market_tab, scenario_tab = st.tabs(
+                ["차트 · 종목", "검색기", "시장 · 히트맵", "가상 심사"],
+                key="mv_market_tools", on_change="rerun",
+            )
 
     with home_tab:
         if home_tab.open:
@@ -5583,38 +5575,42 @@ def _render_streamlit_app() -> None:
                                               currency="USD" if key=="US" else "KRW", live_quotes=quotes)
             tickers = [tuple(sorted((a or {}).get("holdings",{}))) for a in accounts.values()]
             quotes = _cached_all_bot_live_prices(*tickers)
+            st.title("통합 현황")
+            st.caption("모의계좌 · 평가손익과 학습 상태를 분리합니다. 상세 판단은 봇 관리에서 확인하세요.")
             astra_ui.portfolio(st,{key:snapshot_market(key,price) for key,price in zip(accounts,quotes)},accounts)
-            astra_ui.quota(st,get_gpt_quota_status())
-            astra_ui.readiness(st,accounts)
-            astra_ui.audit(st,accounts,Path(__file__).resolve().parent/"data"/"us_swing_signals.json")
+            mv2.render_operations(st,accounts)
+            mv2.render_quota_overview(st,get_gpt_quota_status())
+            st.caption("완전 청산 및 전략 검증 현황은 학습센터에서 확인하세요.")
 
-    with superchart_tab:
-        if superchart_tab.open:
-            _render_superchart_terminal(
-                st,
-                components,
-            )
+    if superchart_tab is not None:
+        with superchart_tab:
+            if superchart_tab.open:
+                _render_superchart_terminal(
+                    st,
+                    components,
+                )
 
-    with screener_tab:
-        if screener_tab.open:
-            kr_scan_sub, us_scan_sub = st.tabs(
-                ["🇰🇷 한국주식 검색기 (3일 스윙)", "🇺🇸 미국주식 검색기 (3일 스윙)"],
-                key="mv_scan_subtab",
-                on_change="rerun",
-            )
-            with kr_scan_sub:
-                if kr_scan_sub.open:
-                    _render_kr_3day_scanner_tab(
-                        st,
-                        scan_date,
-                        min_market_cap_eok,
-                        min_trade_value_eok,
-                        supply_days,
-                        rsi_pullback_max,
-                    )
-            with us_scan_sub:
-                if us_scan_sub.open:
-                    _render_us_scanner_tab(st)
+    if screener_tab is not None:
+        with screener_tab:
+            if screener_tab.open:
+                kr_scan_sub, us_scan_sub = st.tabs(
+                    ["🇰🇷 한국주식 검색기 (3일 스윙)", "🇺🇸 미국주식 검색기 (3일 스윙)"],
+                    key="mv_scan_subtab",
+                    on_change="rerun",
+                )
+                with kr_scan_sub:
+                    if kr_scan_sub.open:
+                        _render_kr_3day_scanner_tab(
+                            st,
+                            scan_date,
+                            min_market_cap_eok,
+                            min_trade_value_eok,
+                            supply_days,
+                            rsi_pullback_max,
+                        )
+                with us_scan_sub:
+                    if us_scan_sub.open:
+                        _render_us_scanner_tab(st)
 
     def _render_live_kr_flow_fragment(key_prefix: str, compact: bool = False) -> None:
         @st.fragment
@@ -5701,70 +5697,73 @@ def _render_streamlit_app() -> None:
         _cached_live_bot_prices.clear()
         _cached_all_bot_live_prices.clear()
 
-    with kr_bot_tab:
-        if kr_bot_tab.open:
-            _render_live_kr_flow_fragment("kr_bot", compact=True)
-            _render_paper_dashboard(
-                st,
-                account_id="krx",
-                title="🇰🇷 한국주식 봇",
-                subtitle="한국장 특성 맞춤 단기스윙 (2~5거래일 · 외인·기관 쌍끌이 수급 + 본절·5일 방어)",
-                accent_color="#3182F6",
-                start_date_label="2026.01.01",
-                chart_exchange="KRX",
-                currency="KRW",
-                initial_capital=float(INITIAL_CAPITAL),
-                account_loader=load_account,
-                update_runner=run_daily_update,
-                reset_runner=reset_account,
-                bot_position_badge="⚡ 한국장 단기스윙 (2~5일)",
-                live_quotes_provider=_cached_live_bot_prices,
-                clear_live_quotes=_clear_all_live_quotes,
-            )
+    if kr_bot_tab is not None:
+        with kr_bot_tab:
+            if kr_bot_tab.open:
+                _render_live_kr_flow_fragment("kr_bot", compact=True)
+                _render_paper_dashboard(
+                    st,
+                    account_id="krx",
+                    title="🇰🇷 한국주식 봇",
+                    subtitle="한국장 특성 맞춤 단기스윙 (2~5거래일 · 외인·기관 쌍끌이 수급 + 본절·5일 방어)",
+                    accent_color="#3182F6",
+                    start_date_label="2026.01.01",
+                    chart_exchange="KRX",
+                    currency="KRW",
+                    initial_capital=float(INITIAL_CAPITAL),
+                    account_loader=load_account,
+                    update_runner=run_daily_update,
+                    reset_runner=reset_account,
+                    bot_position_badge="⚡ 한국장 단기스윙 (2~5일)",
+                    live_quotes_provider=_cached_live_bot_prices,
+                    clear_live_quotes=_clear_all_live_quotes,
+                )
 
-    with us_bot_tab:
-        if us_bot_tab.open:
-            _render_paper_dashboard(
-                st,
-                account_id="us",
-                title="🇺🇸 미국주식 봇",
-                subtitle="미국 대표 주도주 확정 일봉 스윙 · 3/5/10거래일 평가",
-                accent_color="#D4AF63",
-                start_date_label="2026.01.01",
-                chart_exchange="US",
-                currency="USD",
-                initial_capital=float(US_INITIAL_CAPITAL),
-                account_loader=load_us_account,
-                update_runner=run_us_daily_update,
-                reset_runner=reset_us_account,
-                supports_tv_mode=True,
-                supports_mid_long_mode=True,
-                bot_position_badge="📈 확정 일봉 스윙",
-                live_quotes_provider=_cached_live_bot_prices,
-                clear_live_quotes=_clear_all_live_quotes,
-            )
+    if us_bot_tab is not None:
+        with us_bot_tab:
+            if us_bot_tab.open:
+                _render_paper_dashboard(
+                    st,
+                    account_id="us",
+                    title="🇺🇸 미국주식 봇",
+                    subtitle="미국 대표 주도주 확정 일봉 스윙 · 3/5/10거래일 평가",
+                    accent_color="#D4AF63",
+                    start_date_label="2026.01.01",
+                    chart_exchange="US",
+                    currency="USD",
+                    initial_capital=float(US_INITIAL_CAPITAL),
+                    account_loader=load_us_account,
+                    update_runner=run_us_daily_update,
+                    reset_runner=reset_us_account,
+                    supports_tv_mode=True,
+                    supports_mid_long_mode=True,
+                    bot_position_badge="📈 확정 일봉 스윙",
+                    live_quotes_provider=_cached_live_bot_prices,
+                    clear_live_quotes=_clear_all_live_quotes,
+                )
 
-    with coin_bot_tab:
-        if coin_bot_tab.open:
-            _render_paper_dashboard(
-                st,
-                account_id="upbit",
-                title="🪙 코인 봇",
-                subtitle="거래대금 상위 30종목 · 추세 눌림과 거래량 회복 · 매일 09:05 KST 심사",
-                bot_position_badge="일봉 스윙",
-                accent_color="#00C48C",
-                start_date_label="2026.01.01",
-                chart_exchange="UPBIT",
-                currency="KRW",
-                initial_capital=float(INITIAL_CAPITAL),
-                account_loader=load_upbit_account,
-                update_runner=run_upbit_daily_update,
-                reset_runner=reset_upbit_account,
-                supports_tv_mode=True,
-                crypto_swing=True,
-                live_quotes_provider=_cached_live_bot_prices,
-                clear_live_quotes=_clear_all_live_quotes,
-            )
+    if coin_bot_tab is not None:
+        with coin_bot_tab:
+            if coin_bot_tab.open:
+                _render_paper_dashboard(
+                    st,
+                    account_id="upbit",
+                    title="🪙 코인 봇",
+                    subtitle="거래대금 상위 30종목 · 추세 눌림과 거래량 회복 · 매일 09:05 KST 심사",
+                    bot_position_badge="일봉 스윙",
+                    accent_color="#00C48C",
+                    start_date_label="2026.01.01",
+                    chart_exchange="UPBIT",
+                    currency="KRW",
+                    initial_capital=float(INITIAL_CAPITAL),
+                    account_loader=load_upbit_account,
+                    update_runner=run_upbit_daily_update,
+                    reset_runner=reset_upbit_account,
+                    supports_tv_mode=True,
+                    crypto_swing=True,
+                    live_quotes_provider=_cached_live_bot_prices,
+                    clear_live_quotes=_clear_all_live_quotes,
+                )
 
     def _render_market_tab_body() -> None:
         ribbon, cnn = _cached_header_market_bundle()
@@ -5958,13 +5957,23 @@ def _render_streamlit_app() -> None:
                     config={"displayModeBar": False},
                 )
 
-    with market_tab:
-        if market_tab.open:
-            _render_market_tab_body()
+    if market_tab is not None:
+        with market_tab:
+            if market_tab.open:
+                _render_market_tab_body()
 
     with ai_tab:
         if ai_tab.open:
-            _render_ai_center_tab(st)
+            st.title("학습센터")
+            learning_accounts = _paper_accounts()
+            learning_quota = get_gpt_quota_status()
+            astra_ui.research(st,learning_accounts,learning_quota)
+            astra_ui.quota(st,learning_quota)
+            astra_ui.readiness(st,learning_accounts)
+    if scenario_tab is not None:
+        with scenario_tab:
+            if scenario_tab.open:
+                _render_manual_scenario(st)
 
     st.markdown(
         """

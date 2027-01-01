@@ -4,11 +4,13 @@ from urllib.parse import quote
 import os
 import json
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 import pandas as pd
 
 from astra_research import TASKS
 from strategy_feedback import outcome_context
+from minhoview_ui_v2 import review_counts,num_or_unknown
 
 MARKETS = {"KRX":"한국주식", "US":"미국주식", "UPBIT":"코인", "UI":"검색·수동"}
 ACCENTS = {"KRX":"#6ae1ff", "US":"#ae9bff", "UPBIT":"#44e9bc", "UI":"#ffd491"}
@@ -17,67 +19,19 @@ ACCENTS = {"KRX":"#6ae1ff", "US":"#ae9bff", "UPBIT":"#44e9bc", "UI":"#ffd491"}
 # The icons are decorative. Streamlit retains real keyboard-accessible tab buttons.
 NAV = {
     "통합 홈": "M3 4h7v8H3z M14 4h7v5h-7z M3 16h7v4H3z M14 13h7v7h-7z",
-    "차트 · 종목분석": "M5 4v3m0 9v4M3 7h4v9H3z M12 2v3m0 6v5M10 5h4v6h-4z M19 8v3m0 7v4M17 11h4v7h-4z",
-    "주식 검색기": "M17.4 10.3a7.2 7.2 0 1 1-14.4 0 7.2 7.2 0 1 1 14.4 0M16 16l5 5 M6.5 12l3-3 2.5 2 2-2.5",
-    "시장 · 히트맵": "M12 2a10 10 0 1 0 .001 0M2.5 9h19M2.5 15h19M12 2c-6 6-6 14 0 20 6-6 6-14 0-20",
-    "한국주식 봇": "M2 5l5 14 5-14 5 14 5-14M2 12h20",
-    "미국주식 봇": "M12 2v20M18 7c-1-4-12-4-12 1 0 6 12 2 12 8 0 5-11 5-12 1",
-    "코인 봇": "M12 2a10 10 0 1 0 .001 0M8 7h6a2.5 2.5 0 0 1 0 5H10m4 0a2.5 2.5 0 0 1 0 5H8M10 7v10m1-12v2m3-2v2m-3 10v2m3-2v2",
-    "Astra · 분석과 학습": "M10 3c1 7 2 9 9 10-7 1-8 2-9 9-1-7-2-9-9-10 7-1 8-2 9-10M19 2v6m-3-3h6",
+    "봇 관리": "M2 5l5 14 5-14 5 14 5-14M2 12h20",
+    "학습센터": "M10 3c1 7 2 9 9 10-7 1-8 2-9 9-1-7-2-9-9-10 7-1 8-2 9-10",
+    "시장분석": "M17.4 10.3a7.2 7.2 0 1 1-14.4 0 7.2 7.2 0 1 1 14.4 0M16 16l5 5",
 }
 
 
 def navigation_css():
-    rail = '.stApp [data-testid="stTabs"] [role="tablist"]:has(>button[role="tab"]:nth-of-type(8))'
-    icons = []
-    for i, path in enumerate(NAV.values(), 1):
-        svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>'
-        icons.append(f'{rail}>button:nth-of-type({i}){{--glyph:url("data:image/svg+xml,{quote(svg)}")}}')
-    return "".join(icons) + """
-    .stApp [data-testid="stTabs"]:has([role="tablist"]>button:nth-of-type(8)){container:mvnav / inline-size}
-    @rail {
-      display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;
-      width:100%!important;box-sizing:border-box;gap:10px!important;padding:11px 11px 14px!important;
-      border-radius:22px!important;border:1px solid #354861!important;margin:2px 0 16px!important;
-      background:radial-gradient(ellipse at 20% 0%,#25385377,transparent 62%),linear-gradient(160deg,#111e30,#080e19)!important;
-      box-shadow:inset 0 1px 0 #bedaff25,inset 0 -1px 2px #050915,0 12px 30px -16px #010409!important;
-      overflow:visible!important;isolation:isolate}
-    @rail>button[role="tab"]{
-      --accent:#70e2ff;--text:#e0e9f8;
-      display:flex!important;align-items:center;justify-content:center;position:relative;
-      gap:10px!important;width:100%!important;min-width:0!important;height:56px!important;
-      margin:0!important;padding:0 5px!important;white-space:nowrap!important;box-sizing:border-box;
-      border-radius:13px!important;border:1px solid #39506b!important;
-      background:linear-gradient(172deg,#263953 0%,#1a293f 50%,#142137 100%)!important;
-      box-shadow:0 3px 0 #0b1424,0 6px 9px -4px #000a,inset 0 1px 0 #e3f9ff22,inset 0 -1px 1px #aecaff0a!important;
-      transition:transform .18s ease,box-shadow .18s ease,border-color .18s ease!important}
-    @rail>button[role="tab"]:nth-of-type(6){--accent:#beafff}
-    @rail>button[role="tab"]:nth-of-type(7){--accent:#61eac6}
-    @rail>button[role="tab"]:nth-of-type(8){--accent:#ffda94}
-    @rail>button[role="tab"] *{
-      font-size:15px!important;line-height:1.35!important;font-weight:650!important;letter-spacing:-.025em!important;
-      color:var(--text)!important;text-shadow:0 1px 2px #02071655!important;white-space:nowrap!important}
-    @rail>button[role="tab"]::before{
-      content:"";width:21px;height:21px;flex:none;background:var(--accent);
-      -webkit-mask:var(--glyph) center/contain no-repeat;mask:var(--glyph) center/contain no-repeat}
-    @rail>button[role="tab"][aria-selected=true]{
-      --text:white;--accent:#a0f6ff;
-      border-color:#73dfff!important;
-      background:radial-gradient(ellipse at 50% -55%,#9bfbff61,transparent 76%),linear-gradient(120deg,#104c6d,#204f87 62%,#313f83)!important;
-      box-shadow:0 3px 0 #10274b,0 5px 18px -5px #54caff66,inset 0 1px 1px #eafeff70,inset 0 -3px 14px #38bfff22!important}
-    @rail>button[aria-selected=true]::after{content:"";position:absolute;bottom:0;left:32%;right:32%;height:3px;
-      border-radius:3px 3px 0 0;background:#94f5ff;box-shadow:0 -2px 12px #44e5ff}
-    @rail>button[role="tab"]:focus-visible{outline:3px solid #ffdf92!important;outline-offset:2px}
-    @media(hover:hover){@rail>button[role="tab"]:hover{transform:perspective(520px) translateY(-2px) rotateX(5deg)!important;border-color:#8ad5ff!important;--text:white}}
-    @rail>button[role="tab"]:active{transform:translateY(2px)!important}
-    @container mvnav (min-width:1370px){@rail{grid-template-columns:repeat(8,minmax(0,1fr))!important}}
-    @container mvnav (max-width:675px){@rail{grid-template-columns:repeat(2,minmax(0,1fr))!important;padding:8px 8px 11px!important;gap:8px!important}
-      @rail>button[role="tab"]{height:48px!important;gap:7px!important;border-radius:11px!important}
-      @rail>button[role="tab"] *{font-size:clamp(12px,3.8cqw,15px)!important}
-      @rail>button[role="tab"]::before{width:18px;height:18px}}
-    @container mvnav (max-width:320px){@rail>button[role="tab"]::before{display:none}}
-    @media(prefers-reduced-motion:reduce){@rail>button[role="tab"]{transform:none!important;transition:none!important}}
-    """.replace("@rail", rail)
+    # Group-level navigation is compact. Existing nested tabs remain native.
+    return """
+    .stApp [data-testid="stTabs"] [role="tablist"] {gap:6px;border-radius:10px}
+    .stApp button[role="tab"] {min-height:44px}
+    .stApp button[role="tab"]:focus-visible {outline:2px solid #79d8ff;outline-offset:2px}
+    """
 
 
 def styles(st):
@@ -110,7 +64,12 @@ def styles(st):
     .mv-id{font:600 11px ui-monospace,monospace;letter-spacing:.12em;color:var(--tone)}
     .mv-line,.mv-small{color:#b5c5db;font-size:13px;line-height:1.7}
     .mv-line b{color:#e5f0ff;font-weight:600}
-    .mv-return{font:650 clamp(32px,3.4vw,53px)/1.12 system-ui;letter-spacing:-.045em;margin:4px 0 14px}
+    .mv-holdings{display:grid;gap:4px;margin:5px 0 7px}
+    .mv-holding{display:flex;justify-content:space-between;gap:7px;align-items:center;
+      border:1px solid #35455a;border-radius:6px;padding:4px 7px;font-size:12px;line-height:1.4}
+    .mv-holding span{overflow-wrap:anywhere;min-width:0}.mv-holding small{opacity:.7}
+    .mv-holding b{white-space:nowrap;color:#a9bddd}
+    .mv-return{font:650 clamp(25px,3.1vw,42px)/1.12 system-ui;letter-spacing:-.035em;margin:4px 0 8px}
     .mv-plot{height:34px;width:100%;margin:0 0 12px;display:block}
     .mv-deck{display:grid;align-items:center;grid-template-columns:auto 1fr minmax(280px,1.2fr);gap:26px;
        margin:4px 0 18px;background:radial-gradient(ellipse at 10% 10%,#193451 0%,transparent 53%),#0e1828}
@@ -125,9 +84,14 @@ def styles(st):
     .mv-step .mv-top{margin:9px 0 6px}
     @media(hover:hover) and (prefers-reduced-motion:no-preference){.mv-card:hover,.mv-step:hover{
       transform:translateY(-4px) rotateX(2deg);box-shadow:0 10px 30px #0006,inset 0 1px 0 var(--tone)}}
-    @media(max-width:880px){.mv-sheet{grid-template-columns:1fr;gap:10px}.mv-card,.mv-step,.mv-deck{padding:16px}
+    @media(max-width:880px){.mv-sheet{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.mv-card,.mv-step,.mv-deck{padding:12px}
+      .mv-card .mv-line{font-size:12px!important}
+      .mv-card .mv-plot{display:none}
       .mv-deck{grid-template-columns:auto 1fr;gap:18px}.mv-blocks{grid-column:1/-1}.mv-dial{width:84px}
       .mv-card .mv-top{font-size:15px}.mv-return{margin:0 0 4px}.mv-plot{height:25px;margin:0 0 6px}}
+    @media(max-width:560px){.mv-sheet{grid-template-columns:1fr;gap:8px}
+      .mv-card{padding:11px}.mv-card .mv-top{font-size:14px}.mv-card .mv-return{font-size:25px}
+      .mv-card .mv-line{line-height:1.35!important}.mv-deck{grid-template-columns:1fr}}
     [data-testid="stMain"] [data-testid="stMarkdownContainer"] p{font-size:16px;line-height:1.6}
     [data-testid="stAppViewContainer"] [data-testid="stCaptionContainer"] p,
     [data-testid="stWidgetLabel"] p,.mv-small,.mv-line,.mv-card .mv-label{
@@ -166,7 +130,18 @@ def portfolio(st, summaries, accounts):
         stamp = str(s["last_updated"])
         if len(stamp)==8 and stamp.isdigit():
             stamp = f"{stamp[:4]}.{stamp[4:6]}.{stamp[6:]}"
-        mode = "시세 반영" if s["is_live"] else "장부 기준"
+        mode = s.get("valuation_state", "시세 반영" if s["is_live"] else "장부 기준")
+        closed = outcome_context(code,accounts[code])["closed"]
+        review = review_counts(Path(__file__).resolve().parent/"data"/"swing_lab"/"paper.sqlite3", code)
+        progress = f"{closed} / 10"
+        shadow_text = ("미확인" if review is None else f"{review['result_available']} / {review['eligible']}")
+        holding_rows = s.get("holding_details", [])
+        holdings_html = "".join(
+            f'<div class="mv-holding"><span>{escape(row["name"])}'
+            + (f' <small>{escape(row["ticker"])}</small>' if row["name"] != row["ticker"] else "")
+            + f'</span><b>{num_or_unknown(row["weight_pct"],lambda n:f"{n:.1f}%")}</b></div>'
+            for row in holding_rows
+        ) or '<div class="mv-small">보유 종목 없음</div>'
         cards.append(f"""<div class="mv-card" style="--tone:{tone}">
         <div class="mv-top">{MARKETS[code]}<span class="mv-id">{code} / PAPER</span></div>
         <div class="mv-small" style="margin-top:16px">누적 수익률</div>
@@ -174,8 +149,13 @@ def portfolio(st, summaries, accounts):
         {_spark(accounts[code].get("history",[]),tone)}
         <div class="mv-line">평가 손익<b style="color:{color}">{money(s["pnl"])}</b></div>
         <div class="mv-line">평가 자산<b>{money(s["equity"])}</b></div>
-        <div class="mv-line" style="margin-top:10px">보유 {s["holdings_count"]}종목<span>{escape(stamp)} · {mode}</span></div></div>""")
+        <div class="mv-line" style="margin-top:8px"><b>보유 종목</b><span>{s["holdings_count"]}종목</span></div>
+        <div class="mv-holdings">{holdings_html}</div>
+        <div class="mv-small">{escape(stamp)} · {escape(mode)} · 비중은 평가자산 기준</div>
+        <div class="mv-line">Astra 청산 경험<b>{progress}</b></div>
+        <div class="mv-line">가상 복기 결과 있음 / 심사<b>{shadow_text}</b></div></div>""")
     st.markdown('<div class="mv-sheet">'+''.join(cards)+'</div>',unsafe_allow_html=True)
+    st.caption("Astra 청산 경험: 성과를 참고하는 최소 10건 기준 · 가상 복기: 결과가 하나 이상 확인된 승인·보류 판단 수 / 전체 승인·보류 판단 수 · 모의 체결이 아닙니다.")
     from swing_lab import WEIGHT as weights
     if all(accounts[k] is not None and summaries[k]["ok"] for k in weights):
         dates = {accounts[k].get("start_date") for k in weights}
@@ -220,9 +200,66 @@ def quota(st,q):
         st.caption("배분 변경 전 사용분도 포함됩니다. 배정량을 넘긴 시장은 초기화 때까지 추가 호출을 보류합니다.")
 
 
-def audit(st,accounts,signals=None):
+def decision_details(st, record):
+    model = record.get("gpt_shadow") or {}
+    advice = record.get("gemini_advisory") or {}
+
+    def show(label, value):
+        st.text(f"{label}  {value if value is not None and value != '' else '미기록'}")
+
+    def verdict(value):
+        return {True: "승인", False: "보류"}.get(value)
+
+    show("매입일", record.get("buy_date"))
+    show("심사 시각", record.get("timestamp"))
+    show("최종판정", "미체결" if "미체결" in str(record.get("reason")) else verdict(record.get("approved")))
+    show("최종 근거", record.get("reason") or record.get("ai_reason"))
+    show("Astra 모델", model.get("model"))
+    show("Astra 상태", model.get("status"))
+    show("Astra 자체 판정", verdict(model.get("approved")))
+    show("Astra 점수", model.get("score"))
+    show("Astra 이유", model.get("reason"))
+    entry, stop, target = (record.get(k) for k in ("entry_price", "stop_price", "target_price"))
+    show("매입 단가", record.get("buy_price"))
+    show("심사 당시 진입", entry)
+    show("기록 손절", stop)
+    show("기록 목표", target)
+    ratio = None
+    if all(isinstance(v, (int, float)) for v in (entry, stop, target)) and 0 < stop < entry < target:
+        ratio = f"{(target-entry)/(entry-stop):.2f}배"
+    show("기록 기준 손익비", ratio)
+    show("Gemini 상태", advice.get("status") or model.get("gemini_status"))
+    show("Gemini 모델", advice.get("model"))
+    show("Gemini 역할별 기록", advice.get("role_opinions"))
+    show("Gemini 저장 자문", advice.get("note") or advice.get("reason"))
+    show("로컬 기술 근거", record.get("technical_reason") or record.get("quant_reason"))
+    show("기술 지표 점수", record.get("tv_score"))
+    show("기술 신호", record.get("tv_tags"))
+    show("ML 승률 기록", record.get("ml_win_prob"))
+    show("ML 근거", record.get("ml_reason"))
+    show("GPT 지연(ms)", model.get("latency_ms"))
+    show("전체 심사(ms)", model.get("review_ms"))
+    focus = model.get("next_focus")
+    show("다음 과제", TASKS[focus][0] if isinstance(focus, str) and focus in TASKS else focus)
+
+
+def holding_reviews(st, account):
+    for ticker, position in account.get("holdings", {}).items():
+        with st.expander(f"{position.get('name') or ticker} · 보유분 판단 근거"):
+            if position.get("gpt_shadow") or position.get("gemini_advisory") or position.get("ai_reason") or position.get("reason"):
+                decision_details(st, position)
+            else:
+                st.caption("보유분 직접 연결 근거 미기록")
+            history = [d for d in account.get("ai_decisions", []) if d.get("ticker") == ticker]
+            for item in reversed(history):
+                st.divider()
+                st.caption("동일 종목 심사 기록")
+                decision_details(st, item)
+
+
+def audit(st,accounts,signals=None, *, selected_market=None,show_ledger=True):
     st.subheader("Astra 주문 결정 기록")
-    market = st.segmented_control("시장", ["KRX","US","UPBIT"],format_func=MARKETS.get,
+    market = selected_market or st.segmented_control("시장", ["KRX","US","UPBIT"],format_func=MARKETS.get,
                                   default="US",key="astra_orders_market",label_visibility="collapsed") or "US"
     a = accounts[market]
     if a is None:
@@ -258,16 +295,14 @@ def audit(st,accounts,signals=None):
     rows = []
     for d in reversed(a.get("ai_decisions",[])):
         g = d.get("gpt_shadow") or {}
-        if not g and not str(d.get("model","")).lower().startswith("gpt"):
-            continue
         ts = pd.to_datetime(d.get("timestamp"),errors="coerce")
         when = "—" if pd.isna(ts) else (ts.tz_convert("Asia/Seoul") if ts.tzinfo else ts).strftime("%Y-%m-%d %H:%M:%S")
         status = {"limit":"한도 대기","invalid":"데이터 보류","unavailable":"연결 대기","error":"통신 오류"}.get(g.get("status"))
-        rows.append({"시간 (KST)":when,"종목":d.get("name") or d.get("ticker") or d.get("symbol"),
+        rows.append({"record":d,"시간 (KST)":when,"종목":d.get("name") or d.get("ticker") or d.get("symbol"),
                      "방향":"매도" if d.get("action")=="SELL" else "매수",
                      "최종판정":status or ("승인" if d.get("approved") else ("미체결" if "미체결" in str(d.get("reason")) else "보류")),
                      "점수":None if status else d.get("score"), "판단 근거":d.get("reason",""),
-                     "GPT(ms)":g.get("latency_ms"), "심사 전체(ms)":g.get("review_ms"), "시세 수신 후(ms)":g.get("quote_to_decision_ms"), "Gemini":{"ok":"참여","limit":"한도 대기","TimeoutError":"시간 초과"}.get(g.get("gemini_status"),"—"),
+                     "GPT(ms)":g.get("latency_ms"), "심사 전체(ms)":g.get("review_ms"), "시세 수신 후(ms)":g.get("quote_to_decision_ms"), "Gemini":{"ok":"참여","limit":"한도 대기","TimeoutError":"시간 초과"}.get((d.get("gemini_advisory") or {}).get("status") or g.get("gemini_status"),"미기록"),
                      "다음 과제":TASKS.get(g.get("next_focus"),("—",))[0]})
     if rows:
         st.caption("아래 시간은 Astra 주문 심사 시각입니다. 시세 감시와 기술 조건 검색은 위 점검 기록에 표시됩니다.")
@@ -275,7 +310,7 @@ def audit(st,accounts,signals=None):
         measured = current.dropna(subset=["심사 전체(ms)"])
         if not measured.empty:
             st.caption(f'보조 분석 포함 심사 시간 · 최근 {len(measured)}건 중앙값 {measured["심사 전체(ms)"].median()/1000:.1f}초 · 상위 10% 경계 {measured["심사 전체(ms)"].quantile(.9)/1000:.1f}초')
-        st.caption("행을 선택하면 판단 근거와 심사 시간을 확인할 수 있습니다.")
+        st.caption("행을 선택하면 저장된 근거와 심사 시간을 확인할 수 있습니다. 과거 기록은 원문 길이가 제한되어 있습니다.")
         summary = current[["시간 (KST)","종목","방향","최종판정","점수"]]
         event = st.dataframe(summary,hide_index=True,width="stretch",row_height=40,
                              column_config={"시간 (KST)":st.column_config.TextColumn(width=190),
@@ -285,7 +320,7 @@ def audit(st,accounts,signals=None):
         if chosen and chosen[0] < len(current):
             row = current.iloc[chosen[0]]
             with st.expander(f"{row['종목']} · {row['시간 (KST)']} · {row['최종판정']}",expanded=True):
-                st.text(str(row["판단 근거"] or "기록된 근거가 없습니다."))
+                decision_details(st, row["record"])
                 st.caption(f"Gemini {row['Gemini']}  ·  다음 과제 {row['다음 과제']}")
                 timing = [f"{label} {float(row[col])/1000:.2f}초"
                           for col,label in [("GPT(ms)","GPT"),("심사 전체(ms)","전체 심사"),
@@ -296,14 +331,15 @@ def audit(st,accounts,signals=None):
     else:
         st.info(f"{MARKETS[market]} Astra 심사 이력이 없습니다.")
     st.caption("승인은 주문에 대한 판정입니다. 체결 가격과 수량은 해당 봇의 모의 체결 내역에서 확인하세요.")
-    with st.expander(f"{MARKETS[market]} 모의 체결 원장"):
-        events = a.get("trade_logs",[])
-        if events:
-            st.dataframe(pd.DataFrame(events[::-1]).reindex(columns=["timestamp","name","side","fill_price","quantity","reason"])
-                         .rename(columns=dict(timestamp="체결 시각",name="종목",side="구분",fill_price="체결가",quantity="수량",reason="사유")),
-                         hide_index=True,width="stretch")
-        else:
-            st.caption("기록된 모의 체결이 없습니다.")
+    if show_ledger:
+        with st.expander(f"{MARKETS[market]} 모의 체결 원장"):
+            events = a.get("trade_logs",[])
+            if events:
+                st.dataframe(pd.DataFrame(events[::-1]).reindex(columns=["timestamp","name","side","fill_price","quantity","reason"])
+                             .rename(columns=dict(timestamp="체결 시각",name="종목",side="구분",fill_price="체결가",quantity="수량",reason="사유")),
+                             hide_index=True,width="stretch")
+            else:
+                st.caption("기록된 모의 체결이 없습니다.")
 
 
 def research(st,accounts,q):
@@ -313,21 +349,34 @@ def research(st,accounts,q):
              ("03    GPT ASTRA","최종 결정","보조 분석과 청산 성과를 대조해 매수·재량 매도를 심사하고 다음 과제를 정합니다.")]
     st.markdown('<div class="mv-sheet">'+''.join(f'<div class="mv-step" style="--tone:{tone}"><span class="mv-id">{ident}</span><div class="mv-top">{title}</div><div class="mv-small">{body}</div></div>' for (ident,title,body),tone in zip(steps,ACCENTS.values()))+'</div>',unsafe_allow_html=True)
     st.caption("Astra가 응답하지 않으면 주문은 보류합니다. 보호 손절은 다음 시세 점검에서 별도로 처리합니다.")
-    rows=[]
-    for market,a in accounts.items():
-        if a is None:
-            continue
-        outcome=outcome_context(market,a)
-        def task(action):
-            key = q["tasks"].get(f"{market}:{action}")
-            return TASKS.get(key,("손익비와 변동성 · 기본",))[0]
-        rows.append({"시장":MARKETS[market],"매수 과제":task("BUY"),"매도 과제":task("SELL"),
-                     "검색 과제":task("SCAN") if market!="UPBIT" else "—",
-                     "청산 표본":outcome["closed"],"승률(%)":outcome.get("win_pct"),"평균 순수익률(%)":outcome.get("mean_net_pct")})
-    st.dataframe(pd.DataFrame(rows),width="stretch",hide_index=True)
-    st.caption("Astra가 승인한 완전 청산 포지션을 시장별로 묶습니다. 최근 100건 중 10건부터 수수료 반영 성과를 다음 판단에 제공합니다. 코인은 스윙 전환 이후 건만 사용합니다.")
+    paper, model, review = st.tabs(["모의거래 경험", "과거 모델 검증", "가상 판단 복기"], key="mv_learning_views", on_change="rerun")
+    with paper:
+        if paper.open:
+            st.caption("완전 청산된 Astra 승인 모의 포지션만 집계합니다. 아직 청산이 없으면 승률을 계산할 수 없습니다.")
+            rows=[]
+            for market,a in accounts.items():
+                if a is None:
+                    rows.append({"시장":MARKETS[market],"매수 과제":"미확인","매도 과제":"미확인","검색 과제":"미확인",
+                                 "청산 표본":None,"승률(%)":"미산정","평균 순수익률(%)":"미산정"})
+                    continue
+                outcome=outcome_context(market,a)
+                def task(action):
+                    key = q["tasks"].get(f"{market}:{action}")
+                    return TASKS.get(key,("손익비와 변동성 · 기본",))[0]
+                rows.append({"시장":MARKETS[market],"매수 과제":task("BUY"),"매도 과제":task("SELL"),
+                             "검색 과제":task("SCAN") if market!="UPBIT" else "—",
+                             "청산 표본":outcome["closed"],"승률(%)":str(outcome.get("win_pct","미산정")),"평균 순수익률(%)":str(outcome.get("mean_net_pct","미산정"))})
+            st.dataframe(pd.DataFrame(rows),width="stretch",hide_index=True)
+            st.caption("Astra가 승인한 완전 청산 포지션을 시장별로 묶습니다. 최근 100건 중 10건부터 수수료 반영 성과를 다음 판단에 제공합니다. 코인은 스윙 전환 이후 건만 사용합니다.")
 
-    lab_details(st,accounts)
+    with model:
+        if model.open:
+            st.caption("과거 데이터 훈련·독립 검증 성과입니다. 실제 모의계좌 수익률과 다릅니다.")
+            lab_details(st,accounts,mode="model")
+    with review:
+        if review.open:
+            st.caption("실제 주문을 만들지 않은 후보·승인·거절의 가상 사후평가입니다. 모의 체결과 분리해 해석하세요.")
+            lab_details(st,accounts,mode="review")
 
 
 def readiness(st,accounts):
@@ -358,37 +407,40 @@ def readiness(st,accounts):
         st.caption("신규 진입은 각 모의계좌의 현금 10%를 남기고 종목당 20%, 손절 예상 위험 1%로 제한합니다. 일중 손실 2% 또는 고점 대비 10% 하락 시 진입을 중단합니다.")
 
 
-def lab_details(st,accounts=None):
+def lab_details(st,accounts=None, *, mode="both"):
     import swing_lab as lab
     import learning_arena as arena
     from swing_review import summaries
-    st.subheader("시장별 모델 검증과 판정 복기")
-    market=st.radio("검증 시장",list(lab.FILES),format_func=MARKETS.get,horizontal=True,key="lab_market")
+    st.subheader("시장별 과거 모델 검증" if mode=="model" else "시장별 가상 판정 복기" if mode=="review" else "시장별 모델 검증과 판정 복기")
+    market=st.radio("검증 시장",list(lab.FILES),format_func=MARKETS.get,horizontal=True,key=f"lab_market_{mode}")
     account=(accounts or {}).get(market)
-    index=arena.current(market)
-    rows=[]
-    for h in lab.HORIZONS[market]:
-        item=index.get(str(h),{})
-        m=item.get("latest",{})
-        if m.get("ruleset")!=2:
-            item,m = {},{}
-        status="자료 수집 중" if not m else ("검증 통과" if m["passed"] else "보류")
-        rows.append({"기간":f"{h}일","학습 종목":m.get("symbols"),"검증 AUC":m.get("auc"),
-                     "검증 순수익률(%)":m.get("filtered",{}).get("mean"),"새 모델":status,
-                     "모의 비교":"진행 중" if item.get("trial") else "대기",
-                     "Astra 제공":"검증 모델" if item.get("champion") else "기초 지표만"})
-    st.dataframe(pd.DataFrame(rows),hide_index=True,width="stretch")
-    st.caption("시간순 학습·보정·최종 검증 후, 최소 15개 거래일과 60개 후보의 사후 성과로 비교합니다. 현재 종목 목록 중심이라 상장폐지 종목이 빠질 수 있습니다.")
-    experiment=lab.LAB/market/"experiments"/"latest.json"
-    if experiment.is_file():
-        report=json.loads(experiment.read_text("utf-8"))
-        label={"trend":"20일 상승 추세","risk":"ATR 4% 이하","liquidity":"평균 이상 거래량"}[report["hypothesis"]]
-        with st.expander(f"최근 Astra 전략 실험 · {label}"):
-            results=[{"일봉":h,"구간":name,"후보":stats["opportunities"],"선택":stats["selected"],
-                      "전체 기준(%)":stats["baseline_pct"],"가설(%)":stats["selected_pct"]}
-                     for h,periods in report["horizons"].items() for name,stats in periods.items()]
-            st.dataframe(pd.DataFrame(results),hide_index=True,width="stretch")
-            st.caption("비용을 차감한 과거 데이터 실험입니다. 미선택 후보 수익률은 0으로 계산하며 운영 전략은 자동 변경하지 않습니다.")
+    if mode in ("both","model"):
+        index=arena.current(market)
+        rows=[]
+        for h in lab.HORIZONS[market]:
+            item=index.get(str(h),{})
+            m=item.get("latest",{})
+            if m.get("ruleset")!=2:
+                item,m = {},{}
+            status="자료 수집 중" if not m else ("검증 통과" if m["passed"] else "보류")
+            rows.append({"기간":f"{h}일","학습 종목":m.get("symbols"),"검증 AUC":m.get("auc"),
+                         "검증 순수익률(%)":m.get("filtered",{}).get("mean"),"새 모델":status,
+                         "모의 비교":"진행 중" if item.get("trial") else "대기",
+                         "Astra 제공":"검증 모델" if item.get("champion") else "기초 지표만"})
+        st.dataframe(pd.DataFrame(rows),hide_index=True,width="stretch")
+        st.caption("시간순 학습·보정·최종 검증 후, 최소 15개 거래일과 60개 후보의 사후 성과로 비교합니다. 현재 종목 목록 중심이라 상장폐지 종목이 빠질 수 있습니다.")
+        experiment=lab.LAB/market/"experiments"/"latest.json"
+        if experiment.is_file():
+            report=json.loads(experiment.read_text("utf-8"))
+            label={"trend":"20일 상승 추세","risk":"ATR 4% 이하","liquidity":"평균 이상 거래량"}[report["hypothesis"]]
+            with st.expander(f"최근 Astra 전략 실험 · {label}"):
+                results=[{"일봉":h,"구간":name,"후보":stats["opportunities"],"선택":stats["selected"],
+                          "전체 기준(%)":stats["baseline_pct"],"가설(%)":stats["selected_pct"]}
+                         for h,periods in report["horizons"].items() for name,stats in periods.items()]
+                st.dataframe(pd.DataFrame(results),hide_index=True,width="stretch")
+                st.caption("비용을 차감한 과거 데이터 실험입니다. 미선택 후보 수익률은 0으로 계산하며 운영 전략은 자동 변경하지 않습니다.")
+    if mode=="model":
+        return
     if market=="KRX":
         session=(account or {}).get("session",{})
         if session.get("selection"):
@@ -405,6 +457,7 @@ def lab_details(st,accounts=None):
     if not (lab.LAB/"paper.sqlite3").exists():
         st.info("판정 자료 수집 중입니다.")
         return
+    # Existing review storage is displayed in its dedicated view.
     with lab.db() as db:
         note=db.execute("SELECT day,note FROM reviews WHERE market=? AND status='ok' ORDER BY day DESC LIMIT 1",(market,)).fetchone()
         counts=db.execute("SELECT result,count(*) FROM votes WHERE market=? AND action!='LEGACY' GROUP BY result",(market,)).fetchall()
@@ -412,7 +465,10 @@ def lab_details(st,accounts=None):
     if note:
         st.info(f'{note["day"]} · {note["note"]}')
     labels={"approve":"승인","reject":"보류","no_fill":"미체결","unavailable":"한도·오류 등"}
-    st.caption("　".join(f"{labels[k]} {n}건" for k,n in counts) or "판정 대기")
+    st.caption("　".join(f"{labels.get(k,k)} {n}건" for k,n in counts) or "판정 대기")
+    progress=review_counts(lab.LAB/"paper.sqlite3",market)
+    if progress is not None:
+        st.caption(f'승인·보류 판단 중 수익률 결과가 하나 이상 확인된 건 {progress["result_available"]} / {progress["eligible"]}건 (여러 기간 결과 중복 제외)')
     frame=pd.DataFrame(summaries(market))
     if not frame.empty:
         frame["state"]=frame["state"].map(lambda k:lab.STYLES.get(k,{"legacy":"이전 기록","screen":"검색기"}.get(k,k)))

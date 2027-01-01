@@ -373,7 +373,7 @@ def test_quota_label_removed_and_lazy_tabs_enabled():
 
     src = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
     assert "무료 API 일일 한도 모드" not in src
-    assert "astra_ui.quota(st,get_gpt_quota_status())" in src
+    assert "astra_ui.quota(st,learning_quota)" in src
     assert "daily_used" in Path(__file__).with_name("astra_ui.py").read_text(encoding="utf-8")
     assert 'key="mv_main_tab"' in src
     assert 'on_change="rerun"' in src
