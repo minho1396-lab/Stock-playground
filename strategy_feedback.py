@@ -61,7 +61,13 @@ def summarize_gpt_shadow_outcomes(accounts: list[tuple[str, dict[str, Any]]]) ->
 def suggest_gpt_score_threshold(
     accounts: list[tuple[str, dict[str, Any]]], *, market: str, minimum_samples: int = 40
 ) -> dict[str, Any] | None:
-    """Suggest (never apply) an Astra score cutoff after chronological holdout validation."""
+    """Suggest (never apply) an Astra score cutoff after holding-period-purged chronological validation.
+
+    Strictly requires non-overlapping holding periods across the split boundary:
+      - train:      sell_date < split_date
+      - validation: buy_date >= split_date
+    Trades missing buy_date or sell_date are excluded (unverified) rather than leaking across splits.
+    """
     grouped: dict[str, dict[str, Any]] = {}
     for bot_market, account in accounts:
         if bot_market != market:
@@ -70,19 +76,44 @@ def suggest_gpt_score_threshold(
             astra = trade.get("astra_decision") or trade.get("gpt_shadow")
             if not isinstance(astra, dict) or astra.get("status") != "ok" or astra.get("score") is None:
                 continue
-            key = str(trade.get("learning_id") or f"{trade.get('ticker')}:{trade.get('buy_date')}:{trade.get('buy_price')}")
-            row = grouped.setdefault(key, {"pnl": 0.0, "notional": 0.0, "score": int(astra["score"]), "date": str(trade.get("sell_date", ""))})
-            row["date"] = max(row.get("date", ""), str(trade.get("sell_date", "")))
+            buy_dt = str(trade.get("buy_date") or "").strip()
+            sell_dt = str(trade.get("sell_date") or "").strip()
+            if not buy_dt or not sell_dt:
+                continue
+            key = str(trade.get("learning_id") or f"{trade.get('ticker')}:{buy_dt}:{trade.get('buy_price')}")
+            row = grouped.setdefault(
+                key,
+                {
+                    "pnl": 0.0,
+                    "notional": 0.0,
+                    "score": int(astra["score"]),
+                    "buy_date": buy_dt,
+                    "date": sell_dt,
+                },
+            )
+            row["buy_date"] = min(row["buy_date"], buy_dt)
+            row["date"] = max(row["date"], sell_dt)
             row["pnl"] += float(trade.get("realized_pnl") or 0.0)
             row["notional"] += float(trade.get("buy_price") or 0.0) * float(trade.get("shares") or 0.0)
-    samples = [r for r in grouped.values() if r["notional"] > 0]
-    samples.sort(key=lambda r: r["date"])
+    samples = [r for r in grouped.values() if r["notional"] > 0 and r["buy_date"] <= r["date"]]
+    samples.sort(key=lambda r: (r["date"], r["buy_date"]))
     if len(samples) < minimum_samples:
         return None
     for row in samples:
         row["return_pct"] = row["pnl"] / row["notional"] * 100.0
     split_at = int(len(samples) * 0.7)
-    train, validation = samples[:split_at], samples[split_at:]
+    split_date = samples[split_at]["date"]
+    # Strictly purge any trade whose holding window straddles split_date
+    train = [r for r in samples if r["date"] < split_date]
+    validation = [r for r in samples if r["buy_date"] >= split_date]
+    purged_overlap = len(samples) - len(train) - len(validation)
+    if len(train) < 12 or len(validation) < 8:
+        return {
+            "market": market,
+            "status": "insufficient_validation",
+            "samples": len(samples),
+            "purged_overlap": purged_overlap,
+        }
     baseline = sum(r["return_pct"] for r in validation) / len(validation)
     candidates: list[tuple[float, int, int]] = []
     for threshold in range(40, 86, 5):
@@ -96,7 +127,13 @@ def suggest_gpt_score_threshold(
     _, threshold, train_n = max(candidates)
     validation_selected = [r for r in validation if r["score"] >= threshold]
     if len(validation_selected) < max(8, int(len(validation) * 0.25)):
-        return {"market": market, "status": "insufficient_validation", "samples": len(samples), "threshold": threshold}
+        return {
+            "market": market,
+            "status": "insufficient_validation",
+            "samples": len(samples),
+            "threshold": threshold,
+            "purged_overlap": purged_overlap,
+        }
     validated_avg = sum(r["return_pct"] for r in validation_selected) / len(validation_selected)
     validated_lift = validated_avg - baseline
     return {
@@ -104,6 +141,7 @@ def suggest_gpt_score_threshold(
         "status": "validated_candidate" if validated_lift > 0 else "no_improvement",
         "threshold": threshold,
         "samples": len(samples),
+        "purged_overlap": purged_overlap,
         "train_selected": train_n,
         "validation_selected": len(validation_selected),
         "validation_avg_return_pct": round(validated_avg, 2),

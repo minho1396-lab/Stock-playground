@@ -25,6 +25,7 @@ import inspect
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -869,8 +870,8 @@ def build_macro_regime_table(
         s_df = _normalize_date_index(s_raw)
         s_c = s_df["close"].astype(float)
         if mkt == "KRX":
-            # Rising USD/KRW 20d change = FX stress / foreign outflow headwind
-            fx_chg20 = s_c.pct_change(20)
+            # Strictly lag USD/KRW by 1 bar for KRX (KRX closes 15:30 KST, before FX daily close)
+            fx_chg20 = s_c.pct_change(20).shift(1)
             stress_z = _rolling_zscore(fx_chg20, window=60, min_periods=20).reindex(b_df.index, method="ffill").fillna(0.0)
         else:
             # US ^VIX 60d stress Z-score
@@ -1147,6 +1148,8 @@ def train_panel_quant_ml_model(
 
     oos_probs = np.full(len(panel), np.nan, dtype=float)
     fold_reports: list[dict[str, Any]] = []
+    oof_importance_folds: list[list[dict[str, Any]]] = []
+    oof_fold_cutoffs: list[float] = []
     total_purged = 0
 
     for sp in splits:
@@ -1176,13 +1179,40 @@ def train_panel_quant_ml_model(
         )
         oos_probs[va_idx] = va_probs
 
+        # Strictly calibrate per-fold cutoff inside the fold's OWN training split (never va_probs!)
+        tr_probs = _predict_blend(
+            rf,
+            lgbm,
+            hgb,
+            lr,
+            X_all[tr_idx],
+            lgbm_weight=cfg.lgbm_weight,
+            rf_weight=cfg.rf_weight,
+            hgb_weight=cfg.hgb_weight,
+        )
+        fold_cutoff = max(cfg.decision_threshold, round(float(np.quantile(tr_probs, 0.60)), 3))
+
+        # Accumulate strictly out-of-fold permutation importance (never using full-panel final models)
+        fold_imp = _compute_oos_feature_importance(
+            X_all[va_idx],
+            y_va,
+            rf,
+            lgbm,
+            hgb,
+            lr,
+            lgbm_weight=cfg.lgbm_weight,
+            rf_weight=cfg.rf_weight,
+            hgb_weight=cfg.hgb_weight,
+            random_state=cfg.random_state + int(sp["fold"]),
+        )
+        if fold_imp:
+            oof_importance_folds.append(fold_imp)
+        oof_fold_cutoffs.append(fold_cutoff)
+
         total_purged += int(sp["purged_count"])
         va_auc = float(roc_auc_score(y_va, va_probs))
         base_wr = float(y_va.mean()) * 100.0
-        sel_mask = va_probs >= cfg.decision_threshold
-        if sel_mask.sum() < 5:
-            cutoff = float(np.quantile(va_probs, 0.70))
-            sel_mask = va_probs >= cutoff
+        sel_mask = va_probs >= fold_cutoff
         ai_wr = float(y_va[sel_mask].mean()) * 100.0 if sel_mask.sum() > 0 else base_wr
         ai_pf = _compute_profit_factor(ret_all[va_idx][sel_mask])
         base_pf = _compute_profit_factor(ret_all[va_idx])
@@ -1195,6 +1225,7 @@ def train_panel_quant_ml_model(
                 "train_n": int(len(tr_idx)),
                 "purged_n": int(sp["purged_count"]),
                 "val_n": int(len(va_idx)),
+                "fold_cutoff": fold_cutoff,
                 "roc_auc": round(va_auc, 4),
                 "base_win_rate": round(base_wr, 1),
                 "ai_win_rate": round(ai_wr, 1),
@@ -1216,12 +1247,13 @@ def train_panel_quant_ml_model(
     oos_brier = float(brier_score_loss(y_oos, p_oos))
     oos_base_wr = float(y_oos.mean()) * 100.0
 
-    # Calibrate approval threshold using OOS quantiles (selective top ~35-45% setups)
-    cand_thresh = max(cfg.decision_threshold, round(float(np.quantile(p_oos, 0.55)), 3))
+    # Use median of strictly training-derived fold cutoffs (NEVER calibrate cutoff on pooled p_oos!)
+    cand_thresh = (
+        round(float(np.median(oof_fold_cutoffs)), 3)
+        if oof_fold_cutoffs
+        else float(cfg.decision_threshold)
+    )
     sel_oos = p_oos >= cand_thresh
-    if sel_oos.sum() < max(15, int(len(p_oos) * 0.15)):
-        cand_thresh = round(float(np.quantile(p_oos, 0.65)), 3)
-        sel_oos = p_oos >= cand_thresh
 
     oos_ai_wr = float(y_oos[sel_oos].mean()) * 100.0 if sel_oos.sum() > 0 else oos_base_wr
     oos_lift = round(oos_ai_wr - oos_base_wr, 1)
@@ -1244,26 +1276,42 @@ def train_panel_quant_ml_model(
     feat_stds = np.where((~np.isfinite(feat_stds)) | (feat_stds < 1e-6), 1.0, feat_stds)
     feat_medians = np.nanmedian(X_all, axis=0)
 
-    feat_importances = _compute_oos_feature_importance(
-        X_all[oos_mask],
-        y_oos,
-        rf_final,
-        lgbm_final,
-        hgb_final,
-        lr_final,
-        lgbm_weight=cfg.lgbm_weight,
-        rf_weight=cfg.rf_weight,
-        hgb_weight=cfg.hgb_weight,
-        random_state=cfg.random_state,
-    )
+    # Aggregate strictly out-of-fold permutation importances across folds
+    feat_importances: list[dict[str, Any]] = []
+    if oof_importance_folds:
+        by_feat: dict[str, list[dict[str, Any]]] = {}
+        for fold_rows in oof_importance_folds:
+            for item in fold_rows:
+                by_feat.setdefault(str(item["feature"]), []).append(item)
+        for fname in ALL_MODEL_FEATURES:
+            rows_f = by_feat.get(fname)
+            if not rows_f:
+                continue
+            mean_imp = float(np.mean([float(r["importance"]) for r in rows_f]))
+            mean_corr = float(np.mean([float(r["corr"]) for r in rows_f]))
+            group, label_kr = FEATURE_META[fname]
+            feat_importances.append(
+                {
+                    "feature": fname,
+                    "group": group,
+                    "label_kr": label_kr,
+                    "importance": round(mean_imp, 3),
+                    "direction": "양(+) 모멘텀" if mean_corr >= 0 else "음(-) 눌림·역추세",
+                    "corr": round(mean_corr, 3),
+                }
+            )
+        feat_importances.sort(key=lambda r: (r["importance"], abs(r["corr"])), reverse=True)
 
     barrier_counts = panel["barrier"].value_counts().to_dict()
     trained_at = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
 
     report: dict[str, Any] = {
         "market": mkt,
-        "engine_version": "quant-ml-afml-qlib-lgbm-v3" if lgbm_final is not None else "quant-ml-afml-qlib-v3",
+        "engine_version": "quant-ml-afml-qlib-lgbm-v3.1-leakfix" if lgbm_final is not None else "quant-ml-afml-qlib-v3.1-leakfix",
         "lgbm_enabled": bool(lgbm_final is not None),
+        "survivorship_bias_warning": True,
+        "pit_universe_verified": False,
+        "auto_promotion_blocked": True,
         "feature_count": len(ALL_MODEL_FEATURES),
         "trained_at": trained_at,
         "symbols_count": len(used_symbols),
@@ -1315,11 +1363,67 @@ def train_panel_quant_ml_model(
         }
         model_path = save_dir / f"model_{mkt}.joblib"
         report_path = save_dir / f"report_{mkt}.json"
-        joblib.dump(artifact, model_path, compress=3)
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_model = save_dir / f".model_{mkt}.{os.getpid()}.tmp.joblib"
+        with open(tmp_model, "wb") as mfh:
+            joblib.dump(artifact, mfh, compress=3)
+            mfh.flush()
+            os.fsync(mfh.fileno())
+        os.replace(tmp_model, model_path)
+
+        tmp_report = save_dir / f".report_{mkt}.{os.getpid()}.tmp.json"
+        with open(tmp_report, "w", encoding="utf-8") as rfh:
+            rfh.write(json.dumps(report, ensure_ascii=False, indent=2))
+            rfh.flush()
+            os.fsync(rfh.fileno())
+        os.replace(tmp_report, report_path)
         _load_model_cached.cache_clear()
 
     return report
+
+
+def quarantine_legacy_models(
+    model_dir: Path = DEFAULT_MODEL_DIR,
+    *,
+    quarantine_root: Path | None = None,
+    reason: str = "pre_p1_leakage_audit_quarantine",
+) -> dict[str, Any]:
+    """Preserve and isolate legacy unverified model/report artifacts without deleting originals."""
+    import shutil
+
+    src = Path(model_dir)
+    if not src.exists():
+        return {"moved": [], "quarantine_dir": None}
+    ts = datetime.now(KST).strftime("%Y%m%d-%H%M%S")
+    dest_root = Path(quarantine_root) if quarantine_root is not None else src.parent / "quant_models_quarantine"
+    dest = dest_root / ts
+    targets = [
+        p
+        for p in sorted(src.iterdir())
+        if p.is_file() and (p.name.startswith("model_") and p.suffix == ".joblib" or p.name.startswith("report_") and p.suffix == ".json")
+    ]
+    if not targets:
+        return {"moved": [], "quarantine_dir": None}
+    dest.mkdir(parents=True, exist_ok=True)
+    moved: list[str] = []
+    for p in targets:
+        # Preserve original file intact inside quarantine folder
+        shutil.move(str(p), str(dest / p.name))
+        moved.append(p.name)
+    manifest = {
+        "quarantined_at": datetime.now(KST).isoformat(timespec="seconds"),
+        "reason": reason,
+        "auto_promotion_blocked": True,
+        "files": moved,
+        "quarantine_dir": str(dest),
+    }
+    manifest_tmp = src / f".quarantine.{os.getpid()}.tmp"
+    with open(manifest_tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(manifest, ensure_ascii=False, indent=2))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(manifest_tmp, src / "QUARANTINED.json")
+    _load_model_cached.cache_clear()
+    return manifest
 
 
 def _fetch_upbit_daily_extended(ticker: str, target_bars: int = 580) -> pd.DataFrame | None:

@@ -14,23 +14,34 @@ import swing_lab as lab
 
 
 def replay(vote, frame, h):
-    """Common next-session counterfactual. The decision day's extremes are never used."""
+    """Common next-session counterfactual returning (net, label, available_at).
+
+    Decision-day extremes are never used, and future next-open gaps are NOT dropped
+    as NULL (which would bias win-rate denominators); adverse next opens that cannot
+    be entered under stop/target rules are recorded as 0.0% non-fill with available_at.
+    """
     bars = frame[frame.index > pd.Timestamp(vote["day"])].iloc[:h]
-    if len(bars)<h or bars.volume.iloc[0]<=0:
+    if len(bars)<h:
         return None
     if (bars.index[-1]-pd.Timestamp(vote["day"])).days > 2*h+6:
         return None
+    available_at = bars.index[-1].strftime("%Y%m%d")
     market = vote["market"]
+    if bars.volume.iloc[0]<=0:
+        return 0.0,"익일 거래없음 미체결",available_at
     if vote["action"]=="SELL":
         if not vote["price"]:
             return None
         change = 100*(float(bars.close.iloc[-1])/vote["price"]-1)
         label = ("매도 뒤 상승" if change>0 else "매도 뒤 하락") if vote["result"]=="approve" else ("보유 뒤 상승" if change>0 else "보유 뒤 하락")
-        return change,label
+        return change,label,available_at
     entry = float(bars.open.iloc[0])
     stop,target = vote["stop"],vote["target"]
-    if not stop or not target or not 0<stop<entry<target or target-entry<1.15*(entry-stop):
-        return None,"시가 진입 불가"
+    if not stop or not target or entry <= 0:
+        return None
+    if not 0<stop<entry<target or target-entry<1.15*(entry-stop):
+        # Preserve in paired denominator as explicit 0.0% non-fill instead of dropping
+        return 0.0,"시가 진입 보류",available_at
     px = bars.close.iloc[-1]
     for bar in bars.itertuples():
         if bar.low<=stop:
@@ -41,7 +52,7 @@ def replay(vote, frame, h):
             break
     net = float(arena.net_return(market,entry,px))
     label = ("승인 이익" if net>0 else "승인 손실") if vote["result"]=="approve" else ("놓친 상승" if net>0 else "회피 손실")
-    return net,label
+    return net,label,available_at
 
 
 def follow(market):
@@ -70,12 +81,16 @@ def follow(market):
                     for h in lab.HORIZONS[market]:
                         result = replay(v,frame,h)
                         if result:
-                            db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",(v["id"],h,*result))
+                            net_val, label_val, avail_val = result
+                            db.execute(
+                                "INSERT OR IGNORE INTO outcomes(vote,horizon,net,label,available_at) VALUES(?,?,?,?,?)",
+                                (v["id"],h,net_val,label_val,avail_val),
+                            )
         except Exception as exc:
             logging.warning("Replay deferred %s %s",ticker,type(exc).__name__)
 
 
-def select(item, data):
+def select(item, data, *, allow_auto_promote: bool = True):
     """Evaluate on completed, paired prospective observations only."""
     def paired(key,other=None):
         name = item[key]["version"]
@@ -95,7 +110,7 @@ def select(item, data):
         if pair and pair[0]["n"]>=20 and (pair[0]["mean"]<=0 or pair[0]["mean"]<pair[1]["mean"]):
             fallback = paired("reserve","champion") if item.get("reserve") else None
             item["withdrawn"] = item.pop("champion")["version"]
-            if fallback and passes(fallback[0]) and fallback[0]["mean"]>fallback[1]["mean"]:
+            if allow_auto_promote and fallback and passes(fallback[0]) and fallback[0]["mean"]>fallback[1]["mean"]:
                 item["champion"] = item.pop("reserve")
             return
     if item.get("trial"):
@@ -104,6 +119,9 @@ def select(item, data):
             trial,base = pair
             item["last_comparison"] = dict(trial=trial,base=base)
             if passes(trial) and trial["mean"]>base["mean"] and trial["win"]>=base["win"]:
+                if not allow_auto_promote:
+                    item["promotion_blocked"] = "reverification_required"
+                    return
                 if item.get("champion"):
                     item["reserve"] = item.pop("champion")
                 item["champion"] = item.pop("trial")
@@ -117,12 +135,13 @@ def compare(market):
         return
     with lab.db() as db:
         for h,item in index.items():
-            if int(h) not in lab.HORIZONS[market] or item.get("latest",{}).get("ruleset")!=2:
+            if int(h) not in lab.HORIZONS[market] or item.get("latest",{}).get("ruleset")!=arena.RULESET_VERSION:
                 continue
             rows = db.execute("""SELECT day,ticker,net,models FROM votes v JOIN outcomes o ON o.vote=v.id
-                WHERE v.market=? AND o.horizon=? AND action='BUY' AND net IS NOT NULL ORDER BY day,id""",(market,int(h)))
+                WHERE v.market=? AND o.horizon=? AND action='BUY' AND net IS NOT NULL
+                AND o.available_at IS NOT NULL ORDER BY day,id""",(market,int(h)))
             samples = {(r["day"],r["ticker"]):(r["day"],r["net"],json.loads(r["models"]).get(h,{})) for r in rows}
-            select(item,list(samples.values()))
+            select(item,list(samples.values()),allow_auto_promote=arena.AUTO_PROMOTE_ENABLED)
     arena.save(lab.LAB/market/"index.json",index)
 
 

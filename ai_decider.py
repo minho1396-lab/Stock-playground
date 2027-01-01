@@ -1457,9 +1457,10 @@ async def evaluate_trade_candidate(
     if pool!="UI" and action=="BUY":
         try:
             from swing_lab import completed_context, experience, session_day
-            feedback.update(completed_context(market))
+            as_of_day = session_day(market).strftime("%Y%m%d")
+            feedback.update(completed_context(market, as_of=as_of_day))
             if regime and stop_price and target_price:
-                cases = experience(market,session_day(market).strftime("%Y%m%d"),symbol,regime,
+                cases = experience(market,as_of_day,symbol,regime,
                                    price,stop_price,target_price)
                 if cases:
                     feedback["similar_cases"] = cases

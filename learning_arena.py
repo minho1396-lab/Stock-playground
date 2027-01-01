@@ -13,13 +13,18 @@ import requests
 import swing_lab as lab
 
 TARGET = {"KRX":250,"US":400,"UPBIT":40}
+RULESET_VERSION = 3
+AUTO_PROMOTE_ENABLED = False  # Block automatic promotion until PIT re-verification passes
 LOG = logging.getLogger(__name__)
 
 
 def save(path, payload):
     path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload,allow_nan=False),encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload,allow_nan=False))
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp,path)
 
 
@@ -121,18 +126,40 @@ def net_return(market,entry,exit_price):
 
 
 def samples(frame,market,h):
+    """Build causal (decision_day, available_day, features, net_return) rows.
+
+    Sample eligibility uses ONLY decision-bar t known values (close[t], stop[t],
+    target[t], volume[t]). Future t+1 open price and t+1 full-day volume NEVER
+    pre-filter samples; adverse overnight gap-downs or zero-volume next sessions
+    remain in the panel (gap-down executes at open[t+1] or 0.0% non-fill if halted).
+    """
     x,stop,target = inputs(frame,market)
+    close_t = frame["close"]
     entry = frame.open.shift(-1)
+    next_vol = frame.volume.shift(-1)
     px = frame.close.shift(-h)
     # Work backwards so the first barrier wins. Same candle collisions prefer the stop.
     for step in range(h,0,-1):
         op = frame.open.shift(-step)
         px = px.where(frame.high.shift(-step)<target,np.maximum(target,op))
         px = px.where(frame.low.shift(-step)>stop,np.minimum(stop,op))
+    # If next-day open gaps below stop, exit immediately at next open (full gap loss, never hidden)
+    px = px.where(entry > stop, entry)
     net = net_return(market,entry,px)
-    good = ((frame.index.to_series().shift(-h)-frame.index.to_series()).dt.days.le(2*h+6)&x.notna().all(axis=1)&(stop>0)&(entry>stop)&(target>entry)&
-            ((target-entry)>=1.15*(entry-stop))&(frame.volume.shift(-1)>0)&(frame.volume>0)&
-            (frame.index.to_series().shift(-h).notna())&(frame.index.to_series().diff().dt.days.rolling(50).max()<=10))
+    # Next-day zero-volume halt -> 0.0% non-fill kept in denominator rather than dropped
+    net = net.where((next_vol > 0) & (entry > 0), 0.0)
+    # Causal eligibility ONLY: uses bar t known values + existence of evaluation horizon
+    good = (
+        x.notna().all(axis=1)
+        & (stop > 0)
+        & (close_t > stop)
+        & (target > close_t)
+        & ((target - close_t) >= 1.15 * (close_t - stop))
+        & (frame.volume > 0)
+        & (frame.index.to_series().shift(-h).notna())
+        & (frame.index.to_series().diff().dt.days.rolling(50).max() <= 10)
+        & np.isfinite(net)
+    )
     day = frame.index.to_numpy(dtype="datetime64[D]").astype("int32")
     return np.column_stack([day,np.roll(day,-h),x,net])[good].astype("float32")
 
@@ -203,7 +230,7 @@ def current(market):
 
 def train(market):
     root = lab.LAB/market
-    index = {h:item for h,item in current(market).items() if int(h) in lab.HORIZONS[market] and item.get("latest",{}).get("ruleset")==2}
+    index = {h:item for h,item in current(market).items() if int(h) in lab.HORIZONS[market] and item.get("latest",{}).get("ruleset")==RULESET_VERSION}
     version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
     for h in lab.HORIZONS[market]:
         parts = []
@@ -222,20 +249,30 @@ def train(market):
         panel = panel[panel[:,0].argsort(kind="stable")]
         model = fit(panel)
         del panel
-        model.update(version=version,market=market,h=h,symbols=n,ruleset=2)
+        model.update(
+            version=version,
+            market=market,
+            h=h,
+            symbols=n,
+            ruleset=RULESET_VERSION,
+            survivorship_bias_warning="current_constituents_not_pit",
+            auto_promote_allowed=AUTO_PROMOTE_ENABLED,
+        )
         model["passed"] &= n>=int(TARGET[market]*.7)
         save(root/str(h)/(version+".json"),model)
         item = index.setdefault(str(h),{})
         item["latest"] = model
-        # Do not restart a pending trial every Sunday, especially with 40-session horizons.
-        if model["passed"] and not item.get("trial"):
+        # Block automatic trial promotion until re-verification is explicitly enabled
+        if AUTO_PROMOTE_ENABLED and model["passed"] and not item.get("trial"):
             item["trial"] = model
+        elif model["passed"] and not AUTO_PROMOTE_ENABLED:
+            item["promotion_blocked"] = "reverification_required"
         print(market,h,n,model["auc"],model["passed"],flush=True)
     save(root/"index.json",index)
 
 
 def predictions(market,frame):
-    """Only champions reach Astra. Trial scores are saved for identical future opportunities."""
+    """Only re-verified champions reach Astra. Trial scores are saved for identical future opportunities."""
     if frame is None or len(frame)<50:
         return {},{}
     index = current(market)
@@ -246,7 +283,7 @@ def predictions(market,frame):
         return {},{}
     advice,record = {},{}
     for h,item in index.items():
-        if int(h) not in lab.HORIZONS[market] or item.get("latest",{}).get("ruleset")!=2:
+        if int(h) not in lab.HORIZONS[market] or item.get("latest",{}).get("ruleset")!=RULESET_VERSION:
             continue
         for key in ("champion","trial","reserve"):
             model = item.get(key)
@@ -254,7 +291,7 @@ def predictions(market,frame):
                 continue
             p = float(probability(model,row))
             record.setdefault(h,{})[model["version"]] = p>=model["threshold"]
-            if key=="champion":
+            if key=="champion" and AUTO_PROMOTE_ENABLED:
                 advice[h] = round(p*100,1)
     return advice,record
 

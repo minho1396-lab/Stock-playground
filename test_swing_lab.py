@@ -192,13 +192,14 @@ def test_unpriced_kr_candidates_do_not_consume_review_slots(tmp_path,monkeypatch
 def test_experience_returns_balanced_historical_numeric_examples():
     with lab.db() as db:
         for i in range(28):
-            day=f"202612{1+i:02d}"
+            day=f"202611{1+i:02d}"
+            avail=f"202612{1+(i%20):02d}"
             action="approve" if i%2 else "reject"
             net=2 if i%4>=2 else -1
             vote=db.execute("""INSERT INTO votes (market,day,ticker,action,stamp,state,result,score,price,stop,target)
                             VALUES ('US',?,'MA','BUY',?,'range',?,70,100,95,111)""",(day,day,action)).lastrowid
-            db.execute("INSERT INTO outcomes VALUES (?,5,?,'test')",(vote,net))
-    assert lab.experience("US","20261209","NVDA","range",100,95,111)=={}
+            db.execute("INSERT INTO outcomes(vote,horizon,net,label,available_at) VALUES (?,5,?,'test',?)",(vote,net,avail))
+    assert lab.experience("US","20261129","NVDA","range",100,95,111)=={}
     result=lab.experience("US","20261229","NVDA","range",100,95,111)
     assert len(result["groups"])==4
     assert sum(group["n"] for group in result["groups"].values())==28

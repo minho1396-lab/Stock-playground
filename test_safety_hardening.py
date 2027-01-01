@@ -317,3 +317,215 @@ def test_p0_deploy_cron_jobs_all_have_flock_and_timeout():
     assert len(cron_lines) >= 12
     for line in cron_lines:
         assert "timeout -k" in line, f"Missing timeout wrapper in cron line: {line}"
+
+
+# ---------------------------------------------------------------------------
+# P1 Tests: Learning Leakage Prevention, Maturity Guards & Model Quarantine
+# ---------------------------------------------------------------------------
+
+
+def test_p1_swing_lab_enforces_available_at_and_marks_missing_as_unverified(tmp_path, monkeypatch):
+    import swing_lab as lab
+    import swing_review as review
+
+    monkeypatch.setattr(lab, "LAB", tmp_path / "lab")
+    lab._INITIALIZED_DBS.clear()
+
+    # Insert 24 votes entered on 20261201..20261224:
+    # - 12 legacy rows with NULL available_at (must be treated as 미확인)
+    # - 12 immature rows with available_at = 20261230 (must NOT leak when querying as_of=20261228!)
+    with lab.db() as db:
+        for i in range(12):
+            day = f"202612{1 + i:02d}"
+            action = "approve" if i % 2 else "reject"
+            net = 3.0 if i % 4 >= 2 else -2.0
+            vid = db.execute(
+                """INSERT INTO votes(market,day,ticker,action,stamp,state,result,score,price,stop,target)
+                   VALUES ('US',?,'MA','BUY',?,'range',?,75,100,95,112)""",
+                (day, f"{day}T10:00:00", action),
+            ).lastrowid
+            db.execute("INSERT INTO outcomes(vote,horizon,net,label,available_at) VALUES (?,5,?,'legacy',NULL)", (vid, net))
+        for i in range(12):
+            day = f"202612{13 + i:02d}"
+            action = "approve" if i % 2 else "reject"
+            net = 4.0 if i % 4 >= 2 else -1.5
+            vid = db.execute(
+                """INSERT INTO votes(market,day,ticker,action,stamp,state,result,score,price,stop,target)
+                   VALUES ('US',?,'NVDA','BUY',?,'range',?,78,100,95,112)""",
+                (day, f"{day}T10:00:00", action),
+            ).lastrowid
+            db.execute("INSERT INTO outcomes(vote,horizon,net,label,available_at) VALUES (?,5,?,'immature','20261230')", (vid, net))
+
+    # Query at 20261228: neither NULL nor available_at=20261230 may leak
+    assert lab.experience("US", "20261228", "AAPL", "range", 100, 95, 112) == {}
+    ctx = lab.completed_context("US", as_of="20261228")
+    assert "hypothetical_next_open_only" not in ctx
+    assert ctx.get("hypothetical_next_open_status") == "미확인"
+
+    # swing_review.replay records exact available_at and keeps adverse gap-down open as 0.0% non-fill (not NULL)
+    idx = pd.bdate_range("2026-12-01", periods=6)
+    df = pd.DataFrame(
+        {
+            "open": [100.0, 90.0, 91.0, 92.0, 93.0, 94.0],
+            "high": [101.0, 92.0, 93.0, 94.0, 95.0, 96.0],
+            "low": [99.0, 89.0, 90.0, 91.0, 92.0, 93.0],
+            "close": [100.0, 91.0, 92.0, 93.0, 94.0, 95.0],
+            "volume": [10_000] * 6,
+        },
+        index=idx,
+    )
+    vote = {"day": "20261201", "market": "US", "action": "BUY", "result": "approve", "stop": 95.0, "target": 110.0}
+    res = review.replay(vote, df, 3)
+    assert res is not None
+    net_val, label_val, avail_val = res
+    assert net_val == 0.0
+    assert label_val == "시가 진입 보류"
+    assert avail_val == idx[3].strftime("%Y%m%d")
+
+
+def test_p1_learning_arena_no_future_filter_and_blocks_auto_promotion():
+    import numpy as np
+    import learning_arena as arena
+    import swing_review as review
+
+    assert arena.AUTO_PROMOTE_ENABLED is False
+
+    # Construct 120-bar series where bar 80 passes decision-time R:R cleanly,
+    # bar 81 gaps DOWN below stop, and bar 85 has next-day zero volume.
+    idx = pd.bdate_range("2026-01-01", periods=120)
+    close = np.full(120, 100.0)
+    high = close + 1.0
+    low = close - 1.0
+    open_ = close.copy()
+    vol = np.full(120, 50_000.0)
+
+    # Bar 81 gaps down to 85 (below stop ~96) -> MUST NOT be dropped from samples!
+    open_[81] = 85.0
+    high[81] = 86.0
+    low[81] = 84.0
+    close[81] = 85.0
+    # Bar 86 has zero volume -> MUST NOT be dropped, recorded as 0.0 non-fill!
+    vol[86] = 0.0
+
+    df = pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": vol}, index=idx)
+    mat = arena.samples(df, "US", 5)
+    decision_days = set(mat[:, 0].astype(int).tolist())
+    day80 = int(idx[80].to_numpy().astype("datetime64[D]").astype("int32"))
+    day85 = int(idx[85].to_numpy().astype("datetime64[D]").astype("int32"))
+    assert day80 in decision_days
+    assert day85 in decision_days
+
+    row80 = mat[mat[:, 0].astype(int) == day80][0]
+    row85 = mat[mat[:, 0].astype(int) == day85][0]
+    # Gap-down entry suffered cost/loss (not positive, not dropped)
+    assert row80[-1] < 0.0
+    # Zero-volume next session recorded as 0.0 non-fill (not dropped)
+    assert row85[-1] == pytest.approx(0.0)
+
+    # Verify auto-promotion is blocked when allow_auto_promote=False
+    item = {"champion": {"version": "A"}, "trial": {"version": "B"}}
+    rows = [(i, 3 if i % 4 != 0 else -2, {"A": True, "B": i % 4 != 0 or i % 12 == 0}) for i in range(60)]
+    review.select(item, rows, allow_auto_promote=False)
+    assert item["champion"]["version"] == "A"
+    assert item.get("promotion_blocked") == "reverification_required"
+
+
+def test_p1_strategy_feedback_purges_overlapping_holding_periods():
+    import strategy_feedback as sf
+
+    # 50 trades: early trades sell before 20260301; 10 straddling trades buy on 20260201 & sell in 20260305..14;
+    # 15 clean validation trades buy & sell in 20260401..20260420.
+    trades = []
+    for i in range(25):
+        day_b = f"202601{1 + (i % 20):02d}"
+        day_s = f"202602{1 + (i % 20):02d}"
+        score = 80 if i % 2 == 0 else 55
+        pnl = 100.0 if score >= 75 else -80.0
+        trades.append(
+            {
+                "learning_id": f"T-{i}",
+                "ticker": f"S{i}",
+                "buy_date": day_b,
+                "sell_date": day_s,
+                "buy_price": 100.0,
+                "shares": 10.0,
+                "realized_pnl": pnl,
+                "gpt_shadow": {"status": "ok", "score": score, "approved": True},
+            }
+        )
+    # Straddling holding-period trades (bought in train window, sold AFTER split_date!)
+    for i in range(10):
+        trades.append(
+            {
+                "learning_id": f"OVERLAP-{i}",
+                "ticker": f"O{i}",
+                "buy_date": "20260205",
+                "sell_date": f"202604{10 + i:02d}",
+                "buy_price": 100.0,
+                "shares": 10.0,
+                "realized_pnl": 500.0,
+                "gpt_shadow": {"status": "ok", "score": 80, "approved": True},
+            }
+        )
+    for i in range(15):
+        day_b = f"202604{1 + i:02d}"
+        day_s = f"202604{5 + i:02d}"
+        score = 80 if i % 2 == 0 else 55
+        pnl = 120.0 if score >= 75 else -60.0
+        trades.append(
+            {
+                "learning_id": f"VAL-{i}",
+                "ticker": f"V{i}",
+                "buy_date": day_b,
+                "sell_date": day_s,
+                "buy_price": 100.0,
+                "shares": 10.0,
+                "realized_pnl": pnl,
+                "gpt_shadow": {"status": "ok", "score": score, "approved": True},
+            }
+        )
+    res = sf.suggest_gpt_score_threshold([("US", {"closed_trades": trades, "holdings": {}})], market="US")
+    assert res is not None
+    assert res["purged_overlap"] >= 10
+    # Inflated +50% straddling trades must NOT contaminate validation average (max clean val return is +12%)
+    assert res.get("validation_avg_return_pct", 0) <= 15.0
+
+
+def test_p1_quant_ml_krw_fx_is_lagged_and_quarantine_preserves_originals(tmp_path):
+    import numpy as np
+    import quant_ml_engine as qme
+
+    idx = pd.bdate_range("2026-01-01", periods=90)
+    kospi = pd.DataFrame(
+        {"open": 2500.0, "high": 2510.0, "low": 2490.0, "close": np.linspace(2500.0, 2600.0, 90), "volume": 1e6},
+        index=idx,
+    )
+    fx1 = pd.DataFrame(
+        {"open": 1350.0, "high": 1355.0, "low": 1345.0, "close": np.linspace(1350.0, 1380.0, 90), "volume": 1.0},
+        index=idx,
+    )
+    fx2 = fx1.copy()
+    # Mutate ONLY the final bar's KRW=X close drastically -> must NOT affect final bar's KRX macro_stress_z!
+    fx2.iloc[-1, fx2.columns.get_loc("close")] = 1900.0
+
+    t1 = qme.build_macro_regime_table("KRX", macro_frames={"bench": kospi, "stress": fx1})
+    t2 = qme.build_macro_regime_table("KRX", macro_frames={"bench": kospi, "stress": fx2})
+    assert float(t1["macro_stress_z"].iloc[-1]) == pytest.approx(float(t2["macro_stress_z"].iloc[-1]))
+
+    # Quarantine preserves legacy model/report originals byte-for-byte
+    mdir = tmp_path / "quant_models"
+    mdir.mkdir()
+    orig_model = b"fake-joblib-bytes-krx"
+    orig_report = json.dumps({"market": "KRX", "legacy": True}).encode("utf-8")
+    (mdir / "model_KRX.joblib").write_bytes(orig_model)
+    (mdir / "report_KRX.json").write_bytes(orig_report)
+
+    manifest = qme.quarantine_legacy_models(mdir)
+    assert manifest["auto_promotion_blocked"] is True
+    assert set(manifest["files"]) == {"model_KRX.joblib", "report_KRX.json"}
+    assert not (mdir / "model_KRX.joblib").exists()
+    assert (mdir / "QUARANTINED.json").is_file()
+    qdir = Path(manifest["quarantine_dir"])
+    assert (qdir / "model_KRX.joblib").read_bytes() == orig_model
+    assert (qdir / "report_KRX.json").read_bytes() == orig_report
+

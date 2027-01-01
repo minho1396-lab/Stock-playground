@@ -190,24 +190,39 @@ def readiness(market, account):
     return dict(n=n,win=win,pf=pf,mean=mean,dd=100*dd,days=days,dup=dup,paper_criteria=ready,sync="미검증")
 
 
+_INITIALIZED_DBS: set[str] = set()
+
+
 @contextmanager
 def db():
     LAB.mkdir(mode=0o700,parents=True,exist_ok=True)
-    conn = sqlite3.connect(LAB/"paper.sqlite3",timeout=3)
+    db_file = LAB/"paper.sqlite3"
+    conn = sqlite3.connect(db_file,timeout=10)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        key = str(db_file.resolve())
+        if key not in _INITIALIZED_DBS:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            with conn:
+                conn.executescript("""
+                CREATE TABLE IF NOT EXISTS votes(
+                  id INTEGER PRIMARY KEY, market TEXT, day TEXT, ticker TEXT, action TEXT,
+                  stamp TEXT, state TEXT, result TEXT, score INTEGER, price REAL, stop REAL, target REAL,
+                  models TEXT, reason TEXT, UNIQUE(market,stamp,ticker,action));
+                CREATE INDEX IF NOT EXISTS vote_days ON votes(market,day);
+                CREATE TABLE IF NOT EXISTS outcomes(
+                  vote INTEGER, horizon INTEGER, net REAL, label TEXT, available_at TEXT,
+                  PRIMARY KEY(vote,horizon));
+                CREATE TABLE IF NOT EXISTS reviews(
+                  market TEXT, day TEXT, status TEXT, note TEXT, PRIMARY KEY(market,day));
+                """)
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(outcomes)").fetchall()}
+                if "available_at" not in cols:
+                    conn.execute("ALTER TABLE outcomes ADD COLUMN available_at TEXT")
+            _INITIALIZED_DBS.add(key)
         with conn:
-            conn.executescript("""
-            CREATE TABLE IF NOT EXISTS votes(
-              id INTEGER PRIMARY KEY, market TEXT, day TEXT, ticker TEXT, action TEXT,
-              stamp TEXT, state TEXT, result TEXT, score INTEGER, price REAL, stop REAL, target REAL,
-              models TEXT, reason TEXT, UNIQUE(market,stamp,ticker,action));
-            CREATE INDEX IF NOT EXISTS vote_days ON votes(market,day);
-            CREATE TABLE IF NOT EXISTS outcomes(
-              vote INTEGER, horizon INTEGER, net REAL, label TEXT, PRIMARY KEY(vote,horizon));
-            CREATE TABLE IF NOT EXISTS reviews(
-              market TEXT, day TEXT, status TEXT, note TEXT, PRIMARY KEY(market,day));
-            """)
             yield conn
     finally:
         conn.close()
@@ -274,30 +289,46 @@ def archive_scan(market,ticker,metrics,result):
     archive(market,{"ai_decisions":[row]})
 
 
-def completed_context(market):
-    """Report sufficiently populated hypothetical cells separately from filled P&L."""
+def completed_context(market, as_of=None):
+    """Report sufficiently populated, maturity-verified hypothetical cells separately from filled P&L.
+
+    Rows lacking available_at (legacy/unverified) or maturing on/after as_of are excluded
+    (treated as '미확인') so future outcomes can never leak into Astra prompts.
+    """
     if not (LAB/"paper.sqlite3").is_file():
         return {}
+    cutoff = str(as_of or session_day(market).strftime("%Y%m%d"))
     with db() as c:
         rows = c.execute("""SELECT state,result,COUNT(*) AS n,round(avg(net),2) AS avg_net_pct FROM votes v
             JOIN outcomes o ON v.id=o.vote WHERE v.market=? AND action='BUY' AND net IS NOT NULL
+            AND o.available_at IS NOT NULL AND o.available_at < ?
             AND horizon=? AND state!='legacy' GROUP BY state,result HAVING COUNT(*)>=10 ORDER BY n DESC LIMIT 6""",
-            (market,HORIZONS[market][1])).fetchall()
-    return {"hypothetical_next_open_only":[dict(r) for r in rows]} if rows else {}
+            (market,cutoff,HORIZONS[market][1])).fetchall()
+        missing_n = c.execute("""SELECT COUNT(*) FROM votes v JOIN outcomes o ON v.id=o.vote
+            WHERE v.market=? AND action='BUY' AND horizon=? AND (o.available_at IS NULL OR o.available_at='')""",
+            (market,HORIZONS[market][1])).fetchone()[0]
+    out = {}
+    if rows:
+        out["hypothetical_next_open_only"] = [dict(r) for r in rows]
+    elif missing_n:
+        out["hypothetical_next_open_status"] = "미확인"
+    return out
+
 
 def experience(market, day, ticker, state, price, stop, target):
-    """Find mature comparable cases using numeric data from the existing ledger."""
+    """Find mature comparable cases strictly requiring outcome maturity available_at < day."""
     if not (LAB/"paper.sqlite3").is_file() or not 0 < stop < price < target:
         return {}
     risk = (price-stop)/price
     reward_risk = (target-price)/(price-stop)
     with db() as c:
-        rows = c.execute("""SELECT v.day,v.ticker,v.result,v.score,v.price,v.stop,v.target,o.net
+        rows = c.execute("""SELECT v.day,v.ticker,v.result,v.score,v.price,v.stop,v.target,o.net,o.available_at
             FROM votes v JOIN outcomes o ON o.vote=v.id
-            WHERE v.market=? AND v.day<? AND v.action='BUY' AND v.state=?
+            WHERE v.market=? AND v.day<? AND o.available_at IS NOT NULL AND o.available_at < ?
+            AND v.action='BUY' AND v.state=?
             AND v.result IN ('approve','reject') AND o.horizon=5 AND o.net IS NOT NULL
             AND v.price>v.stop AND v.target>v.price
-            ORDER BY v.day DESC,v.id DESC LIMIT 500""",(market,day,state)).fetchall()
+            ORDER BY v.day DESC,v.id DESC LIMIT 500""",(market,day,day,state)).fetchall()
     groups = {}
     seen = set()
     for row in rows:
