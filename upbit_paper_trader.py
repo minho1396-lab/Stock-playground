@@ -208,17 +208,60 @@ class UpbitPublicAPI:
         self.candle_client = candle_client
 
     def _get_json(self, path: str, params: dict[str, str] | None = None) -> Any:
-        try:
-            response = self.session.get(
-                f"{UPBIT_API_BASE}/{path}",
-                params=params,
-                timeout=15,
-            )
-            response.raise_for_status()
-            return response.json()
-        finally:
-            if self.delay_seconds:
-                time.sleep(self.delay_seconds)
+        max_attempts = 3
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                response = self.session.get(
+                    f"{UPBIT_API_BASE}/{path}",
+                    params=params,
+                    timeout=15,
+                )
+                status = int(getattr(response, "status_code", 200) or 200)
+                if status in (429, 502, 503, 504) and attempt < max_attempts - 1:
+                    retry_after_raw = (getattr(response, "headers", None) or {}).get("Retry-After")
+                    wait_sec = min(4.0, 0.5 * (2**attempt))
+                    if retry_after_raw is not None:
+                        try:
+                            wait_sec = min(10.0, max(0.2, float(str(retry_after_raw).strip())))
+                        except ValueError:
+                            pass
+                    LOGGER.warning(
+                        "업비트 API HTTP %d (%s) — %.1f초 후 재시도 (%d/%d)",
+                        status,
+                        path,
+                        wait_sec,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    time.sleep(wait_sec)
+                    continue
+                response.raise_for_status()
+                return response.json()
+            except requests.RequestException as exc:
+                last_exc = exc
+                resp = getattr(exc, "response", None)
+                status = int(getattr(resp, "status_code", 0) or 0) if resp is not None else 0
+                retryable = (status == 0) or (status in (429, 502, 503, 504))
+                if retryable and attempt < max_attempts - 1:
+                    wait_sec = min(4.0, 0.5 * (2**attempt))
+                    LOGGER.warning(
+                        "업비트 API 연결 오류(%s, %s) — %.1f초 후 재시도 (%d/%d)",
+                        type(exc).__name__,
+                        path,
+                        wait_sec,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    time.sleep(wait_sec)
+                    continue
+                raise
+            finally:
+                if self.delay_seconds:
+                    time.sleep(self.delay_seconds)
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"업비트 API 호출 실패: {path}")
 
     def get_top_markets(self, limit: int = 30) -> list[dict[str, Any]]:
         all_markets = self._get_json("market/all", {"isDetails": "false"})
@@ -1047,6 +1090,9 @@ def update_account(
         if not same_day_rescan or quote_source is not None:
             for ticker, position in list(account["holdings"].items()):
                 if ticker not in daily_bars:
+                    if quote_source is not None:
+                        LOGGER.warning("%s 실시간 시세 미확인으로 해당 종목 감시만 보류합니다.", ticker)
+                        continue
                     raise RuntimeError(f"{ticker} 당일 일봉 데이터가 누락되어 업데이트를 중단합니다.")
                 prices = _validated_bar(daily_bars[ticker], ticker)
                 stop_price = float(position["stop_price"])
@@ -1929,11 +1975,20 @@ def run_daily_update(
         bars[KRW_BTC] = btc_history.iloc[-1].to_dict()
     for ticker in account["holdings"]:
         if ticker not in bars:
-            held_history = closed_daily_candles(
-                exchange.get_daily_ohlcv(ticker),
-                as_of=now,
-            )
+            try:
+                held_history = closed_daily_candles(
+                    exchange.get_daily_ohlcv(ticker),
+                    as_of=now,
+                )
+            except Exception as exc:
+                if api is None:
+                    LOGGER.warning("%s 보유 종목 일봉 조회 실패(종목 격리): %s", ticker, type(exc).__name__)
+                    continue
+                raise
             if held_history.empty or held_history.index[-1].date() + timedelta(days=1) != trade_day:
+                if api is None:
+                    LOGGER.warning("%s 보유 종목 확정 일봉 미확인(종목 격리)", ticker)
+                    continue
                 raise RuntimeError(f"{ticker} 보유 종목의 확정 일봉 데이터를 찾지 못했습니다.")
             frames[ticker] = held_history
             bars[ticker] = held_history.iloc[-1].to_dict()
@@ -1948,8 +2003,10 @@ def run_daily_update(
         symbols = set(account["holdings"]) | (set(candidates["ticker"]) if not candidates.empty else set())
         if symbols:
             quotes = swing_quotes(exchange, symbols)
-            if not set(account["holdings"]).issubset(quotes):
-                raise RuntimeError("보유 코인의 현재가 확인 필요")
+            missing_held = sorted(set(account["holdings"]) - set(quotes))
+            for miss in missing_held:
+                LOGGER.warning("업비트 보유 코인 실시간 시세 미확인(타 종목 감시 계속): %s", miss)
+                bars.pop(miss, None)
             for key, price in quotes.items():
                 bars[key] = dict.fromkeys(("open","high","low","close"), price)
             if not candidates.empty:
@@ -1984,70 +2041,133 @@ def swing_quotes(exchange, symbols):
             and 0 < float(r.get("trade_price") or 0) < math.inf and -5 <= now - float(r.get("trade_timestamp",0))/1000 < 90}
 
 
-def monitor_swing(data_path=DEFAULT_DATA_PATH):
-    """Check prices each minute. Refresh the daily screen and evaluate target events."""
+def monitor_swing(data_path=DEFAULT_DATA_PATH, *, api: Any | None = None, as_of: datetime | None = None):
+    """Check protective stop-losses FIRST (isolated from scan/daily-bar failures), then run guarded scan."""
     lab.paper_only()
     from live_executor import load_broker_ledger
     if load_broker_ledger().get("kill_switch"):
         raise RuntimeError("모의 거래 중지")
-    current = load_account(data_path,persist_migration=False)
-    wall = datetime.now(KST)
-    check_day=lab.session_day("UPBIT",wall).strftime("%Y%m%d")
-    book=current.get("session",{})
-    if (wall.hour==9 and wall.minute<6) or current.get("last_updated_date")!=check_day:
-        if wall.hour!=9 or wall.minute>=6:
-            return run_daily_update(data_path=data_path,strategy_mode="swing",force_rescan=True)
-    elif len(current["holdings"])<MAX_HOLDINGS and time.time()-book.get("last_scan",0)>=300:
-        return run_daily_update(data_path=data_path,strategy_mode="swing",force_rescan=True)
+    wall = as_of or datetime.now(KST)
+    check_day = lab.session_day("UPBIT", wall).strftime("%Y%m%d")
     path = Path(data_path)
+    exchange = api or UpbitPublicAPI()
+
+    # 1) Protective stop-loss & held-position monitoring ALWAYS runs first,
+    #    isolated per holding and insulated from daily-bar / candidate scan failures.
     with _account_lock(path):
-        account = load_account(path,persist_migration=False)
-        state=account.setdefault("session",{})
-        state["checked"]=wall.isoformat(timespec="seconds")
-        if not account["holdings"]:
-            _save_account(account,path)
-            return account
-        lab.paper_only()
-        exchange=UpbitPublicAPI()
-        prices = swing_quotes(exchange,account["holdings"])
+        account = load_account(path, persist_migration=False)
+        state = account.setdefault("session", {})
+        state["checked"] = wall.isoformat(timespec="seconds")
         today = check_day
-        state["quotes_seen"]={t:(f"{prices[t]:,.2f}원" if t in prices else "시세 미확인") for t in account["holdings"]}
-        for ticker in set(account["holdings"])-set(prices):
-            LOGGER.warning("Upbit stale or unavailable quote %s",ticker)
-        for ticker, price in prices.items():
-            pos = account["holdings"][ticker]
-            pos["current_price"] = price
-            if price <= float(pos["stop_price"]):
-                _close_position(account,ticker,pos,today,price,"손절")
-            elif (price>=pos["target_price"] and time.time()>=pos.get("review_after",0)
-                    and account.get("last_updated_date")==today):
-                pos["review_after"]=time.time()+1800
+        if account["holdings"]:
+            lab.paper_only()
+            try:
+                prices = swing_quotes(exchange, account["holdings"])
+            except Exception as exc:
+                LOGGER.warning("업비트 보유종목 시세 조회 실패(보호 루프 보류): %s", type(exc).__name__)
+                prices = {}
+            state["quotes_seen"] = {
+                t: (f"{prices[t]:,.2f}원" if t in prices else "시세 미확인")
+                for t in account["holdings"]
+            }
+            for ticker in set(account["holdings"]) - set(prices):
+                LOGGER.warning("Upbit stale or unavailable quote %s", ticker)
+            for ticker, price in prices.items():
+                pos = account["holdings"].get(ticker)
+                if not pos:
+                    continue
                 try:
-                    df=closed_daily_candles(exchange.get_daily_ohlcv(ticker),as_of=wall)
-                    if df.empty or (df.index[-1].date()+timedelta(days=1)).strftime("%Y%m%d")!=today:
-                        raise ValueError("기준일 누락")
-                    result=evaluate_gpt_exit_candidate_sync(market="UPBIT",symbol=ticker,
-                        name=pos.get("name",ticker),price=price,buy_price=pos["buy_price"],
-                        exit_signal="장중 목표가 도달",tv_score=pos.get("tv_score"),ohlcv=df,
-                        caller_source="UPBIT_PAPER_EXIT",feedback=outcome_context("UPBIT",account))
-                    latest=swing_quotes(exchange,[ticker]).get(ticker)
-                    filled=bool(result.approved and latest and latest>=pos["target_price"] and
-                                lab.session_day("UPBIT").strftime("%Y%m%d")==today)
-                    account.setdefault("ai_decisions",[]).append(dict(timestamp=datetime.now(KST).isoformat(),
-                        ticker=ticker,name=pos.get("name",ticker),action="SELL",approved=filled,
-                        score=result.score,reason=result.reason if not result.approved or filled else "재확인 실패 · 미체결",
-                        model=result.model,gpt_shadow=(result.details or {}).get("gpt_primary")))
-                    lab.annotate(account,today,state.get("regime","unknown"),price)
-                    if filled:
-                        _close_position(account,ticker,pos,today,latest,"목표익절")
+                    pos["current_price"] = price
+                    if price <= float(pos["stop_price"]):
+                        _close_position(account, ticker, pos, today, price, "손절")
+                    elif (
+                        price >= float(pos["target_price"])
+                        and time.time() >= float(pos.get("review_after", 0) or 0)
+                        and account.get("last_updated_date") == today
+                    ):
+                        pos["review_after"] = time.time() + 1800
+                        try:
+                            df = closed_daily_candles(exchange.get_daily_ohlcv(ticker), as_of=wall)
+                            if df.empty or (df.index[-1].date() + timedelta(days=1)).strftime("%Y%m%d") != today:
+                                raise ValueError("기준일 누락")
+                            result = evaluate_gpt_exit_candidate_sync(
+                                market="UPBIT",
+                                symbol=ticker,
+                                name=pos.get("name", ticker),
+                                price=price,
+                                buy_price=pos["buy_price"],
+                                exit_signal="장중 목표가 도달",
+                                tv_score=pos.get("tv_score"),
+                                ohlcv=df,
+                                caller_source="UPBIT_PAPER_EXIT",
+                                feedback=outcome_context("UPBIT", account),
+                            )
+                            latest = swing_quotes(exchange, [ticker]).get(ticker)
+                            filled = bool(
+                                result.approved
+                                and latest
+                                and latest >= float(pos["target_price"])
+                                and lab.session_day("UPBIT", wall).strftime("%Y%m%d") == today
+                            )
+                            account.setdefault("ai_decisions", []).append(
+                                dict(
+                                    timestamp=datetime.now(KST).isoformat(),
+                                    ticker=ticker,
+                                    name=pos.get("name", ticker),
+                                    action="SELL",
+                                    approved=filled,
+                                    score=result.score,
+                                    reason=result.reason if not result.approved or filled else "재확인 실패 · 미체결",
+                                    model=result.model,
+                                    gpt_shadow=(result.details or {}).get("gpt_primary"),
+                                )
+                            )
+                            lab.annotate(account, today, state.get("regime", "unknown"), price)
+                            if filled:
+                                _close_position(account, ticker, pos, today, latest, "목표익절")
+                        except Exception as exc:
+                            LOGGER.warning("Upbit target review %s %s", ticker, type(exc).__name__)
                 except Exception as exc:
-                    LOGGER.warning("Upbit target review %s %s",ticker,type(exc).__name__)
-        equity = account["cash"] + sum(p["shares"]*p["current_price"] for p in account["holdings"].values())
-        hist = account["history"]
-        if hist and hist[-1]["date"] == today:
-            hist.pop()
-        hist.append({"date":today,"equity":equity,"return_pct":100*(equity/account["initial_capital"]-1)})
-        lab.mark(account)
-        _save_account(account,path)
-        lab.archive("UPBIT",account,today)
-        return account
+                    LOGGER.warning("Upbit holding monitor isolated error %s: %s", ticker, type(exc).__name__)
+            equity = account["cash"] + sum(
+                float(p["shares"]) * float(p.get("current_price") or p["buy_price"])
+                for p in account["holdings"].values()
+            )
+            hist = account["history"]
+            if hist and hist[-1]["date"] == today:
+                hist.pop()
+            hist.append({"date": today, "equity": equity, "return_pct": 100 * (equity / account["initial_capital"] - 1)})
+            lab.mark(account)
+        _save_account(account, path)
+        if account["holdings"] or account.get("trade_logs"):
+            lab.archive("UPBIT", account, today)
+
+    # 2) Separate guarded candidate scan / daily refresh (never blocks or aborts stop-losses above)
+    book = account.get("session", {})
+    after_daily_open = (wall.hour != 9 or wall.minute >= 6)
+    needs_daily = after_daily_open and account.get("last_updated_date") != check_day
+    needs_rescan = (
+        after_daily_open
+        and len(account["holdings"]) < MAX_HOLDINGS
+        and (time.time() - float(book.get("last_scan", 0) or 0)) >= 300
+    )
+    last_err_at = float(book.get("last_scan_error_at", 0) or 0)
+    if (needs_daily or needs_rescan) and (time.time() - last_err_at >= 180):
+        try:
+            return run_daily_update(
+                data_path=data_path,
+                api=api,
+                as_of=as_of,
+                strategy_mode="swing",
+                force_rescan=True,
+            )
+        except Exception as exc:
+            LOGGER.warning("업비트 신규 스캔/일봉 갱신 보류(보유종목 보호 감시 유지): %s", exc)
+            with _account_lock(path):
+                refreshed = load_account(path, persist_migration=False)
+                st = refreshed.setdefault("session", {})
+                st["last_scan_error_at"] = time.time()
+                st["scan_note"] = f"신규 스캔 보류({type(exc).__name__}) · 보유종목 보호 감시 유지"
+                _save_account(refreshed, path)
+                return refreshed
+    return account

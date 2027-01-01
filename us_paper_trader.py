@@ -273,10 +273,11 @@ def _market_bullish_mid_long(spy_frame: pd.DataFrame) -> bool:
 
 US_MID_LONG_MAX_STAGNANT_DAYS = 60  # Rotate stagnant US swings after ~60 calendar days (<+3%)
 US_EARNINGS_AVOID_DAYS = 3  # Avoid entering US swings within ±3 calendar days of earnings
+US_EARNINGS_TIMEOUT_SECONDS = 5.0
 
 
-def _fetch_next_earnings_date(ticker: str) -> date | None:
-    """Best-effort yfinance next earnings date lookup (returns None cleanly if unavailable)."""
+def _fetch_next_earnings_date_raw(ticker: str) -> date | None:
+    """Uncapped inner yfinance next earnings date lookup."""
     try:
         import yfinance as yf
 
@@ -305,19 +306,60 @@ def _fetch_next_earnings_date(ticker: str) -> date | None:
         return None
 
 
+def _fetch_next_earnings_date(ticker: str, *, timeout: float = US_EARNINGS_TIMEOUT_SECONDS) -> date | None:
+    """Best-effort yfinance next earnings date lookup with a strict finite wall-clock timeout."""
+    import threading
+
+    result_box: list[date | None] = [None]
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            result_box[0] = _fetch_next_earnings_date_raw(ticker)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_worker, name=f"us-earnings-{ticker}", daemon=True)
+    worker.start()
+    if not done.wait(max(0.1, float(timeout))):
+        LOGGER.warning("US earnings lookup timed out for %s after %.1fs (continuing)", ticker, timeout)
+        return None
+    return result_box[0]
+
+
 def is_within_earnings_window(
     ticker: str,
     trade_date: date,
     *,
     window_days: int = US_EARNINGS_AVOID_DAYS,
     earnings_lookup: Any | None = None,
+    timeout: float = US_EARNINGS_TIMEOUT_SECONDS,
 ) -> tuple[bool, str]:
     """Return (True, reason) if ticker's earnings date falls within ±window_days of trade_date."""
+    import threading
+
     lookup_fn = earnings_lookup or _fetch_next_earnings_date
-    try:
-        earn_dt = lookup_fn(ticker)
-    except Exception:
-        earn_dt = None
+    earn_box: list[Any] = [None]
+    done = threading.Event()
+
+    def _run_lookup() -> None:
+        try:
+            earn_box[0] = lookup_fn(ticker)
+        except Exception:
+            earn_box[0] = None
+        finally:
+            done.set()
+
+    if earnings_lookup is None:
+        earn_dt = _fetch_next_earnings_date(ticker, timeout=timeout)
+    else:
+        t = threading.Thread(target=_run_lookup, daemon=True)
+        t.start()
+        if not done.wait(max(0.1, float(timeout))):
+            LOGGER.warning("US custom earnings lookup timed out for %s after %.1fs", ticker, timeout)
+            earn_dt = None
+        else:
+            earn_dt = earn_box[0]
     if earn_dt is None:
         return False, ""
     if isinstance(earn_dt, datetime):
@@ -1239,16 +1281,44 @@ def run_daily_update(
             return update_account(now_ny.date(),pd.DataFrame(),quotes,data_path,force_rescan=True,
                                   session=session, enable_partial_tp=True)
         force_rescan = True
-    spy_history = closed_us_daily_candles(
-        _get_ohlcv(SPY_TICKER),
-        as_of=now_ny,
-    )
-    if spy_history.empty:
-        raise RuntimeError("SPY 확정 일봉 데이터를 찾지 못했습니다.")
-    signal_day = spy_history.index[-1].date()
-    trade_day = now_ny.date() if intraday or prepare else signal_day
-    if (intraday or prepare) and not 0 < (trade_day-signal_day).days <= 5:
-        raise RuntimeError("미국 기준 일봉 확인 필요")
+
+    def _run_intraday_holdings_protection(reason_note: str) -> dict[str, Any]:
+        assert session is not None
+        session["scan_note"] = reason_note
+        session["candidates"] = None
+        session["regime"] = book.get("regime", "unknown")
+        quotes: dict[str, dict[str, Any]] = {}
+        if account["holdings"]:
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                quotes = {t: q for t, q in zip(account["holdings"], pool.map(_session_bar, account["holdings"])) if q}
+        session["quotes_seen"] = quote_marks(account["holdings"], quotes)
+        session["quotes_at"] = time.time()
+        return update_account(
+            now_ny.date(),
+            pd.DataFrame(),
+            quotes,
+            data_path,
+            force_rescan=True,
+            session=session,
+            enable_partial_tp=True,
+        )
+
+    try:
+        spy_history = closed_us_daily_candles(
+            _get_ohlcv(SPY_TICKER),
+            as_of=now_ny,
+        )
+        if spy_history.empty:
+            raise RuntimeError("SPY 확정 일봉 데이터를 찾지 못했습니다.")
+        signal_day = spy_history.index[-1].date()
+        trade_day = now_ny.date() if intraday or prepare else signal_day
+        if (intraday or prepare) and not 0 < (trade_day-signal_day).days <= 5:
+            raise RuntimeError("미국 기준 일봉 확인 필요")
+    except Exception as exc:
+        if intraday:
+            LOGGER.warning("US SPY 일봉 확인 실패(%s) — 보유종목 손절 보호 감시만 수행", exc)
+            return _run_intraday_holdings_protection(f"SPY 기준 일봉 지연({type(exc).__name__}) · 보유종목 보호 감시만 수행")
+        raise
     trade_date = trade_day.strftime("%Y%m%d")
     account = load_account(data_path)
     if trade_day < _account_start_date(account):
@@ -1383,8 +1453,12 @@ def run_daily_update(
         if not candidates.empty:
             candidates = candidates[~candidates["ticker"].isin(seen | set(account["holdings"]))].copy()
         if not candidates.empty and strategy_mode=="swing_daily":
-            with ThreadPoolExecutor(max_workers=5) as pool:
-                checks = list(pool.map(lambda t:is_within_earnings_window(t,trade_day),candidates["ticker"]))
+            # Evaluate earnings filter sequentially/bounded with strict per-ticker finite timeout
+            # so a stalled Yahoo Finance socket can never block us-session.lock or holdings stop-losses.
+            checks = [
+                is_within_earnings_window(t, trade_day, timeout=US_EARNINGS_TIMEOUT_SECONDS)
+                for t in candidates["ticker"]
+            ]
             candidates = candidates.loc[[not c[0] for c in checks]].head(5).copy()
         symbols = list(account["holdings"]) + (list(candidates["ticker"]) if not candidates.empty else [])
         with ThreadPoolExecutor(max_workers=5) as pool:

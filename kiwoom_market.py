@@ -80,36 +80,73 @@ class Market:
             raise QuoteError("키움 시세용 앱 키 설정 필요")
         self.prefix = "mock:" if self._auth.is_paper else "real:"
         self.path.parent.mkdir(exist_ok=True,parents=True)
-        with closing(self._db()) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS quotes (k TEXT PRIMARY KEY, stamp REAL, val BLOB)")
-            db.execute("DELETE FROM quotes WHERE stamp<?",(time.time()-86400*14,))
+        try:
+            with closing(self._db()) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute("CREATE TABLE IF NOT EXISTS quotes (k TEXT PRIMARY KEY, stamp REAL, val BLOB)")
+                db.execute("DELETE FROM quotes WHERE stamp<?",(time.time()-86400*14,))
+        except sqlite3.Error as exc:
+            raise QuoteError(f"키움 시세 캐시 초기화 실패({type(exc).__name__})") from None
 
     def _db(self):
-        return sqlite3.connect(self.path,timeout=15,isolation_level=None)
+        conn = sqlite3.connect(self.path,timeout=15,isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=15000")
+        return conn
 
     def cached(self,key,ttl):
-        with closing(self._db()) as db:
-            row = db.execute("SELECT stamp,val FROM quotes WHERE k=?",(self.prefix+key,)).fetchone()
+        try:
+            with closing(self._db()) as db:
+                row = db.execute("SELECT stamp,val FROM quotes WHERE k=?",(self.prefix+key,)).fetchone()
+        except sqlite3.Error as exc:
+            LOG.warning("Kiwoom cache read skipped (%s)", type(exc).__name__)
+            return None
         if row and 0 <= time.time()-row[0] < ttl:
             return json.loads(zlib.decompress(row[1]))
         return None
 
     def save(self,key,value):
         raw = zlib.compress(json.dumps(value,ensure_ascii=False,allow_nan=False).encode())
-        with closing(self._db()) as db:
-            db.execute("INSERT OR REPLACE INTO quotes VALUES(?,?,?)",(self.prefix+key,time.time(),raw))
+        try:
+            with closing(self._db()) as db:
+                db.execute("INSERT OR REPLACE INTO quotes VALUES(?,?,?)",(self.prefix+key,time.time(),raw))
+        except sqlite3.Error as exc:
+            LOG.warning("Kiwoom cache write skipped (%s)", type(exc).__name__)
         return value
 
     def _pace(self):
-        # One shared clock for cron, the dashboard and concurrent scans.
+        # Reserve the next slot inside a sub-millisecond transaction, then sleep OUTSIDE SQLite lock.
         gap = 1.08 if self._auth.is_paper else .37
-        with closing(self._db()) as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT stamp FROM quotes WHERE k='pace'").fetchone()
-            if row:
-                time.sleep(min(gap,max(0,row[0]+gap-time.time())))
-            db.execute("INSERT OR REPLACE INTO quotes VALUES('pace',?,NULL)",(time.time(),))
-            db.commit()
+        wait = 0.0
+        try:
+            with closing(self._db()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                now = time.time()
+                row = db.execute("SELECT stamp FROM quotes WHERE k='pace'").fetchone()
+                prev = float(row[0]) if (row and row[0] is not None) else 0.0
+                next_slot = max(now, prev + gap)
+                # Cap runaway slot drift if clock jumped
+                if next_slot - now > gap * 4:
+                    next_slot = now + gap
+                db.execute("INSERT OR REPLACE INTO quotes VALUES('pace',?,NULL)",(next_slot,))
+                db.commit()
+                wait = max(0.0, next_slot - now)
+        except sqlite3.Error as exc:
+            raise QuoteError(f"키움 시세 페이서 잠금 지연({type(exc).__name__})") from None
+        if wait > 0:
+            time.sleep(wait)
+
+    def _invalidate_auth_token(self) -> None:
+        self._auth._access_token = None
+        self._auth._token_expires_at = 0.0
+
+    @staticmethod
+    def _is_auth_expired_response(data: Any) -> bool:
+        if not isinstance(data, dict):
+            return False
+        code = str(data.get("return_code") or "").strip()
+        msg = str(data.get("return_msg") or data.get("message") or "").lower()
+        return code in {"401", "8005"} or any(k in msg for k in ("token", "토큰", "인증", "unauthorized", "expired"))
 
     def request(self,tr,body,cursor=""):
         url = self._auth.base_url+"/api/"+ROUTES[tr]
@@ -121,6 +158,10 @@ class Market:
                         headers.update({"cont-yn":"Y","next-key":cursor})
                     self._pace()
                     r = self._session.post(url,headers=headers,json=body,timeout=(3,9),allow_redirects=False)
+                    if r.status_code == 401 and not attempt:
+                        LOG.warning("키움 %s HTTP 401 — OAuth 토큰 폐기 후 1회 재인증", tr)
+                        self._invalidate_auth_token()
+                        continue
                     if r.status_code in (429,502,503,504) and not attempt:
                         time.sleep(1.2)
                         continue
@@ -129,9 +170,18 @@ class Market:
                     data = r.json()
                 except QuoteError:
                     raise
-                except (requests.RequestException,RuntimeError,ValueError):
+                except (requests.Timeout, requests.ConnectionError):
+                    if not attempt:
+                        time.sleep(0.6)
+                        continue
+                    raise QuoteError(f"키움 {tr} 인증 또는 연결 실패") from None
+                except (requests.RequestException,RuntimeError,ValueError,sqlite3.Error):
                     raise QuoteError(f"키움 {tr} 인증 또는 연결 실패") from None
                 if str(data.get("return_code")) != "0":
+                    if not attempt and self._is_auth_expired_response(data):
+                        LOG.warning("키움 %s 토큰 만료 응답 — OAuth 토큰 재발급 후 1회 재시도", tr)
+                        self._invalidate_auth_token()
+                        continue
                     raise QuoteError(f"키움 {tr} 응답 오류")
                 return data,r.headers.get("next-key","") if r.headers.get("cont-yn")=="Y" else ""
 

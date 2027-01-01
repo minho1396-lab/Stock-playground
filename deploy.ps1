@@ -151,21 +151,21 @@ crontab -l 2>/dev/null | awk '
     printf '%s\n' \
         "# BEGIN MINHO_UPBIT_PAPER_BOT" \
         "CRON_TZ=Asia/Seoul" \
-        "15 22,23 * * 1-5 cd $HOME/Stock-playground && flock -n data/us-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_us_paper_bot.py --prepare >> us-session.log 2>&1" \
-        "* 0-5,22-23 * * * cd $HOME/Stock-playground && flock -n data/us-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick US >> us-session.log 2>&1" \
-        "10 8,16 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_paper_bot.py >> kr-session.log 2>&1" \
-        "* 9-15 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick KRX >> kr-session.log 2>&1" \
-        "5 9 * * * cd $HOME/Stock-playground && flock -n data/coin-monitor.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_upbit_bot.py >> coin-scan.log 2>&1" \
-        "* * * * * cd $HOME/Stock-playground && flock -n data/coin-monitor.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick UPBIT >> coin-monitor.log 2>&1" \
-        "30 7 * * 2-6 cd $HOME/Stock-playground && flock -n data/review-US.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review US >> review-US.log 2>&1" \
-        "35 16 * * 1-5 cd $HOME/Stock-playground && flock -n data/review-KRX.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review KRX >> review-KRX.log 2>&1" \
-        "30 9 * * * cd $HOME/Stock-playground && flock -n data/review-UPBIT.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review UPBIT >> review-UPBIT.log 2>&1" \
-        "0 10 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train UPBIT >> arena.log 2>&1" \
-        "0 11 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train KRX >> arena.log 2>&1" \
-        "0 12 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train US >> arena.log 2>&1" \
-        "55 7 * * 2-6 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment US >> arena.log 2>&1" \
-        "50 9 * * * cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment UPBIT >> arena.log 2>&1" \
-        "55 16 * * 1-5 cd $HOME/Stock-playground && flock -n data/arena.lock env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment KRX >> arena.log 2>&1" \
+        "15 22,23 * * 1-5 cd $HOME/Stock-playground && flock -n data/us-session.lock timeout -k 15 300 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_us_paper_bot.py --prepare >> us-session.log 2>&1" \
+        "* 0-5,22-23 * * * cd $HOME/Stock-playground && flock -n data/us-session.lock timeout -k 15 180 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick US >> us-session.log 2>&1" \
+        "10 8,16 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock timeout -k 15 300 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_paper_bot.py >> kr-session.log 2>&1" \
+        "* 9-15 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock timeout -k 15 180 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick KRX >> kr-session.log 2>&1" \
+        "5 9 * * * cd $HOME/Stock-playground && flock -n data/coin-monitor.lock timeout -k 15 240 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_upbit_bot.py >> coin-scan.log 2>&1" \
+        "* * * * * cd $HOME/Stock-playground && flock -n data/coin-monitor.lock timeout -k 15 180 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick UPBIT >> coin-monitor.log 2>&1" \
+        "30 7 * * 2-6 cd $HOME/Stock-playground && flock -n data/review-US.lock timeout -k 15 300 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review US >> review-US.log 2>&1" \
+        "35 16 * * 1-5 cd $HOME/Stock-playground && flock -n data/review-KRX.lock timeout -k 15 300 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review KRX >> review-KRX.log 2>&1" \
+        "30 9 * * * cd $HOME/Stock-playground && flock -n data/review-UPBIT.lock timeout -k 15 300 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py review UPBIT >> review-UPBIT.log 2>&1" \
+        "0 10 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train UPBIT >> arena.log 2>&1" \
+        "0 11 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train KRX >> arena.log 2>&1" \
+        "0 12 * * 0 cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py train US >> arena.log 2>&1" \
+        "55 7 * * 2-6 cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment US >> arena.log 2>&1" \
+        "50 9 * * * cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment UPBIT >> arena.log 2>&1" \
+        "55 16 * * 1-5 cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment KRX >> arena.log 2>&1" \
         "# END MINHO_UPBIT_PAPER_BOT"
 } | crontab -
 echo "Daily swing and US paper session jobs registered"
