@@ -202,6 +202,8 @@ _INITIALIZED_DBS: set[str] = set()
 
 @contextmanager
 def db():
+    if os.getenv("PYTEST_CURRENT_TEST") and LAB.resolve() == (DATA / "swing_lab").resolve():
+        raise RuntimeError("pytest 실행 중 운영 swing_lab DB 쓰기 차단")
     LAB.mkdir(mode=0o700,parents=True,exist_ok=True)
     db_file = LAB/"paper.sqlite3"
     conn = sqlite3.connect(db_file,timeout=10)

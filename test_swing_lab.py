@@ -203,3 +203,14 @@ def test_experience_returns_balanced_historical_numeric_examples():
     result=lab.experience("US","20261229","NVDA","range",100,95,111)
     assert len(result["groups"])==4
     assert sum(group["n"] for group in result["groups"].values())==28
+
+
+def test_pytest_cannot_write_to_production_swing_lab_db(monkeypatch):
+    # conftest.py isolates lab.LAB away from production data/swing_lab by default
+    prod_lab = lab.DATA / "swing_lab"
+    assert lab.LAB.resolve() != prod_lab.resolve()
+    # Even if forced back to production path during pytest, lab.db() must refuse to write
+    monkeypatch.setattr(lab, "LAB", prod_lab)
+    with pytest.raises(RuntimeError, match="운영 swing_lab DB 쓰기 차단"):
+        with lab.db():
+            pass
