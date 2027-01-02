@@ -144,7 +144,7 @@ trap 'rm -f "$cron_tmp"' EXIT
 crontab -l 2>/dev/null | awk '
     $0 == "# BEGIN MINHO_UPBIT_PAPER_BOT" { skip = 1; next }
     $0 == "# END MINHO_UPBIT_PAPER_BOT" { skip = 0; next }
-    !skip && $0 !~ /train_quant_ai\.py|run_paper_bot\.py|run_upbit_bot\.py|run_us_paper_bot\.py|morning_briefing\.py/ { print }
+    !skip && $0 !~ /train_quant_ai\.py|run_paper_bot\.py|run_upbit_bot\.py|run_us_paper_bot\.py|morning_briefing\.py|telegram_fill_notifier\.py/ { print }
 ' > "$cron_tmp" || true
 {
     cat "$cron_tmp"
@@ -167,6 +167,7 @@ crontab -l 2>/dev/null | awk '
         "50 9 * * * cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment UPBIT >> arena.log 2>&1" \
         "55 16 * * 1-5 cd $HOME/Stock-playground && flock -n data/arena.lock timeout -k 30 1800 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 15 .venv/bin/python paper_cycle.py experiment KRX >> arena.log 2>&1" \
         "0 6 * * * cd $HOME/Stock-playground && flock -n data/morning-briefing.lock timeout -k 20 240 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python morning_briefing.py --send >> morning-briefing.log 2>&1" \
+        "0 9 * * * cd $HOME/Stock-playground && flock -n data/home-snapshot.lock timeout -k 15 90 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python telegram_fill_notifier.py --send-home-snapshot >> home-snapshot.log 2>&1" \
         "# END MINHO_UPBIT_PAPER_BOT"
 } | crontab -
 echo "Daily swing and US paper session jobs registered"

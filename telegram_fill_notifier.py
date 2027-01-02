@@ -30,6 +30,8 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+from unified_home_image import render_unified_home_image
+
 LOGGER = logging.getLogger("minho.telegram_notifier")
 KST = ZoneInfo("Asia/Seoul")
 
@@ -825,6 +827,135 @@ def send_telegram_group_message(
     return _post_telegram_message(token, int(group_chat_id.strip()), text, timeout=timeout)
 
 
+def _encode_multipart_photo(
+    chat_id_int: int,
+    photo_bytes: bytes,
+    *,
+    caption: str = "",
+    filename: str = "minhoview_home.png",
+) -> tuple[bytes, str]:
+    boundary = f"----MinhoViewBoundary{int(time.time() * 1000)}"
+    parts: list[bytes] = []
+
+    def _add_field(name: str, value: str) -> None:
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+
+    _add_field("chat_id", str(chat_id_int))
+    if caption:
+        _add_field("caption", caption[:1000])
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="photo"; filename="{filename}"\r\n'
+        f"Content-Type: image/png\r\n\r\n".encode("utf-8")
+    )
+    parts.append(photo_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _post_telegram_photo(
+    token: str,
+    chat_id_int: int,
+    photo_bytes: bytes,
+    *,
+    caption: str = "",
+    filename: str = "minhoview_home.png",
+    timeout: float = 20.0,
+) -> tuple[str, int | None, int | None, str]:
+    """Low-level Telegram sendPhoto POST (caller must validate personal vs approved group chat_id first)."""
+    if not isinstance(photo_bytes, (bytes, bytearray)) or len(photo_bytes) < 100 or not bytes(photo_bytes).startswith(b"\x89PNG"):
+        return "failed", None, None, "invalid_png_payload"
+    url = f"https://api.telegram.org/bot{token.strip()}/sendPhoto"
+    body, content_type = _encode_multipart_photo(
+        chat_id_int,
+        bytes(photo_bytes),
+        caption=caption,
+        filename=filename,
+    )
+    req = Request(
+        url,
+        data=body,
+        headers={"Content-Type": content_type},
+        method="POST",
+    )
+    opener = build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(65536)
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict) and data.get("ok") is True:
+                msg_id = (data.get("result") or {}).get("message_id")
+                return "sent", int(msg_id) if isinstance(msg_id, int) else None, None, "ok"
+            desc = sanitize_text((data or {}).get("description") if isinstance(data, dict) else "invalid_response")
+            return "failed", None, None, f"telegram_not_ok:{desc}"
+    except HTTPError as exc:
+        code = int(exc.code)
+        retry_after: int | None = None
+        desc = f"HTTP {code}"
+        try:
+            err_body = json.loads(exc.read(16384).decode("utf-8", errors="ignore"))
+            if isinstance(err_body, dict):
+                if err_body.get("description"):
+                    desc = f"HTTP {code}: {sanitize_text(err_body['description'])}"
+                ra = (err_body.get("parameters") or {}).get("retry_after")
+                if isinstance(ra, (int, float)) and ra > 0:
+                    retry_after = int(math.ceil(ra))
+        except Exception:
+            pass
+        if code == 429 or code >= 500:
+            return "retry", None, retry_after, desc
+        return "failed", None, None, desc
+    except (TimeoutError, socket.timeout):
+        return "uncertain", None, None, "timeout_after_request"
+    except URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return "uncertain", None, None, "timeout_after_request"
+        return "retry", None, None, f"network_error:{sanitize_text(type(exc.reason).__name__)}"
+    except Exception as exc:
+        return "uncertain", None, None, f"unexpected:{sanitize_text(type(exc.reason).__name__)}"
+
+
+def send_telegram_bot_photo(
+    token: str,
+    chat_id: str,
+    photo_bytes: bytes,
+    *,
+    caption: str = "",
+    timeout: float = 20.0,
+) -> tuple[str, int | None, int | None, str]:
+    """Send one PNG image to the operator's personal chat (positive integer chat_id only)."""
+    ok_cfg, cfg_reason = validate_telegram_config(token, chat_id)
+    if not ok_cfg:
+        return "failed", None, None, cfg_reason
+    return _post_telegram_photo(token, int(chat_id.strip()), photo_bytes, caption=caption, timeout=timeout)
+
+
+def send_telegram_group_photo(
+    token: str,
+    group_chat_id: str,
+    photo_bytes: bytes,
+    *,
+    caption: str = "",
+    timeout: float = 20.0,
+) -> tuple[str, int | None, int | None, str]:
+    """Send one PNG image to the approved private group chat (negative integer chat_id only)."""
+    ok_cfg, cfg_reason = validate_telegram_group_config(token, group_chat_id)
+    if not ok_cfg:
+        return "failed", None, None, cfg_reason
+    return _post_telegram_photo(token, int(group_chat_id.strip()), photo_bytes, caption=caption, timeout=timeout)
+
+
+def format_home_image_caption(now: datetime | None = None, *, scheduled: bool = False) -> str:
+    """Short non-admin caption paired with the shared unified home PNG snapshot."""
+    ts = (now or datetime.now(KST)).astimezone(KST).strftime("%Y.%m.%d %H:%M KST")
+    prefix = "📊 민호뷰 09시 정기 모의투자 현황" if scheduled else "📊 민호뷰 모의투자 계좌현황"
+    return f"{prefix}\n🕒 {ts} · 한국·미국·코인 모의투자(읽기 전용)"
+
+
 class TelegramFillNotifier:
     """Persistent, idempotent watcher that sends Telegram alerts for new confirmed paper fills."""
 
@@ -839,6 +970,9 @@ class TelegramFillNotifier:
         group_chat_id: str | None = None,
         sender: Callable[[str, str, str], tuple[str, int | None, int | None, str]] = send_telegram_bot_message,
         group_sender: Callable[[str, str, str], tuple[str, int | None, int | None, str]] | None = None,
+        photo_sender: Callable[..., tuple[str, int | None, int | None, str]] | None = None,
+        group_photo_sender: Callable[..., tuple[str, int | None, int | None, str]] | None = None,
+        image_renderer: Callable[..., bytes] | None = None,
         update_fetcher: Callable[[str, int | None], list[dict[str, Any]] | None] = fetch_telegram_updates,
         clock: Callable[[], float] = time.time,
         max_attempts: int = MAX_DELIVERY_ATTEMPTS,
@@ -859,6 +993,23 @@ class TelegramFillNotifier:
             if group_sender is not None
             else (send_telegram_group_message if sender is send_telegram_bot_message else sender)
         )
+        # In production (real Telegram sender), default to real sendPhoto; in legacy text-only unit tests
+        # that inject only a custom text `sender` without `photo_sender`, keep photo_sender=None for fallback.
+        if photo_sender is not None:
+            self.photo_sender: Callable[..., tuple[str, int | None, int | None, str]] | None = photo_sender
+        elif sender is send_telegram_bot_message:
+            self.photo_sender = send_telegram_bot_photo
+        else:
+            self.photo_sender = None
+
+        if group_photo_sender is not None:
+            self.group_photo_sender: Callable[..., tuple[str, int | None, int | None, str]] | None = group_photo_sender
+        elif self.group_sender is send_telegram_group_message:
+            self.group_photo_sender = send_telegram_group_photo
+        else:
+            self.group_photo_sender = None
+
+        self.image_renderer: Callable[..., bytes] = image_renderer or render_unified_home_image
         self.update_fetcher = update_fetcher
         self.clock = clock
         self.max_attempts = max(1, int(max_attempts))
@@ -939,6 +1090,147 @@ class TelegramFillNotifier:
         ledgers = {market: self._read_ledger(market) for market in self.ledger_files}
         dt = now if now is not None else datetime.fromtimestamp(self.clock(), tz=KST)
         return format_account_status_message(ledgers, now=dt)
+
+    def build_unified_home_image(
+        self,
+        *,
+        now: datetime | None = None,
+        output_path: str | Path | None = None,
+    ) -> tuple[bytes | None, str]:
+        """Generate the shared 3-market unified home PNG (returns (None, reason) on failure for text fallback)."""
+        ledgers = {market: self._read_ledger(market) for market in self.ledger_files}
+        dt = now if now is not None else datetime.fromtimestamp(self.clock(), tz=KST)
+        try:
+            if output_path is not None:
+                data = self.image_renderer(ledgers, now=dt, output_path=output_path)
+            else:
+                data = self.image_renderer(ledgers, now=dt)
+            if not isinstance(data, (bytes, bytearray)) or len(data) < 100 or not bytes(data).startswith(b"\x89PNG"):
+                return None, "invalid_png_output"
+            return bytes(data), "ok"
+        except Exception as exc:
+            err = sanitize_text(f"{type(exc).__name__}: {exc}")
+            LOGGER.warning("통합홈 이미지 생성 실패 — 텍스트 응답으로 대체: %s", err)
+            return None, err
+
+    def _send_home_or_text(
+        self,
+        *,
+        target: str,
+        token: str,
+        chat_id: str,
+        png_bytes: bytes | None,
+        fallback_text: str,
+        caption: str,
+    ) -> tuple[bool, str, str]:
+        """Send shared unified home PNG to an already-validated personal or group chat; fall back to text on failure."""
+        photo_fn = self.photo_sender if target == "personal" else self.group_photo_sender
+        text_fn = self.sender if target == "personal" else self.group_sender
+
+        if photo_fn is not None and png_bytes is not None:
+            try:
+                outcome, msg_id, _, detail = photo_fn(token, chat_id, png_bytes, caption=caption)
+                if outcome == "sent":
+                    return True, "photo", f"sent (message_id={msg_id})"
+                LOGGER.warning("통합홈 이미지 발송 실패(%s: %s) — 텍스트 대체 발송", target, sanitize_text(detail))
+            except Exception as exc:
+                LOGGER.warning("통합홈 이미지 발송 예외(%s: %s) — 텍스트 대체 발송", target, type(exc).__name__)
+
+        all_ok = True
+        last_detail = "ok"
+        for chunk in split_telegram_message(fallback_text):
+            outcome, msg_id, _, detail = text_fn(token, chat_id, chunk)
+            if outcome != "sent":
+                all_ok = False
+                last_detail = sanitize_text(detail)
+            else:
+                last_detail = f"sent (message_id={msg_id})"
+        return all_ok, "text_fallback", last_detail
+
+    def send_scheduled_home_snapshot(
+        self,
+        *,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Send the 09:00 KST unified home image to approved personal and group chats (deduped per day, text fallback)."""
+        dt = (now if now is not None else datetime.fromtimestamp(self.clock(), tz=KST)).astimezone(KST)
+        day_key = dt.strftime("%Y%m%d")
+        result: dict[str, Any] = {
+            "day": day_key,
+            "personal": {"sent": False, "mode": "skipped", "detail": "not_configured"},
+            "group": {"sent": False, "mode": "skipped", "detail": "not_configured"},
+            "image_ok": False,
+        }
+
+        token, chat_id = self._credentials()
+        p_ok, p_reason = validate_telegram_config(token, chat_id)
+        g_token, group_chat_id = self._group_credentials()
+        g_ok, g_reason = validate_telegram_group_config(g_token, group_chat_id)
+
+        if not p_ok:
+            result["personal"]["detail"] = p_reason
+        if not g_ok:
+            result["group"]["detail"] = g_reason
+
+        p_meta_key = f"daily_home_snapshot:personal:{day_key}"
+        g_meta_key = f"daily_home_snapshot:group:{day_key}"
+        with closing(self._connect()) as db:
+            p_already = db.execute("SELECT value FROM meta WHERE key=?", (p_meta_key,)).fetchone() is not None
+            g_already = db.execute("SELECT value FROM meta WHERE key=?", (g_meta_key,)).fetchone() is not None
+
+        need_p = p_ok and (force or not p_already)
+        need_g = g_ok and (force or not g_already)
+        if p_ok and not need_p:
+            result["personal"]["detail"] = "already_sent_today"
+        if g_ok and not need_g:
+            result["group"]["detail"] = "already_sent_today"
+        if not need_p and not need_g:
+            return result
+
+        png_bytes, img_detail = self.build_unified_home_image(now=dt)
+        result["image_ok"] = png_bytes is not None
+        if png_bytes is None:
+            result["image_error"] = img_detail
+        fallback_text = self.build_account_status_message(now=dt)
+        caption = format_home_image_caption(dt, scheduled=True)
+
+        if need_p:
+            try:
+                ok_send, mode, detail = self._send_home_or_text(
+                    target="personal",
+                    token=token,
+                    chat_id=chat_id,
+                    png_bytes=png_bytes,
+                    fallback_text=fallback_text,
+                    caption=caption,
+                )
+                result["personal"] = {"sent": ok_send, "mode": mode, "detail": detail}
+                if ok_send:
+                    with closing(self._connect()) as db, db:
+                        db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (p_meta_key, dt.isoformat()))
+            except Exception as exc:
+                result["personal"] = {"sent": False, "mode": "error", "detail": sanitize_text(type(exc).__name__)}
+
+        if need_g:
+            try:
+                ok_send, mode, detail = self._send_home_or_text(
+                    target="group",
+                    token=g_token,
+                    chat_id=group_chat_id,
+                    png_bytes=png_bytes,
+                    fallback_text=fallback_text,
+                    caption=caption,
+                )
+                result["group"] = {"sent": ok_send, "mode": mode, "detail": detail}
+                if ok_send:
+                    with closing(self._connect()) as db, db:
+                        db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (g_meta_key, dt.isoformat()))
+            except Exception as exc:
+                LOGGER.warning("09시 그룹 통합홈 발송 격리 오류(%s): %s", type(exc).__name__, sanitize_text(exc))
+                result["group"] = {"sent": False, "mode": "error", "detail": sanitize_text(type(exc).__name__)}
+
+        return result
 
     def poll_commands(self) -> dict[str, int]:
         """Poll incoming Telegram messages and answer read-only mock account status for registered personal/group chats."""
@@ -1033,18 +1325,28 @@ class TelegramFillNotifier:
             counts["unauthorized"] += 1
 
         report_text: str | None = None
+        report_png: bytes | None = None
+        report_caption = ""
         if need_account_status or need_group_status:
-            report_text = self.build_account_status_message()
+            req_dt = datetime.fromtimestamp(self.clock(), tz=KST)
+            report_text = self.build_account_status_message(now=req_dt)
+            report_caption = format_home_image_caption(req_dt, scheduled=False)
+            if (need_account_status and self.photo_sender is not None) or (need_group_status and self.group_photo_sender is not None):
+                report_png, _ = self.build_unified_home_image(now=req_dt)
 
         if need_account_status and report_text is not None:
-            all_ok = True
-            for chunk in split_telegram_message(report_text):
-                outcome, _, _, _ = self.sender(token, chat_id, chunk)
-                if outcome != "sent":
-                    all_ok = False
-                    counts["errors"] += 1
-            if all_ok:
+            ok_send, _mode, _detail = self._send_home_or_text(
+                target="personal",
+                token=token,
+                chat_id=chat_id,
+                png_bytes=report_png,
+                fallback_text=report_text,
+                caption=report_caption,
+            )
+            if ok_send:
                 counts["replied"] += 1
+            else:
+                counts["errors"] += 1
 
         if need_trade_reject:
             outcome, _, _, _ = self.sender(token, chat_id, TRADE_REJECT_MESSAGE)
@@ -1055,15 +1357,19 @@ class TelegramFillNotifier:
 
         if need_group_status and group_ok and report_text is not None:
             try:
-                g_all_ok = True
-                for chunk in split_telegram_message(report_text):
-                    outcome, _, _, _ = self.group_sender(g_token, group_chat_id, chunk)
-                    if outcome != "sent":
-                        g_all_ok = False
-                        counts["errors"] += 1
-                if g_all_ok:
+                g_ok_send, _g_mode, _g_detail = self._send_home_or_text(
+                    target="group",
+                    token=g_token,
+                    chat_id=group_chat_id,
+                    png_bytes=report_png,
+                    fallback_text=report_text,
+                    caption=report_caption,
+                )
+                if g_ok_send:
                     counts["replied"] += 1
                     counts["group_replied"] += 1
+                else:
+                    counts["errors"] += 1
             except Exception as exc:
                 LOGGER.warning("그룹 계좌현황 응답 격리 오류(%s): %s", type(exc).__name__, sanitize_text(exc))
                 counts["errors"] += 1
@@ -1378,6 +1684,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--send-group-test", action="store_true", help="Send one clearly labeled test message to approved group chat and exit.")
     parser.add_argument("--status", action="store_true", help="Print sanitized notifier status JSON and exit.")
     parser.add_argument("--account-status", action="store_true", help="Print read-only 3-market paper account status and exit.")
+    parser.add_argument("--send-home-snapshot", action="store_true", help="Send the shared unified home image (09:00 auto-push) to approved personal/group chats.")
+    parser.add_argument("--force", action="store_true", help="Bypass daily dedup guard when running --send-home-snapshot.")
+    parser.add_argument("--preview-home-image", type=str, default="", help="Render shared unified home PNG to this local path without sending.")
     parser.add_argument("--interval", type=float, default=POLL_INTERVAL_SECONDS, help="Polling interval in seconds.")
     args = parser.parse_args(argv)
 
@@ -1393,6 +1702,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.account_status:
         print(notifier.build_account_status_message())
         return 0
+
+    if args.preview_home_image:
+        png_bytes, detail = notifier.build_unified_home_image(output_path=args.preview_home_image)
+        print(json.dumps({"ok": png_bytes is not None, "bytes": len(png_bytes or b""), "detail": detail}, ensure_ascii=False))
+        return 0 if png_bytes is not None else 1
+
+    if args.send_home_snapshot:
+        snap_res = notifier.send_scheduled_home_snapshot(force=bool(args.force))
+        print(json.dumps(snap_res, ensure_ascii=False))
+        any_ok = bool(snap_res["personal"]["sent"] or snap_res["group"]["sent"])
+        already = (
+            snap_res["personal"]["detail"] in {"already_sent_today", "not_configured"}
+            and snap_res["group"]["detail"] in {"already_sent_today", "not_configured"}
+        )
+        return 0 if (any_ok or already) else 1
 
     if args.send_test:
         ok, msg = notifier.send_test()
