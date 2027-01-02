@@ -142,10 +142,11 @@ def test_full_krw_universe_filters_warnings_cautions_halted_and_low_liquidity():
         def json(self):
             return self._data
 
-    # Build 45 KRW markets (> legacy top 30!): 1 warning, 1 hard caution, 1 halted, 2 thin, 40 healthy liquid coins!
+    # Build 45 KRW markets (> legacy top 30!): 1 warning, 1 hard caution, 1 stablecoin, 1 halted, 1 thin, 40 healthy liquid coins!
     mkt_all = [
         {"market": "KRW-WARN", "korean_name": "유의코인", "market_event": {"warning": True, "caution": {}}},
         {"market": "KRW-CAUT", "korean_name": "괴리코인", "market_event": {"warning": False, "caution": {"GLOBAL_PRICE_DIFFERENCES": True}}},
+        {"market": "KRW-USDT", "korean_name": "테더", "market_event": {"warning": False, "caution": {}}},
         {"market": "KRW-HALT", "korean_name": "정지코인", "market_event": {"warning": False, "caution": {}}},
         {"market": "KRW-THIN", "korean_name": "저유동코인", "market_event": {"warning": False, "caution": {}}},
         {"market": "BTC-ETH", "korean_name": "비원화", "market_event": {"warning": False, "caution": {}}},
@@ -157,6 +158,7 @@ def test_full_krw_universe_filters_warnings_cautions_halted_and_low_liquidity():
     tickers = [
         {"market": "KRW-WARN", "trade_price": 1000, "opening_price": 990, "high_price": 1020, "low_price": 980, "acc_trade_volume": 1e6, "acc_trade_volume_24h": 2e6, "acc_trade_price_24h": 5e9, "trade_timestamp": fresh_ms},
         {"market": "KRW-CAUT", "trade_price": 1000, "opening_price": 990, "high_price": 1020, "low_price": 980, "acc_trade_volume": 1e6, "acc_trade_volume_24h": 2e6, "acc_trade_price_24h": 5e9, "trade_timestamp": fresh_ms},
+        {"market": "KRW-USDT", "trade_price": 1358, "opening_price": 1357, "high_price": 1360, "low_price": 1355, "acc_trade_volume": 1e7, "acc_trade_volume_24h": 2e7, "acc_trade_price_24h": 2e11, "trade_timestamp": fresh_ms},
         {"market": "KRW-HALT", "trade_price": 1000, "opening_price": 1000, "high_price": 1000, "low_price": 1000, "acc_trade_volume": 10, "acc_trade_volume_24h": 10, "acc_trade_price_24h": 5e9, "trade_timestamp": stale_ms},
         {"market": "KRW-THIN", "trade_price": 1000, "opening_price": 990, "high_price": 1020, "low_price": 980, "acc_trade_volume": 1e5, "acc_trade_volume_24h": 2e5, "acc_trade_price_24h": 2e8, "trade_timestamp": fresh_ms},
     ] + [
@@ -172,9 +174,9 @@ def test_full_krw_universe_filters_warnings_cautions_halted_and_low_liquidity():
             return FakeResp(tickers)
 
     eligible, stats = upbit.UpbitPublicAPI(delay_seconds=0, session=FakeSession()).get_krw_universe()
-    assert stats["krw_total"] == 44
+    assert stats["krw_total"] == 45
     assert stats["warning_excluded"] == 1 and stats["warning_tickers"] == ["KRW-WARN"]
-    assert stats["caution_excluded"] == 1 and stats["caution_tickers"] == ["KRW-CAUT"]
+    assert stats["caution_excluded"] == 2 and set(stats["caution_tickers"]) == {"KRW-CAUT", "KRW-USDT"}
     assert stats["halted_excluded"] == 1
     assert stats["low_liquidity_excluded"] == 1
     # Must exceed legacy 30-coin hard cap!

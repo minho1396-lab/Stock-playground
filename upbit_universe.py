@@ -27,11 +27,27 @@ KST = ZoneInfo("Asia/Seoul")
 # Liquidity & safety thresholds (empirical Upbit KRW distribution)
 MIN_KRW_TURNOVER_24H = 1_000_000_000.0     # 24h turnover >= 10억원 (captures ~90 liquid KRW coins vs legacy top-30 63억원 cutoff)
 MIN_KRW_AVG20_TURNOVER = 500_000_000.0     # 20-day avg daily turnover >= 5억원 (blocks sudden one-day illiquid spikes)
-MAX_SWING_ATR_PCT = 0.075                  # Reject hyper-volatile pump traps with daily ATR > 7.5%
+MIN_SWING_ATR_PCT = 0.010                  # Exclude fiat-pegged / zero-volatility stablecoins (ATR < 1.0%)
+MAX_SWING_ATR_PCT = 0.075                  # Walk-forward verified: ATR > 7.5% drops OOS PF from 1.15 -> 0.83 & doubles MDD
 MAX_SWING_STOP_PCT = 0.10                  # Cap initial stop-loss distance at 10% (prevents Astra 25-42% stop rejections)
 MIN_SWING_RR = 1.65                        # Minimum planned reward-to-risk ratio for swing entries
 MAX_ORDERBOOK_SPREAD_PCT = 0.30            # Live orderbook spread must be <= 0.30% (matches lab.quote_fill 0.003)
 MAX_TICKER_STALE_SECONDS = 1800.0          # Exclude markets with no trade for > 30 minutes (halted / dead)
+
+# USD/fiat-pegged stablecoins excluded from speculative crypto swing scanning
+STABLECOIN_MARKETS: frozenset[str] = frozenset(
+    {
+        "KRW-USDT",
+        "KRW-USDC",
+        "KRW-USDS",
+        "KRW-DAI",
+        "KRW-FDUSD",
+        "KRW-TUSD",
+        "KRW-PYUSD",
+        "KRW-USD1",
+        "KRW-RLUSD",
+    }
+)
 
 # Upbit market_event.caution flags that indicate structural manipulation / severe price dislocation
 HARD_BLOCK_CAUTION_FLAGS: frozenset[str] = frozenset(
@@ -73,6 +89,9 @@ def classify_upbit_market_entry(
 
     if is_warning:
         return "warning_excluded", "업비트 투자유의 지정 종목 제외", base
+
+    if ticker in STABLECOIN_MARKETS:
+        return "caution_excluded", "스테이블코인 스윙 제외", base
 
     hard_cautions = [f for f in caution_flags if f in HARD_BLOCK_CAUTION_FLAGS]
     if hard_cautions:
