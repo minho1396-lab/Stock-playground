@@ -558,33 +558,36 @@ def test_format_account_status_all_three_markets_and_missing_fields():
     now = datetime.fromisoformat("2027-01-01T14:35:00+09:00")
     msg = tfn.format_account_status_message(ledgers, now=now)
 
-    assert "[MinhoView | 모의투자 계좌현황]" in msg
-    assert "조회 27.01.01 14:35 KST (모의투자 · 읽기 전용)" in msg
+    assert "📊 민호뷰 모의투자 계좌현황" in msg
+    assert "🕒 27.01.01 14:35 KST · 모의투자(읽기 전용)" in msg
 
     # KRX: cash 9,216,834.79 + 313,400 + 312,000 = 9,842,234.79 (-1.58%)
-    assert "■ 한국주식 (모의)" in msg
-    assert "시세갱신: 26.12.31 11:57 KST" in msg
-    assert "누적수익률: -1.58% | 평가자산: 9,842,235원 | 현금: 9,216,835원" in msg
-    assert "• 010120 LS ELECTRIC | 2주" in msg
-    assert "평단 156,509원 · 현재가 156,700원 (+0.12%)" in msg
-    assert "• 009420 한올바이오파마 | 5주" in msg
-    assert "평단 61,743원 · 현재가 62,400원 (+1.06%)" in msg
+    assert "🇰🇷 한국주식 (모의)" in msg
+    assert "⏱ 시세갱신: 26.12.31 11:57 KST" in msg
+    assert "📉 누적수익률: -1.58%" in msg
+    assert "💰 평가자산: 9,842,235원 · 현금: 9,216,835원" in msg
+    assert "├ 010120 LS ELECTRIC · 2주" in msg
+    assert "평단 156,509원 → 현재가 156,700원 (📈 +0.12%)" in msg
+    assert "└ 009420 한올바이오파마 · 5주" in msg
+    assert "평단 61,743원 → 현재가 62,400원 (📈 +1.06%)" in msg
 
     # US: cash 6000.0446 + 1938.662397 + 1977.503253 = 9916.21025 (-0.84%)
-    assert "■ 미국주식 (모의)" in msg
-    assert "시세갱신: 27.01.01 05:59 KST" in msg
-    assert "누적수익률: -0.84% | 평가자산: $9,916.21 | 현금: $6,000.04" in msg
-    assert "• MA 마스터카드 | 2.9182주" in msg
-    assert "평단 $684.86 · 현재가 $664.34 (-3.00%)" in msg
-    assert "• AMZN 아마존 | 7.3249주" in msg
-    assert "평단 $272.85 · 현재가 $269.97 (-1.06%)" in msg
+    assert "🇺🇸 미국주식 (모의)" in msg
+    assert "⏱ 시세갱신: 27.01.01 05:59 KST" in msg
+    assert "📉 누적수익률: -0.84%" in msg
+    assert "💰 평가자산: $9,916.21 · 현금: $6,000.04" in msg
+    assert "├ AMZN 아마존 · 7.3249주" in msg
+    assert "평단 $272.85 → 현재가 $269.97 (📉 -1.06%)" in msg
+    assert "└ MA 마스터카드 · 2.9182주" in msg
+    assert "평단 $684.86 → 현재가 $664.34 (📉 -3.00%)" in msg
 
     # UPBIT: cash 9,000,000 + 0.0123456 * 105,000,000 = 10,296,288 (+2.96%)
-    assert "■ 코인 (모의)" in msg
-    assert "시세갱신: 27.01.01 14:33 KST" in msg
-    assert "누적수익률: +2.96% | 평가자산: 10,296,288원 | 현금: 9,000,000원" in msg
-    assert "• KRW-BTC 비트코인 | 0.0123456개" in msg
-    assert "평단 100,000,000원 · 현재가 105,000,000원 (+5.00%)" in msg
+    assert "🪙 코인 (모의)" in msg
+    assert "⏱ 시세갱신: 27.01.01 14:33 KST" in msg
+    assert "📈 누적수익률: +2.96%" in msg
+    assert "💰 평가자산: 10,296,288원 · 현금: 9,000,000원" in msg
+    assert "└ KRW-BTC 비트코인 · 0.0123456개" in msg
+    assert "평단 100,000,000원 → 현재가 105,000,000원 (📈 +5.00%)" in msg
 
     # Missing current_price and missing ledger render explicitly as 미확인
     partial_msg = tfn.format_account_status_message(
@@ -773,10 +776,10 @@ def test_poll_commands_authorization_first_boot_seed_read_only_and_trade_rejecti
     assert r2["ignored"] == 1
     assert len(sent) == 1
     assert sent[0][0] == VALID_CHAT_ID
-    assert "[MinhoView | 모의투자 계좌현황]" in sent[0][1]
-    assert "■ 한국주식 (모의)" in sent[0][1]
-    assert "■ 미국주식 (모의)" in sent[0][1]
-    assert "■ 코인 (모의)" in sent[0][1]
+    assert "📊 민호뷰 모의투자 계좌현황" in sent[0][1]
+    assert "🇰🇷 한국주식 (모의)" in sent[0][1]
+    assert "🇺🇸 미국주식 (모의)" in sent[0][1]
+    assert "🪙 코인 (모의)" in sent[0][1]
 
     # Trading commands are rejected (deduped to 1 notice per batch)
     r3 = notifier.poll_commands()
@@ -1125,7 +1128,7 @@ def test_dual_personal_and_group_delivery_fault_isolation_and_command_blocking(t
     assert cmd_res["rejected_trade"] == 0
     assert len(group_sent) == group_sent_before + 1
     assert group_sent[-1][0] == VALID_GROUP_ID
-    assert "[MinhoView | 모의투자 계좌현황]" in group_sent[-1][1]
+    assert "📊 민호뷰 모의투자 계좌현황" in group_sent[-1][1]
     assert len(personal_sent) == personal_sent_before  # personal chat untouched
 
     # Group reply failure must NEVER block personal status reply in the same batch

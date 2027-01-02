@@ -46,6 +46,11 @@ MARKET_LABELS: dict[str, str] = {
     "US": "미국주식",
     "UPBIT": "코인",
 }
+MARKET_ICONS: dict[str, str] = {
+    "KRX": "🇰🇷",
+    "US": "🇺🇸",
+    "UPBIT": "🪙",
+}
 
 BUY_SIDES = {"매수", "BUY"}
 SELL_KEYWORDS = ("매도", "손절", "익절", "청산", "SELL")
@@ -528,42 +533,65 @@ def summarize_paper_account(market: str, ledger: dict[str, Any] | None) -> dict[
     }
 
 
+def _trend_icon(value: float | None) -> str:
+    if value is None:
+        return "❔"
+    if value > 0:
+        return "📈"
+    if value < 0:
+        return "📉"
+    return "➖"
+
+
 def format_account_status_message(
     ledgers: dict[str, dict[str, Any] | None],
     *,
     now: datetime | None = None,
 ) -> str:
-    """Format a read-only paper-account status reply across all 3 markets."""
+    """Format a clean, mobile-friendly read-only paper-account status card across all 3 markets."""
     queried_at = (now or datetime.now(KST)).astimezone(KST).strftime("%y.%m.%d %H:%M KST")
+    divider = "━━━━━━━━━━━━━━━━━━"
     lines = [
-        "[MinhoView | 모의투자 계좌현황]",
-        f"조회 {queried_at} (모의투자 · 읽기 전용)",
+        "📊 민호뷰 모의투자 계좌현황",
+        f"🕒 {queried_at} · 모의투자(읽기 전용)",
+        divider,
     ]
     for market in ("KRX", "US", "UPBIT"):
+        icon = MARKET_ICONS.get(market, "📌")
         label = MARKET_LABELS.get(market, market)
         summary = summarize_paper_account(market, ledgers.get(market))
         lines.append("")
-        lines.append(f"■ {label} (모의)")
+        lines.append(f"{icon} {label} (모의)")
         if not summary["available"]:
-            lines.append("장부 상태: 미확인")
+            lines.append("⚠️ 장부 상태: 미확인")
             continue
-        lines.append(f"시세갱신: {summary['quote_updated_at']}")
-        ret_txt = _format_return_pct(summary["cumulative_return_pct"])
+        lines.append(f"⏱ 시세갱신: {summary['quote_updated_at']}")
+        ret_val = summary["cumulative_return_pct"]
+        ret_txt = _format_return_pct(ret_val)
         eq_txt = _format_money(summary["equity"], market, allow_sub_krw=False)
         cash_txt = _format_money(summary["cash"], market, allow_sub_krw=False)
-        lines.append(f"누적수익률: {ret_txt} | 평가자산: {eq_txt} | 현금: {cash_txt}")
+        lines.append(f"{_trend_icon(ret_val)} 누적수익률: {ret_txt}")
+        lines.append(f"💰 평가자산: {eq_txt} · 현금: {cash_txt}")
         holdings = summary["holdings"]
         if not holdings:
-            lines.append("보유종목: 없음")
+            lines.append("📌 보유종목: 없음")
         else:
-            lines.append(f"보유종목 ({len(holdings)}):")
-            for item in holdings:
+            lines.append(f"📌 보유종목 ({len(holdings)})")
+            last_idx = len(holdings) - 1
+            for idx, item in enumerate(holdings):
+                branch = "└" if idx == last_idx else "├"
+                indent = " " if idx == last_idx else "│"
                 qty_txt = _format_quantity(item["shares"], market)
                 avg_txt = _format_money(item["buy_price"], market, allow_sub_krw=True)
                 cur_txt = _format_money(item["current_price"], market, allow_sub_krw=True)
-                pnl_txt = _format_return_pct(item["pnl_pct"])
-                lines.append(f"• {item['symbol']} | {qty_txt}")
-                lines.append(f"  평단 {avg_txt} · 현재가 {cur_txt} ({pnl_txt})")
+                pnl_val = item["pnl_pct"]
+                pnl_txt = _format_return_pct(pnl_val)
+                pnl_badge = f"{_trend_icon(pnl_val)} {pnl_txt}" if pnl_val is not None else pnl_txt
+                lines.append(f"  {branch} {item['symbol']} · {qty_txt}")
+                lines.append(f"  {indent}  평단 {avg_txt} → 현재가 {cur_txt} ({pnl_badge})")
+    lines.append("")
+    lines.append(divider)
+    lines.append("💡 조회: /status · /account · 계좌현황")
     return "\n".join(lines)
 
 
