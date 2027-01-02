@@ -379,7 +379,8 @@ def test_full_9_sections_format_length_limits_no_private_leak_and_idempotent_dis
     assert "정규장(2026-12-31)" in joined and "애프터마켓 $389.60" in joined
     assert "APPS" in joined and "시간외 미확인" in joined
     assert "야간 코스피200 선물: 미확인" in joined
-    assert "24시간 등락률 기준" in joined and "24h +1.45%" in joined
+    assert "24시간 등락률 기준" in joined and "🔴▲ 24h +1.45%" in joined
+    assert "🔵▼ -1.12%" in joined
     assert "수집 99/100종목 (미수집 1개)" in joined
     assert "https://example.com/tsla" in joined and "https://example.com/fed" in joined
     assert "매수 추천 아님" in joined and "투자 권유 아님" in joined

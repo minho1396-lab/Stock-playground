@@ -564,30 +564,30 @@ def test_format_account_status_all_three_markets_and_missing_fields():
     # KRX: cash 9,216,834.79 + 313,400 + 312,000 = 9,842,234.79 (-1.58%)
     assert "🇰🇷 한국주식 (모의)" in msg
     assert "⏱ 시세갱신: 26.12.31 11:57 KST" in msg
-    assert "📉 누적수익률: -1.58%" in msg
+    assert "🔵▼ 누적수익률: -1.58%" in msg
     assert "💰 평가자산: 9,842,235원 · 현금: 9,216,835원" in msg
     assert "├ 010120 LS ELECTRIC · 2주" in msg
-    assert "평단 156,509원 → 현재가 156,700원 (📈 +0.12%)" in msg
+    assert "평단 156,509원 → 현재가 156,700원 (🔴▲ +0.12%)" in msg
     assert "└ 009420 한올바이오파마 · 5주" in msg
-    assert "평단 61,743원 → 현재가 62,400원 (📈 +1.06%)" in msg
+    assert "평단 61,743원 → 현재가 62,400원 (🔴▲ +1.06%)" in msg
 
     # US: cash 6000.0446 + 1938.662397 + 1977.503253 = 9916.21025 (-0.84%)
     assert "🇺🇸 미국주식 (모의)" in msg
     assert "⏱ 시세갱신: 27.01.01 05:59 KST" in msg
-    assert "📉 누적수익률: -0.84%" in msg
+    assert "🔵▼ 누적수익률: -0.84%" in msg
     assert "💰 평가자산: $9,916.21 · 현금: $6,000.04" in msg
     assert "├ AMZN 아마존 · 7.3249주" in msg
-    assert "평단 $272.85 → 현재가 $269.97 (📉 -1.06%)" in msg
+    assert "평단 $272.85 → 현재가 $269.97 (🔵▼ -1.06%)" in msg
     assert "└ MA 마스터카드 · 2.9182주" in msg
-    assert "평단 $684.86 → 현재가 $664.34 (📉 -3.00%)" in msg
+    assert "평단 $684.86 → 현재가 $664.34 (🔵▼ -3.00%)" in msg
 
     # UPBIT: cash 9,000,000 + 0.0123456 * 105,000,000 = 10,296,288 (+2.96%)
     assert "🪙 코인 (모의)" in msg
     assert "⏱ 시세갱신: 27.01.01 14:33 KST" in msg
-    assert "📈 누적수익률: +2.96%" in msg
+    assert "🔴▲ 누적수익률: +2.96%" in msg
     assert "💰 평가자산: 10,296,288원 · 현금: 9,000,000원" in msg
     assert "└ KRW-BTC 비트코인 · 0.0123456개" in msg
-    assert "평단 100,000,000원 → 현재가 105,000,000원 (📈 +5.00%)" in msg
+    assert "평단 100,000,000원 → 현재가 105,000,000원 (🔴▲ +5.00%)" in msg
 
     # Missing current_price and missing ledger render explicitly as 미확인
     partial_msg = tfn.format_account_status_message(

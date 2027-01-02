@@ -243,9 +243,9 @@ def _trend_arrow(val: float | None) -> str:
     if val is None:
         return "▫️"
     if val > 0:
-        return "🔺"
+        return "🔴▲"
     if val < 0:
-        return "🔻"
+        return "🔵▼"
     return "➖"
 
 

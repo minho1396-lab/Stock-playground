@@ -537,9 +537,9 @@ def _trend_icon(value: float | None) -> str:
     if value is None:
         return "❔"
     if value > 0:
-        return "📈"
+        return "🔴▲"
     if value < 0:
-        return "📉"
+        return "🔵▼"
     return "➖"
 
 
