@@ -52,6 +52,15 @@ def bar_frame(rows, volume, scale=1):
         day = datetime.strptime(row["dt"], "%Y%m%d")
         o, h, l, c = [number(row[k])/scale for k in ("open_pric","high_pric","low_pric","cur_prc")]
         v = number(row[volume])
+        if 0 < l <= h and o > 0 and c > 0 and v > 0:
+            # Kiwoom US usa20590 may report regular-session high/low slightly inside the official MOC closing print.
+            # Normalize tiny closing-auction prints (<= 1.5% beyond intraday H/L) while rejecting corrupted bars.
+            hi_cand = max(o, c)
+            lo_cand = min(o, c)
+            if hi_cand > h and (hi_cand - h) / h <= 0.015:
+                h = hi_cand
+            if lo_cand < l and (l - lo_cand) / l <= 0.015:
+                l = lo_cand
         if not (0 < l <= min(o,c) <= max(o,c) <= h and v > 0):
             continue
         out.append((day,o,h,l,c,v))

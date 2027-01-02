@@ -505,3 +505,25 @@ def test_swing_review_replay_caps_inverse_hold_days_and_applies_extra_slippage()
     net, label, avail = res
     assert net > 0 and label == "승인 이익"
     assert avail == dates[4].strftime("%Y%m%d")
+
+
+def test_kiwoom_bar_frame_accepts_minor_us_moc_close_and_rejects_corrupt_bars():
+    from kiwoom_market import QuoteError, bar_frame
+
+    # Real Kiwoom US usa20590 MOC prints (XOM +0.08% above intraday high, XLU -0.004% below intraday low)
+    rows = [
+        {"dt": "20261231", "open_pric": "163.59", "high_pric": "163.73", "low_pric": "162.01", "cur_prc": "163.8633", "acc_trde_qty": "22165103"},
+        {"dt": "20261230", "open_pric": "42.94", "high_pric": "42.98", "low_pric": "42.50", "cur_prc": "42.4981", "acc_trde_qty": "13063338"},
+    ]
+    df = bar_frame(rows, "acc_trde_qty")
+    assert len(df) == 2
+    assert df.loc["2026-12-31", "high"] == pytest.approx(163.8633)
+    assert df.loc["2026-12-30", "low"] == pytest.approx(42.4981)
+
+    # Corrupted bar (> 1.5% outside H/L) must STILL be rejected!
+    corrupt = [
+        {"dt": "20261231", "open_pric": "100.0", "high_pric": "101.0", "low_pric": "99.0", "cur_prc": "120.0", "acc_trde_qty": "1000000"},
+    ]
+    with pytest.raises(QuoteError):
+        bar_frame(corrupt, "acc_trde_qty")
+
