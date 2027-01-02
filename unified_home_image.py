@@ -30,9 +30,9 @@ MARKET_TITLES: dict[str, str] = {
     "UPBIT": "코인",
 }
 MARKET_SUBTITLES: dict[str, str] = {
-    "KRX": "KRX / PAPER",
-    "US": "US / PAPER",
-    "UPBIT": "UPBIT / PAPER",
+    "KRX": "KRX",
+    "US": "US",
+    "UPBIT": "UPBIT",
 }
 MARKET_ACCENTS: dict[str, tuple[int, int, int]] = {
     "KRX": (106, 225, 255),    # #6ae1ff
@@ -377,152 +377,81 @@ def render_unified_home_image(
     snapshot = build_unified_home_card_data(ledgers, now=now)
     cards = snapshot["cards"]
 
-    # Dynamic card height based on maximum holding rows across the 3 markets
-    max_rows = max(1, min(MAX_HOLDING_ROWS, max((len(c["holdings"]) for c in cards), default=1)))
-    has_overflow = any(len(c["holdings"]) > MAX_HOLDING_ROWS for c in cards)
-    row_h = 44
-    row_gap = 8
-    holdings_block_h = max_rows * row_h + max(0, max_rows - 1) * row_gap + (28 if has_overflow else 0)
-
-    width = 1320
-    outer_pad = 32
-    header_h = 84
-    card_gap = 20
-    card_w = (width - outer_pad * 2 - card_gap * 2) // 3
-    card_top = outer_pad + header_h
-    card_h = 305 + holdings_block_h + 52
-    footer_h = 34
-    height = card_top + card_h + footer_h + outer_pad
-
-    img = Image.new("RGB", (width, height), BG_TOP)
-    _draw_vertical_gradient(img, BG_TOP, BG_BOTTOM)
+    img = Image.new("RGB", (1024, 1536), "#060d19")
+    _draw_vertical_gradient(img, (9, 18, 35), (3, 9, 19))
     draw = ImageDraw.Draw(img, "RGBA")
+    gold, white, muted = "#ffd889", "#f7f9ff", "#b4bed0"
+    fonts = {}
 
-    # Fonts
-    f_title = _load_font(bold_font_path, 30)
-    f_badge = _load_font(bold_font_path, 16)
-    f_card_title = _load_font(bold_font_path, 24)
-    f_card_sub = _load_font(bold_font_path, 14)
-    f_label = _load_font(reg_font_path, 16)
-    f_return = _load_font(bold_font_path, 46)
-    f_sec_title = _load_font(bold_font_path, 17)
-    f_hold_name = _load_font(bold_font_path, 16)
-    f_hold_meta = _load_font(bold_font_path, 15)
-    f_small = _load_font(reg_font_path, 15)
-    f_footer = _load_font(reg_font_path, 14)
+    def label(x, y, value, size, color=white, *, bold=False, width=None, align="lm"):
+        path = bold_font_path if bold else reg_font_path
+        while True:
+            if (path, size) not in fonts:
+                fonts[path, size] = _load_font(path, size)
+            font = fonts[path, size]
+            length = draw.textlength(value, font=font)
+            if width is None or length <= width:
+                break
+            if size <= 18:
+                value = _truncate_text(draw, value, font, width)
+                break
+            size -= 1
+        draw.text((x, y), value, font=font, fill=color, anchor=align)
+        return draw.textlength(value, font=font)
 
-    # Header (title + mock badge + refresh timestamp only — ZERO admin data)
-    draw.text((outer_pad, outer_pad), "MinhoView · 모의투자 통합 현황", fill=TEXT_PRIMARY, font=f_title)
-    badge_text = "모의투자 전용"
-    bw = int(draw.textlength(badge_text, font=f_badge)) + 24
-    bx1 = width - outer_pad
-    bx0 = bx1 - bw
-    draw.rounded_rectangle((bx0, outer_pad + 3, bx1, outer_pad + 35), radius=14, fill=(20, 41, 67, 255), outline=(67, 120, 169, 255), width=1)
-    draw.text((bx0 + 12, outer_pad + 8), badge_text, fill=(186, 218, 255), font=f_badge)
+    draw.line((603, 154, 816, 0), fill=(255, 199, 95, 96), width=2)
+    draw.polygon([(46,65),(62,41),(73,38),(56,63)], fill=gold)
+    label(87, 49, "MinhoView", 38, gold, bold=True)
+    label(50, 115, "민호봇 통합현황", 57, bold=True)
+    label(52, 176, snapshot["rendered_at"], 27, muted)
 
-    ts_line = f"갱신 시각 · {snapshot['rendered_at']}"
-    draw.text((outer_pad, outer_pad + 44), ts_line, fill=TEXT_SECONDARY, font=f_label)
-
-    # 3 Market Cards (KRX, US, UPBIT)
-    for idx, card in enumerate(cards):
-        cx0 = outer_pad + idx * (card_w + card_gap)
-        cy0 = card_top
-        cx1 = cx0 + card_w
-        cy1 = cy0 + card_h
-        accent = MARKET_ACCENTS[card["market"]]
-
-        # Card surface + border + top accent glow bar
-        draw.rounded_rectangle((cx0, cy0, cx1, cy1), radius=22, fill=CARD_BG, outline=CARD_BORDER, width=2)
-        draw.rounded_rectangle((cx0 + 24, cy0, cx0 + 104, cy0 + 4), radius=2, fill=accent)
-
-        pad_x = cx0 + 24
-        inner_w = card_w - 48
-
-        # Top row: Market title + code subtitle
-        draw.text((pad_x, cy0 + 22), card["title"], fill=TEXT_PRIMARY, font=f_card_title)
-        sub_w = draw.textlength(card["subtitle"], font=f_card_sub)
-        draw.text((cx1 - 24 - sub_w, cy0 + 28), card["subtitle"], fill=accent, font=f_card_sub)
-
+    for card, top, bottom, accent in zip(cards, (232,655,1047), (624,1015,1410),
+                                         ("#2ce2fb","#ba90ff","#23efca")):
+        draw.rounded_rectangle((21,top,1002,bottom), 24, fill="#0a1425", outline="#819fc5")
+        draw.rounded_rectangle((55,top-4,181,top+5), 5, fill=accent)
+        draw.line((479,top+47,479,bottom-39), fill="#63748d")
+        end = 60 + label(60, top+53, card["title"], 46, bold=True) + 37
+        draw.line((end,top+33,end,top+77), fill="#889eba")
+        label(end+26, top+54, card["subtitle"], 26, accent, bold=True)
         if not card["available"]:
-            draw.text((pad_x, cy0 + 120), "계좌 데이터 미확인", fill=TEXT_MUTED, font=f_sec_title)
-            draw.text((pad_x, cy1 - 38), "시세 갱신 · 미확인", fill=TEXT_MUTED, font=f_small)
+            label(60, top+145, "계좌 데이터 미확인", 29, muted)
+            label(510, top+74, "보유종목 미확인", 29, muted)
             continue
 
-        # Cumulative Return % (crisp vector arrow + bold numeral, consistent across Linux/Windows fonts)
-        draw.text((pad_x, cy0 + 68), "누적 수익률", fill=TEXT_SECONDARY, font=f_label)
-        ret_val = card["return_pct"]
-        ret_color = _pnl_color(ret_val)
-        ret_num_txt = _format_return(ret_val, with_arrow=False)
-        text_x = pad_x
-        if ret_val is not None and ret_val != 0:
-            _draw_arrow(draw, pad_x + 2, cy0 + 123, up=(ret_val > 0), size=20, fill=ret_color)
-            text_x = pad_x + 32
-        draw.text((text_x, cy0 + 94), ret_num_txt, fill=ret_color, font=f_return)
+        label(60, top+119, "누적 수익률", 27, muted)
+        ret = card["return_pct"]
+        color = _pnl_color(ret)
+        x = 60
+        if ret:
+            _draw_arrow(draw, 64, top+181, up=ret>0, size=34, fill=color)
+            x = 120
+        label(x, top+175, _format_return(ret), 69, color, bold=True, width=450-x)
+        _draw_sparkline(img, (56, bottom-153, 446, bottom-68), card["history_returns"],
+                        tuple(bytes.fromhex(accent[1:])), _load_font(reg_font_path, 21))
+        draw.line((56,bottom-67,446,bottom-67), fill="#526179")
+        label(56, bottom-42, "시세 " + card["updated_at"], 23, muted, width=400)
 
-        # Sparkline
-        _draw_sparkline(img, (pad_x, cy0 + 160, cx1 - 24, cy0 + 218), card["history_returns"], accent, f_small)
-
-        # Divider line
-        draw.line([(pad_x, cy0 + 232), (cx1 - 24, cy0 + 232)], fill=(40, 55, 76, 200), width=1)
-
-        # Holdings section
-        holdings = card["holdings"]
-        draw.text((pad_x, cy0 + 248), "보유 종목", fill=TEXT_PRIMARY, font=f_sec_title)
-        cnt_txt = f"{len(holdings)}종목"
-        cnt_w = draw.textlength(cnt_txt, font=f_label)
-        draw.text((cx1 - 24 - cnt_w, cy0 + 250), cnt_txt, fill=accent, font=f_label)
-
-        list_y = cy0 + 282
-        if not holdings:
-            draw.rounded_rectangle(
-                (pad_x, list_y, cx1 - 24, list_y + row_h),
-                radius=10,
-                fill=PILL_BG,
-                outline=PILL_BORDER,
-                width=1,
-            )
-            draw.text((pad_x + 14, list_y + 12), "보유 종목 없음", fill=TEXT_MUTED, font=f_label)
-        else:
-            shown = holdings[:MAX_HOLDING_ROWS]
-            for h_idx, h_row in enumerate(shown):
-                ry0 = list_y + h_idx * (row_h + row_gap)
-                ry1 = ry0 + row_h
-                draw.rounded_rectangle((pad_x, ry0, cx1 - 24, ry1), radius=10, fill=PILL_BG, outline=PILL_BORDER, width=1)
-
-                # Right-aligned PnL % and weight %
-                pnl_val = h_row["pnl_pct"]
-                pnl_str = _format_return(pnl_val, with_arrow=True)
-                wt_val = h_row["weight_pct"]
-                wt_str = f"{wt_val:.1f}%" if wt_val is not None else "미확인"
-
-                pnl_w = draw.textlength(pnl_str, font=f_hold_meta)
-                wt_w = draw.textlength(wt_str, font=f_small)
-                right_block_w = int(pnl_w + wt_w + 26)
-
-                # Left-aligned truncated symbol/name
-                name_max_w = max(80, inner_w - right_block_w - 22)
-                name_txt = _truncate_text(draw, str(h_row["label"]), f_hold_name, name_max_w)
-                draw.text((pad_x + 12, ry0 + 12), name_txt, fill=TEXT_PRIMARY, font=f_hold_name)
-
-                # Weight & PnL on right
-                wt_x = cx1 - 24 - 12 - wt_w
-                draw.text((wt_x, ry0 + 13), wt_str, fill=TEXT_SECONDARY, font=f_small)
-                pnl_x = wt_x - 14 - pnl_w
-                draw.text((pnl_x, ry0 + 13), pnl_str, fill=_pnl_color(pnl_val), font=f_hold_meta)
-
-            if len(holdings) > MAX_HOLDING_ROWS:
-                extra = len(holdings) - MAX_HOLDING_ROWS
-                oy = list_y + MAX_HOLDING_ROWS * (row_h + row_gap) + 2
-                draw.text((pad_x + 6, oy), f"외 +{extra}종목 보유 중", fill=TEXT_MUTED, font=f_small)
-
-        # Card footer: refresh timestamp ONLY
-        draw.line([(pad_x, cy1 - 48), (cx1 - 24, cy1 - 48)], fill=(40, 55, 76, 170), width=1)
-        upd_txt = f"시세 갱신 · {card['updated_at']}"
-        draw.text((pad_x, cy1 - 35), _truncate_text(draw, upd_txt, f_small, inner_w), fill=TEXT_MUTED, font=f_small)
-
-    # Bottom footer (paper-only notice, no admin URLs or quotas)
-    footer_txt = "한국 · 미국 · 코인 모의계좌 요약 (실제 계좌 및 주문과 무관 · 비중은 시장별 평가자산 기준)"
-    draw.text((outer_pad, height - outer_pad - 20), footer_txt, fill=TEXT_MUTED, font=f_footer)
+        rows = card["holdings"]
+        if not rows:
+            label(512, top+76, "보유종목 없음", 30, bold=True)
+            continue
+        label(512, top+65, "보유종목", 28, bold=True)
+        label(640, top+65, str(len(rows)), 35, gold, bold=True)
+        label(848, top+65, "수익률", 24, align="rm")
+        label(968, top+65, "비중", 24, align="rm")
+        step = min(76, (bottom-top-110-24*(len(rows)>MAX_HOLDING_ROWS))//min(len(rows),MAX_HOLDING_ROWS))
+        for idx, row in enumerate(rows[:MAX_HOLDING_ROWS]):
+            y = top+100+step*idx
+            draw.rounded_rectangle((503,y,983,y+step-9), 13, fill="#0e1a2b", outline="#455c78")
+            mid = y+(step-9)//2
+            pnl, weight = row["pnl_pct"], row["weight_pct"]
+            size = min(26,step-14)
+            label(521, mid, str(row["label"]), size, width=211, bold=True)
+            label(866, mid, _format_return(pnl), size, _pnl_color(pnl), bold=True, width=128, align="rm")
+            label(968, mid, f"{weight:.1f}%" if weight is not None else "미확인",
+                  size, width=95, align="rm")
+        if len(rows)>MAX_HOLDING_ROWS:
+            label(968,bottom-22,f"외 {len(rows)-MAX_HOLDING_ROWS}종목",19,muted,align="rm")
 
     buf = BytesIO()
     img.save(buf, format="PNG", optimize=True)

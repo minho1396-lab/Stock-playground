@@ -94,8 +94,8 @@ def test_unified_home_card_data_excludes_admin_info_and_renders_valid_png(tmp_pa
     assert out_file.read_bytes() == png_bytes
     with Image.open(BytesIO(png_bytes)) as im:
         assert im.format == "PNG"
-        assert im.width == 1320
-        assert im.height >= 500
+        assert im.width == 1024
+        assert im.height == 1536
 
 
 def test_missing_korean_font_raises_for_clean_text_fallback(monkeypatch):
@@ -257,3 +257,26 @@ def test_image_render_or_upload_failure_falls_back_to_existing_text_response(tmp
     assert s_up_fail["personal"]["sent"] is True and s_up_fail["personal"]["mode"] == "text_fallback"
     assert s_up_fail["group"]["sent"] is True and s_up_fail["group"]["mode"] == "text_fallback"
     assert len(p_texts) == 3 and len(g_texts) == 3
+
+
+def test_mobile_card_labels_and_overflow(monkeypatch):
+    ledgers = _sample_ledgers()
+    ledgers["KRX"]["holdings"] = {
+        str(i): dict(name="아주긴종목명"*10, shares=1, buy_price=10, current_price=9)
+        for i in range(9)
+    }
+    labels = []
+    original = uhi.ImageDraw.ImageDraw.text
+
+    def capture(self, xy, text, *args, **kwargs):
+        labels.append(text)
+        return original(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(uhi.ImageDraw.ImageDraw, "text", capture)
+    uhi.render_unified_home_image(ledgers)
+    assert "민호봇 통합현황" in labels and "외 3종목" in labels
+    assert all(code in labels for code in ("KRX", "US", "UPBIT"))
+    assert not any("PAPER" in t or "모의투자" in t for t in labels)
+    assert labels.count("보유종목 없음")==1
+    for scheduled in (False, True):
+        assert "가상계좌" in tfn.format_home_image_caption(scheduled=scheduled)

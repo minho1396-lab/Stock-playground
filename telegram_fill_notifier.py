@@ -952,8 +952,8 @@ def send_telegram_group_photo(
 def format_home_image_caption(now: datetime | None = None, *, scheduled: bool = False) -> str:
     """Short non-admin caption paired with the shared unified home PNG snapshot."""
     ts = (now or datetime.now(KST)).astimezone(KST).strftime("%Y.%m.%d %H:%M KST")
-    prefix = "📊 민호뷰 09시 정기 모의투자 현황" if scheduled else "📊 민호뷰 모의투자 계좌현황"
-    return f"{prefix}\n🕒 {ts} · 한국·미국·코인 모의투자(읽기 전용)"
+    prefix = "09시 정기" if scheduled else "계좌현황"
+    return f"가상계좌 · {prefix} · {ts} · 읽기 전용"
 
 
 class TelegramFillNotifier:
