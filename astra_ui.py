@@ -483,6 +483,15 @@ def audit(st,accounts,signals=None, *, selected_market=None,show_ledger=True):
         st.caption(f"최근 점검 {checked:%m/%d %H:%M:%S} KST · 후보 검색 {stamp} KST · 보유 {len(a.get('holdings',{}))}종목{sess_tag}")
         if book.get("scan_note"):
             st.info(book["scan_note"])
+        if market == "UPBIT" and isinstance(book.get("funnel_stages"), dict):
+            from upbit_universe import build_funnel_stage_rows
+            fs = book["funnel_stages"]
+            with st.expander("업비트 단계별 탈락 원인 (원화 전체 → 체결)", expanded=False):
+                st.caption(
+                    f"확정봉 {fs.get('candle_date', '—')} · 일봉 캐시 적중 {fs.get('cache_hits', 0)} / 신규 조회 {fs.get('cache_misses', 0)} · "
+                    f"장중 변화 감지 {fs.get('intraday_changed', 0)}종목"
+                )
+                st.dataframe(build_funnel_stage_rows(fs), hide_index=True, width="stretch")
     all_records = _merge_audit_records(market, a.get("ai_decisions", []))
     rows = []
     for d in all_records:

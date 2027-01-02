@@ -65,9 +65,12 @@ def scan_snapshot(market, account):
         stage = "기술 조건 통과"
         intraday = book.get("stream_bars")
     else:
-        scanned, bars, eligible = None, book.get("frames"), book.get("candidates")
+        fs = book.get("funnel_stages") if isinstance(book.get("funnel_stages"), dict) else {}
+        scanned = book.get("total") if book.get("total") is not None else fs.get("krw_total")
+        bars = book.get("frames") if book.get("frames") is not None else fs.get("liquidity_passed")
+        eligible = book.get("candidates") if book.get("candidates") is not None else fs.get("quote_passed")
         stage = "현재가 확인 후보"
-        intraday = None
+        intraday = book.get("intraday_checked") if book.get("intraday_checked") is not None else fs.get("intraday_changed")
     note = str(book.get("scan_note") or book.get("scan_state") or "상세 원인 기록 대기")
     state = "점검 기록 있음" if book.get("checked") else "점검 미확인"
     if display_count(eligible) == "0":
@@ -117,6 +120,17 @@ def render_operations(st, accounts):
                      "최근 단계": f"{info['stage']} {info['eligible']}",
                      "최근 사유": info["note"]})
     st.dataframe(rows, hide_index=True, width="stretch")
+    upbit_book = (accounts.get("UPBIT") or {}).get("session") or {}
+    upbit_funnel = upbit_book.get("funnel_stages") if isinstance(upbit_book, dict) else None
+    if isinstance(upbit_funnel, dict) and upbit_funnel.get("krw_total") is not None:
+        from upbit_universe import build_funnel_stage_rows
+        with st.expander("코인 단계별 스캔 퍼널 · 탈락 원인 상세", expanded=False):
+            st.caption(
+                f"기준일 {upbit_funnel.get('day', '—')} (확정봉 {upbit_funnel.get('candle_date', '—')}) · "
+                f"일봉 캐시 적중 {upbit_funnel.get('cache_hits', 0)}건 / 신규 조회 {upbit_funnel.get('cache_misses', 0)}건 · "
+                f"장중 유의미 변동 감지 {upbit_funnel.get('intraday_changed', 0)}종목"
+            )
+            st.dataframe(build_funnel_stage_rows(upbit_funnel), hide_index=True, width="stretch")
 
 
 def coin_quota_reason(quota):

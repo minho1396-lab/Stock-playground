@@ -26,6 +26,19 @@ from trade_logging import record_trade_event
 from strategy_feedback import outcome_context
 import swing_lab as lab
 from tv_strategies import analyze_tv_strategies
+from upbit_universe import (
+    MAX_ORDERBOOK_SPREAD_PCT,
+    MAX_SWING_ATR_PCT,
+    MAX_SWING_STOP_PCT,
+    MIN_KRW_AVG20_TURNOVER,
+    MIN_KRW_TURNOVER_24H,
+    MIN_SWING_RR,
+    build_forming_intraday_frame,
+    check_coin_historical_liquidity,
+    classify_upbit_market_entry,
+    evaluate_btc_swing_regime,
+    format_funnel_scan_note,
+)
 
 INITIAL_CAPITAL = 10_000_000
 START_DATE = date(2026, 1, 1)
@@ -311,6 +324,84 @@ class UpbitPublicAPI:
         if not ranked:
             raise RuntimeError("업비트 24시간 거래대금 데이터를 찾지 못했습니다.")
         return ranked[:limit]
+
+    def get_krw_universe(
+        self,
+        *,
+        min_turnover_24h: float = MIN_KRW_TURNOVER_24H,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Scan ALL Upbit KRW markets with isDetails=true, excluding warnings, hard cautions, halted, and thin coins."""
+        all_markets = self._get_json("market/all", {"isDetails": "true"})
+        if not isinstance(all_markets, list):
+            raise RuntimeError("업비트 마켓 목록 응답 형식이 올바르지 않습니다.")
+        krw_markets = [
+            item
+            for item in all_markets
+            if isinstance(item, dict)
+            and isinstance(item.get("market"), str)
+            and item["market"].startswith("KRW-")
+        ]
+        if not krw_markets:
+            raise RuntimeError("업비트 KRW 마켓 목록이 비어 있습니다.")
+
+        ticker_map: dict[str, dict[str, Any]] = {}
+        market_codes = [item["market"] for item in krw_markets]
+        for offset in range(0, len(market_codes), 100):
+            codes = market_codes[offset : offset + 100]
+            response = self._get_json("ticker", {"markets": ",".join(codes)})
+            if not isinstance(response, list):
+                raise RuntimeError("업비트 거래대금 응답 형식이 올바르지 않습니다.")
+            for row in response:
+                if isinstance(row, dict) and isinstance(row.get("market"), str):
+                    ticker_map[row["market"]] = row
+
+        now_ts = time.time()
+        eligible: list[dict[str, Any]] = []
+        warning_excluded: list[dict[str, Any]] = []
+        caution_excluded: list[dict[str, Any]] = []
+        halted_excluded: list[dict[str, Any]] = []
+        low_liquidity_excluded: list[dict[str, Any]] = []
+
+        for item in krw_markets:
+            tk = str(item["market"])
+            status, reason, rec = classify_upbit_market_entry(
+                item,
+                ticker_map.get(tk),
+                now_ts=now_ts,
+                min_turnover_24h=min_turnover_24h,
+            )
+            rec["reason"] = reason
+            if status == "eligible":
+                eligible.append(rec)
+            elif status == "warning_excluded":
+                warning_excluded.append(rec)
+            elif status == "caution_excluded":
+                caution_excluded.append(rec)
+            elif status == "halted_excluded":
+                halted_excluded.append(rec)
+            else:
+                low_liquidity_excluded.append(rec)
+
+        eligible.sort(key=lambda item: float(item.get("turnover_24h") or 0.0), reverse=True)
+        safety_passed = len(krw_markets) - len(warning_excluded) - len(caution_excluded) - len(halted_excluded)
+        stats: dict[str, Any] = {
+            "krw_total": len(krw_markets),
+            "safety_passed": safety_passed,
+            "warning_excluded": len(warning_excluded),
+            "warning_tickers": [r["ticker"] for r in warning_excluded],
+            "caution_excluded": len(caution_excluded),
+            "caution_tickers": [r["ticker"] for r in caution_excluded],
+            "halted_excluded": len(halted_excluded),
+            "low_liquidity_excluded": len(low_liquidity_excluded),
+            "eligible_count": len(eligible),
+            "ticker_map": {r["ticker"]: r for r in eligible},
+            "excluded_samples": {
+                "warning": warning_excluded[:20],
+                "caution": caution_excluded[:20],
+                "halted": halted_excluded[:20],
+            },
+        }
+        return eligible, stats
 
     def get_daily_ohlcv(self, ticker: str, count: int = 120) -> pd.DataFrame:
         return self._get_ohlcv(ticker, interval="day", count=count)
@@ -861,9 +952,41 @@ def find_candidate(
     btc_is_bullish: bool,
     turnover_24h: float = 0.0,
     strategy_mode: str = "classic",
+    *,
+    regime: str | None = None,
+    btc_allowed: bool | None = None,
+    drop_reason_out: dict[str, Any] | None = None,
+    source_bar: str = "confirmed",
+    caution_flags: list[str] | None = None,
+    check_hist_liquidity: bool = False,
 ) -> dict[str, Any] | None:
-    if not btc_is_bullish or len(frame) < 70:
+    def _drop(code: str, reason: str, extra: dict[str, Any] | None = None) -> None:
+        if drop_reason_out is not None:
+            drop_reason_out.update(code=code, reason=reason, **(extra or {}))
         return None
+
+    if strategy_mode == "swing":
+        eff_btc_ok = (
+            bool(btc_allowed)
+            if btc_allowed is not None
+            else (regime in {"breakout", "pullback", "range"} if regime is not None else bool(btc_is_bullish))
+        )
+        if not eff_btc_ok:
+            return _drop("btc_block", f"BTC 시장 국면 차단({regime or 'bear'})")
+    else:
+        if not btc_is_bullish:
+            return _drop("btc_block", "BTC 20일선 하회 차단")
+
+    if len(frame) < 70:
+        return _drop("missing_bars", f"확정 일봉 부족({len(frame)}/70)")
+
+    avg20_turnover: float | None = None
+    if strategy_mode == "swing" and check_hist_liquidity:
+        liq_ok, liq_reason, avg20_val = check_coin_historical_liquidity(frame)
+        avg20_turnover = round(avg20_val, 2)
+        if not liq_ok:
+            return _drop("low_liquidity", liq_reason, {"avg20_turnover": avg20_turnover})
+
     analyzed = _add_indicators(frame)
     today = analyzed.iloc[-1]
     previous = analyzed.iloc[-2]
@@ -877,12 +1000,14 @@ def find_candidate(
         today["volume_ma20_prev"],
     ]
     if not np.isfinite(np.asarray(needed, dtype=float)).all():
-        return None
+        return _drop("tech_miss", "지표 결측")
     if today["atr14"] <= 0 or today["volume_ma20_prev"] <= 0:
-        return None
+        return _drop("tech_miss", "ATR/거래량 기준 미달")
     close = float(today["close"])
     atr = float(today["atr14"])
+    atr_pct = atr / max(close, 1e-9)
     tv_result = analyze_tv_strategies(frame)
+    setup_type = strategy_mode
 
     if strategy_mode == "tv_modern":
         modern_ok = (
@@ -891,9 +1016,48 @@ def find_candidate(
             and close > float(today["open"])
         )
         if not modern_ok:
-            return None
+            return _drop("tech_miss", "TV 모던 지표 미충족")
         stop_price = tv_result.dynamic_stop
         target_price = tv_result.dynamic_target
+    elif strategy_mode == "swing":
+        # Walk-forward verified (365d IS/OOS): block pump traps (ATR > 7.5%), cap stop <= 10%,
+        # and allow either Pullback Bounce (vol >= 1.2x) OR 20d Breakout (vol >= 1.3x, non-extended).
+        if atr_pct > MAX_SWING_ATR_PCT:
+            return _drop(
+                "volatility_cap",
+                f"과변동성 차단(일봉 ATR {atr_pct * 100:.1f}% > {MAX_SWING_ATR_PCT * 100:.1f}%)",
+                {"atr_pct": round(atr_pct * 100.0, 2)},
+            )
+        high20_prev_s = analyzed["high"].shift(1).rolling(20, min_periods=20).max()
+        high20_prev = float(high20_prev_s.iloc[-1]) if np.isfinite(high20_prev_s.iloc[-1]) else math.nan
+
+        pb_ok = (
+            close > float(today["ma20"])
+            and close > float(today["ma60"])
+            and float(today["ma20"]) > float(today["ma60"])
+            and (
+                float(recent["rsi14"].min()) <= 48.0
+                or float(recent["low"].min()) <= float(today["ma20"]) * 1.03
+            )
+            and close > float(today["open"])
+            and float(today["rsi14"]) > float(previous["rsi14"])
+            and float(today["rsi14"]) <= 74.0
+            and float(today["volume"]) >= float(today["volume_ma20_prev"]) * 1.2
+        )
+        bo_ok = (
+            close > float(today["ma20"])
+            and math.isfinite(high20_prev)
+            and close >= high20_prev * 0.995
+            and close <= float(today["ma20"]) * 1.12
+            and close > float(today["open"])
+            and 52.0 <= float(today["rsi14"]) <= 72.0
+            and float(today["volume"]) >= float(today["volume_ma20_prev"]) * 1.3
+        )
+        if not (pb_ok or bo_ok):
+            return _drop("tech_miss", "스윙 눌림(1.2x)·20일돌파(1.3x) 조건 미충족")
+        setup_type = "눌림반등" if pb_ok else "20일돌파"
+        stop_price = max(close - 1.8 * atr, close * (1.0 - MAX_SWING_STOP_PCT))
+        target_price = max(close + 3.0 * atr, close + (close - stop_price) * 1.70)
     else:
         trend_ok = (
             today["close"] > today["ma60"]
@@ -911,10 +1075,10 @@ def find_candidate(
         stop_price = close - 2 * atr
         target_price = close + 3 * atr
         if not (trend_ok and pullback_ok and bounce_ok):
-            return None
+            return _drop("tech_miss", "추세·눌림·반등·거래량(1.5x) 미충족")
 
     if not (0 < stop_price < close < target_price):
-        return None
+        return _drop("tech_miss", "손절/목표 가격 범위 오류")
     sepa_score = ""
     ml_win_prob: float | None = None
     kelly_weight_pct: float | None = None
@@ -928,6 +1092,12 @@ def find_candidate(
         kelly_weight_pct = (ml_info.get("kelly_sizing") or {}).get("recommended_weight_pct")
     except Exception:
         pass
+    tags = list(tv_result.active_tags[:3])
+    if strategy_mode == "swing":
+        bar_tag = "장중돌파" if source_bar == "intraday" else "확정봉"
+        tags = [f"스윙:{setup_type}({bar_tag})", f"ATR {atr_pct * 100:.1f}%"] + tags[:1]
+        if caution_flags:
+            tags.append(f"주의:{','.join(caution_flags[:1])}")
     return {
         "ticker": ticker,
         "name": name,
@@ -937,8 +1107,13 @@ def find_candidate(
         "stop_price": stop_price,
         "target_price": target_price,
         "turnover_24h": float(turnover_24h),
+        "avg20_turnover": avg20_turnover,
+        "atr_pct": round(atr_pct * 100.0, 2),
+        "setup_type": setup_type,
+        "source_bar": source_bar,
+        "caution_flags": list(caution_flags or []),
         "tv_score": tv_result.confluence_score,
-        "tv_tags": ", ".join(tv_result.active_tags[:3]),
+        "tv_tags": ", ".join(tags[:3]),
         "sepa_score": sepa_score,
         "ml_win_prob": ml_win_prob,
         "kelly_weight_pct": kelly_weight_pct,
@@ -950,13 +1125,24 @@ def scan_candidates(
     daily_frames: dict[str, pd.DataFrame],
     btc_is_bullish: bool,
     strategy_mode: str = "classic",
+    *,
+    regime: str | None = None,
+    btc_allowed: bool | None = None,
+    drop_stats: dict[str, list[dict[str, Any]]] | None = None,
+    source_bar: str = "confirmed",
+    check_hist_liquidity: bool = False,
 ) -> pd.DataFrame:
     candidates: list[dict[str, Any]] = []
     for market in markets:
         ticker = str(market["ticker"])
         frame = daily_frames.get(ticker)
         if frame is None or frame.empty:
+            if drop_stats is not None:
+                drop_stats.setdefault("missing_bars", []).append(
+                    {"ticker": ticker, "name": str(market.get("name", ticker)), "code": "missing_bars", "reason": "일봉 미수신"}
+                )
             continue
+        drop_info: dict[str, Any] = {}
         result = find_candidate(
             ticker=ticker,
             name=str(market["name"]),
@@ -964,9 +1150,20 @@ def scan_candidates(
             btc_is_bullish=btc_is_bullish,
             turnover_24h=float(market.get("turnover_24h", 0)),
             strategy_mode=strategy_mode,
+            regime=regime,
+            btc_allowed=btc_allowed,
+            drop_reason_out=drop_info if drop_stats is not None else None,
+            source_bar=source_bar,
+            caution_flags=market.get("caution_flags") if isinstance(market.get("caution_flags"), list) else None,
+            check_hist_liquidity=check_hist_liquidity,
         )
         if result is not None:
             candidates.append(result)
+        elif drop_stats is not None and drop_info:
+            code = str(drop_info.get("code") or "tech_miss")
+            drop_stats.setdefault(code, []).append(
+                {"ticker": ticker, "name": str(market.get("name", ticker)), **drop_info}
+            )
     if strategy_mode == "tv_modern":
         candidates.sort(
             key=lambda item: (item.get("tv_score", 0), item["turnover_24h"]),
@@ -1070,6 +1267,7 @@ def update_account(
     enable_signal_exit: bool = False,
     regime: str = "unknown",
     quote_source: Any | None = None,
+    funnel_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if isinstance(trade_date, datetime):
         parsed_date = trade_date.date()
@@ -1086,14 +1284,44 @@ def update_account(
         account = load_account(path, persist_migration=False)
         if parsed_date < _account_start_date(account):
             return account
-        if quote_source:
-            lab.paper_only()
-            broker_executor = None
+        funnel: dict[str, Any] | None = None
+        if funnel_state is not None:
+            funnel = dict(funnel_state)
+            funnel["drops"] = dict(funnel_state.get("drops") or {})
+            funnel.setdefault("ai_reviewed", 0)
+            funnel.setdefault("ai_approved", 0)
+            funnel.setdefault("risk_passed", 0)
+            funnel.setdefault("filled", 0)
+        if quote_source or funnel is not None:
+            if quote_source:
+                lab.paper_only()
+                broker_executor = None
             if account.get("session",{}).get("day")!=date_key:
                 account["session"] = {"day":date_key}
-            account["session"].update(regime=regime,source="UPBIT",checked=datetime.now(KST).isoformat(),
-                last_scan=time.time(),candidates=len(candidates),frames=len(daily_frames or {}),
-                scan_note=f"업비트 확정 일봉 {len(daily_frames or {})}개 · 현재가 확인 후보 {len(candidates)}개")
+            account["session"].update(
+                regime=regime,
+                source="UPBIT",
+                checked=datetime.now(KST).isoformat(timespec="seconds"),
+                last_scan=time.time(),
+                candidates=len(candidates),
+                frames=len(daily_frames or {}),
+                scan_note=(
+                    format_funnel_scan_note(funnel)
+                    if funnel is not None
+                    else f"업비트 확정 일봉 {len(daily_frames or {})}개 · 현재가 확인 후보 {len(candidates)}개"
+                ),
+            )
+            if funnel is not None:
+                account["session"].update(
+                    total=funnel.get("krw_total"),
+                    safety_passed=funnel.get("safety_passed"),
+                    liquidity_passed=funnel.get("liquidity_passed"),
+                    technical=funnel.get("technical_passed"),
+                    intraday_checked=funnel.get("intraday_changed"),
+                    cache_hits=funnel.get("cache_hits"),
+                    cache_misses=funnel.get("cache_misses"),
+                    funnel_stages=funnel,
+                )
         last_date = account["last_updated_date"]
         same_day_rescan = last_date == date_key and force_rescan
         if last_date == date_key and not force_rescan:
@@ -1256,16 +1484,23 @@ def update_account(
             )
             if quote_source:
                 ordered_candidates = candidates
+            def _inc_drop(key: str) -> None:
+                if funnel is not None:
+                    funnel["drops"][key] = int(funnel["drops"].get(key, 0)) + 1
+
             review_attempts=0
             for _, candidate in ordered_candidates.iterrows():
                 if quote_source and review_attempts>=2:
                     break
                 today_logs = [r for r in account["trade_logs"] if (r.get("trade_date") or str(r.get("timestamp",""))[:10].replace("-","")) == date_key]
                 if len(today_logs) + len(account["holdings"]) + 2 > 15:
+                    _inc_drop("risk_blocked")
                     break
                 if any(r["ticker"] == str(candidate["ticker"]) for r in today_logs):
+                    _inc_drop("risk_blocked")
                     continue
                 if len(account["holdings"]) >= MAX_HOLDINGS:
+                    _inc_drop("risk_blocked")
                     break
                 ticker = str(candidate["ticker"])
                 if ticker in account["holdings"]:
@@ -1274,7 +1509,8 @@ def update_account(
                     from session_watch import can_review
                     checks = account["session"].setdefault("buy_checks",{})
                     if not can_review(checks.get(ticker),float(candidate["current_price"]),time.time()):
-                        lab.record_candidate_event(market="UPBIT", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(대기)", price=float(candidate["current_price"]))
+                        _inc_drop("rereview_wait")
+                        lab.record_candidate_event(market="UPBIT", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(90분·1% 변동 대기)", price=float(candidate["current_price"]))
                         continue
                 close_price = float(candidate["current_price"])
                 stop_price = float(candidate["stop_price"])
@@ -1283,7 +1519,8 @@ def update_account(
                     math.isfinite(value) and value > 0
                     for value in (close_price, stop_price, target_price)
                 ) or not stop_price < close_price < target_price:
-                    if quote_source:
+                    _inc_drop("risk_blocked")
+                    if quote_source or funnel is not None:
                         lab.record_candidate_event(market="UPBIT", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="invalid_levels", reason="가격/손절/목표 범위 오류", price=close_price if math.isfinite(close_price) else None, stop=stop_price if math.isfinite(stop_price) else None, target=target_price if math.isfinite(target_price) else None)
                     LOGGER.warning("%s: 유효하지 않은 진입 가격으로 매수를 건너뜁니다.", ticker)
                     continue
@@ -1299,11 +1536,25 @@ def update_account(
                                                allocation,state_name,group)
                     allocation *= float(candidate.get("_risk_scale",1))
                     if allocation<=0:
+                        _inc_drop("risk_blocked")
+                        lab.record_candidate_event(
+                            market="UPBIT",
+                            day=date_key,
+                            ticker=ticker,
+                            name=str(candidate.get("name", ticker)),
+                            stage="risk_check",
+                            status="risk_blocked",
+                            reason=f"위험검사 차단(배분 0 · 국면={state_name} · 그룹={group})",
+                            price=close_price,
+                            stop=stop_price,
+                            target=target_price,
+                        )
                         continue
                 quantity = math.floor(
                     allocation / (close_price * (1 + BUY_FEE_RATE)) * 100_000_000
                 ) / 100_000_000
                 if quantity <= 0:
+                    _inc_drop("risk_blocked")
                     continue
                 gross_cost = close_price * quantity
                 buy_fee = gross_cost * BUY_FEE_RATE
@@ -1315,10 +1566,15 @@ def update_account(
                     gross_cost = close_price * quantity
                     buy_fee = gross_cost * BUY_FEE_RATE
                 if quantity <= 0:
+                    _inc_drop("risk_blocked")
                     continue
+                if funnel is not None:
+                    funnel["risk_passed"] = int(funnel.get("risk_passed", 0)) + 1
                 name = str(candidate.get("name", ticker))
                 tv_score = candidate.get("tv_score")
                 tv_tags = str(candidate.get("tv_tags", "") or "").strip()
+                caution_list = candidate.get("caution_flags") if isinstance(candidate.get("caution_flags"), list) else []
+                caution_ctx = f"업비트주의경보={','.join(caution_list)} · " if caution_list else ""
                 ai_kwargs: dict[str, Any] = {
                     "market": "UPBIT",
                     "action": "BUY",
@@ -1328,7 +1584,7 @@ def update_account(
                     "stop_price": stop_price,
                     "target_price": target_price,
                     "tv_score": int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
-                    "extra_context": tv_tags,
+                    "extra_context": caution_ctx + tv_tags,
                     "deep_analysis": True,
                     "caller_source": "UPBIT_PAPER_BOT",
                 }
@@ -1337,9 +1593,11 @@ def update_account(
                     ai_kwargs["feedback"] = outcome_context("UPBIT",account)
                 if quote_source:
                     ai_kwargs["regime"] = state_name
-                    ai_kwargs["extra_context"] = f"시장={lab.STYLES[state_name]} · " + ai_kwargs["extra_context"]
+                    ai_kwargs["extra_context"] = f"시장={lab.STYLES.get(state_name, state_name)} · " + ai_kwargs["extra_context"]
                 decision_price = close_price
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
+                if funnel is not None:
+                    funnel["ai_reviewed"] = int(funnel.get("ai_reviewed", 0)) + 1
                 status = ((ai_check.details or {}).get("gpt_primary") or {}).get("status")
                 hit_limit = False
                 if quote_source is not None:
@@ -1347,8 +1605,12 @@ def update_account(
                     if status not in {"limit","unavailable","error"} or ai_check.approved:
                         checks[ticker]=dict(at=time.time(),price=close_price,count=checks.get(ticker,{}).get("count",0)+1)
                     if status=="limit":
+                        _inc_drop("ai_limited")
                         account["session"]["scan_note"] += " · 심사 한도 대기"
                         hit_limit = True
+                    elif status in {"unavailable", "error"} and not ai_check.approved:
+                        _inc_drop("ai_error")
+                post_approve_no_fill = False
                 if not hit_limit and ai_check.approved and quote_source is not None:
                     try:
                         latest = coin_book(quote_source,ticker)
@@ -1359,8 +1621,16 @@ def update_account(
                     if revised:
                         close_price,quantity,gross_cost,buy_fee = revised
                     else:
+                        post_approve_no_fill = True
+                        _inc_drop("no_fill")
                         ai_check = type(ai_check)(False,ai_check.score,"승인 후 시세·가격 범위 재확인 실패 · 미체결",
                                                  ai_check.model,False,ai_check.details)
+                if not hit_limit and not post_approve_no_fill:
+                    if not ai_check.skipped and ai_check.approved:
+                        if funnel is not None:
+                            funnel["ai_approved"] = int(funnel.get("ai_approved", 0)) + 1
+                    elif not ai_check.skipped and status not in {"limit", "unavailable", "error"}:
+                        _inc_drop("ai_rejected")
                 cand_tv_score = int(tv_score) if tv_score is not None and pd.notna(tv_score) else None
                 cand_ml_prob = float(candidate["ml_win_prob"]) if candidate.get("ml_win_prob") is not None and pd.notna(candidate.get("ml_win_prob")) else None
                 learn_id = f"UPBIT:{ticker}:{date_key}:{close_price:.8f}" if (not ai_check.skipped and ai_check.approved and not hit_limit) else None
@@ -1380,6 +1650,13 @@ def update_account(
                     tv_score=cand_tv_score,
                     tv_tags=tv_tags,
                     ml_win_prob=cand_ml_prob,
+                    extra_input={
+                        "setup_type": candidate.get("setup_type"),
+                        "source_bar": candidate.get("source_bar"),
+                        "atr_pct": candidate.get("atr_pct"),
+                        "avg20_turnover": candidate.get("avg20_turnover"),
+                        "caution_flags": caution_list or None,
+                    },
                 )
                 account.setdefault("ai_decisions", []).append(buy_rec)
                 lab.annotate(account, date_key, state_name, decision_price, market="UPBIT")
@@ -1392,6 +1669,9 @@ def update_account(
                 else:
                     LOGGER.warning("Astra 판정이 생략되어 업비트 신규 진입을 보류합니다: %s", ticker)
                     continue
+
+                if funnel is not None:
+                    funnel["filled"] = int(funnel.get("filled", 0)) + 1
 
                 account["cash"] = round(
                     float(account["cash"]) - gross_cost - buy_fee,
@@ -1484,6 +1764,15 @@ def update_account(
             account["history"].append(snapshot)
         account["active_strategy_mode"] = "swing"
         account["last_updated_date"] = date_key
+        if funnel is not None:
+            account.setdefault("session", {}).update(
+                funnel_stages=funnel,
+                scan_note=format_funnel_scan_note(funnel),
+                candidates=funnel.get("quote_passed", len(candidates)),
+                technical=funnel.get("technical_passed", 0),
+                ai_reviewed=funnel.get("ai_reviewed", 0),
+                filled=funnel.get("filled", 0),
+            )
         if quote_source:
             lab.mark(account)
         _save_account(account, path)
@@ -2018,27 +2307,89 @@ def run_daily_update(
         LOGGER.info("업비트 가상계좌 %s 업데이트가 이미 완료되어 조회를 생략합니다.", trade_date)
         return account
 
-    markets = exchange.get_top_markets(limit=30)
+    from io import StringIO
+
+    # 1. Full KRW universe survey (with legacy get_top_markets fallback for minimal mock APIs)
+    survey_stats: dict[str, Any]
+    live_ticker_map: dict[str, dict[str, Any]] = {}
+    if hasattr(exchange, "get_krw_universe"):
+        markets, survey_stats = exchange.get_krw_universe()
+        live_ticker_map = dict(survey_stats.get("ticker_map") or {})
+    else:
+        markets = exchange.get_top_markets(limit=30)
+        survey_stats = {
+            "krw_total": len(markets),
+            "safety_passed": len(markets),
+            "warning_excluded": 0,
+            "caution_excluded": 0,
+            "halted_excluded": 0,
+            "low_liquidity_excluded": 0,
+            "eligible_count": len(markets),
+            "excluded_samples": {},
+        }
+
     btc_is_bullish = _market_bullish(btc_history)
+    btc_regime, btc_allowed, btc_reason, btc_meta = evaluate_btc_swing_regime(btc_history)
+    if strategy_mode != "swing":
+        btc_allowed = btc_is_bullish
+        btc_reason = "BTC 20일선 상회" if btc_is_bullish else "BTC 20일선 하회 차단"
+
+    # 2. Confirmed daily candle cache (refreshed once per 09:00 KST trading day; zero redundant /candles/days fetches!)
+    cache_path = Path(data_path).with_name("upbit_swing_daily_cache.json")
+    cached_frames: dict[str, pd.DataFrame] = {}
+    cache_dirty = False
+    if cache_path.exists():
+        try:
+            raw_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                raw_cache.get("version") == "upbit-daily-v2"
+                and raw_cache.get("trade_date") == trade_date
+                and raw_cache.get("candle_date") == last_candle_date.isoformat()
+            ):
+                for tk, tbl in (raw_cache.get("frames") or {}).items():
+                    df_c = pd.read_json(StringIO(tbl), orient="split")
+                    df_c.index = pd.to_datetime(df_c.index)
+                    if df_c.index.tz is None:
+                        df_c.index = df_c.index.tz_localize(KST)
+                    else:
+                        df_c.index = df_c.index.tz_convert(KST)
+                    if not df_c.empty and df_c.index[-1].date() == last_candle_date:
+                        cached_frames[tk] = df_c
+        except (ValueError, TypeError, KeyError, OSError, IndexError):
+            cached_frames = {}
+
     frames: dict[str, pd.DataFrame] = {KRW_BTC: btc_history}
     bars: dict[str, dict[str, Any]] = {}
+    cache_hits = 0
+    cache_misses = 0
+    missing_bars_count = 0
     for market in markets:
         ticker = str(market["ticker"])
         if ticker == KRW_BTC:
             frame = btc_history
+        elif ticker in cached_frames:
+            frame = cached_frames[ticker]
+            cache_hits += 1
         else:
+            cache_misses += 1
             try:
                 frame = closed_daily_candles(
                     exchange.get_daily_ohlcv(ticker),
                     as_of=now,
                 )
             except Exception as exc:
+                missing_bars_count += 1
                 LOGGER.warning("%s 일봉 조회 실패로 스캔에서 제외합니다: %s", ticker, exc)
                 continue
+            if not frame.empty and frame.index[-1].date() + timedelta(days=1) == trade_day:
+                cached_frames[ticker] = frame
+                cache_dirty = True
         if frame.empty:
+            missing_bars_count += 1
             LOGGER.warning("%s 확정 일봉 데이터가 없어 스캔에서 제외합니다.", ticker)
             continue
         if frame.index[-1].date() + timedelta(days=1) != trade_day:
+            missing_bars_count += 1
             LOGGER.warning("%s 마지막 확정 일봉이 기준일과 달라 스캔에서 제외합니다.", ticker)
             continue
         frames[ticker] = frame
@@ -2048,16 +2399,22 @@ def run_daily_update(
         bars[KRW_BTC] = btc_history.iloc[-1].to_dict()
     for ticker in account["holdings"]:
         if ticker not in bars:
-            try:
-                held_history = closed_daily_candles(
-                    exchange.get_daily_ohlcv(ticker),
-                    as_of=now,
-                )
-            except Exception as exc:
-                if api is None:
-                    LOGGER.warning("%s 보유 종목 일봉 조회 실패(종목 격리): %s", ticker, type(exc).__name__)
-                    continue
-                raise
+            if ticker in cached_frames:
+                held_history = cached_frames[ticker]
+            else:
+                try:
+                    held_history = closed_daily_candles(
+                        exchange.get_daily_ohlcv(ticker),
+                        as_of=now,
+                    )
+                except Exception as exc:
+                    if api is None:
+                        LOGGER.warning("%s 보유 종목 일봉 조회 실패(종목 격리): %s", ticker, type(exc).__name__)
+                        continue
+                    raise
+                if not held_history.empty and held_history.index[-1].date() + timedelta(days=1) == trade_day:
+                    cached_frames[ticker] = held_history
+                    cache_dirty = True
             if held_history.empty or held_history.index[-1].date() + timedelta(days=1) != trade_day:
                 if api is None:
                     LOGGER.warning("%s 보유 종목 확정 일봉 미확인(종목 격리)", ticker)
@@ -2066,14 +2423,96 @@ def run_daily_update(
             frames[ticker] = held_history
             bars[ticker] = held_history.iloc[-1].to_dict()
 
-    candidates = scan_candidates(
-        markets, frames, btc_is_bullish, strategy_mode=strategy_mode
+    if cache_dirty and cached_frames:
+        try:
+            _save_account(
+                {
+                    "version": "upbit-daily-v2",
+                    "trade_date": trade_date,
+                    "candle_date": last_candle_date.isoformat(),
+                    "frames": {
+                        k: v.to_json(orient="split", date_format="iso")
+                        for k, v in cached_frames.items()
+                    },
+                },
+                cache_path,
+            )
+        except Exception as exc:
+            LOGGER.warning("업비트 일봉 캐시 저장 보류: %s", type(exc).__name__)
+
+    # 3. Technical scan on confirmed daily candles
+    drop_stats: dict[str, list[dict[str, Any]]] = {}
+    check_hist_liq = strategy_mode == "swing" and hasattr(exchange, "get_krw_universe")
+    confirmed_cands = scan_candidates(
+        markets,
+        frames,
+        btc_is_bullish,
+        strategy_mode=strategy_mode,
+        regime=btc_regime,
+        btc_allowed=btc_allowed,
+        drop_stats=drop_stats,
+        source_bar="confirmed",
+        check_hist_liquidity=check_hist_liq,
     )
 
+    # 4. Separated lightweight intraday change check (uses live batch /v1/ticker without mutating daily cache!)
+    intraday_changed = 0
+    intraday_cands_list: list[dict[str, Any]] = []
+    intraday_frames: dict[str, pd.DataFrame] = {}
+    confirmed_tickers = set(confirmed_cands["ticker"].tolist()) if not confirmed_cands.empty else set()
+    if strategy_mode == "swing" and btc_allowed and live_ticker_map:
+        for market in markets:
+            tk = str(market["ticker"])
+            if tk in confirmed_tickers or tk not in frames or tk not in live_ticker_map:
+                continue
+            combined, meaningful = build_forming_intraday_frame(frames[tk], live_ticker_map[tk], trade_day)
+            if not meaningful or combined is None:
+                continue
+            intraday_changed += 1
+            cand_live = find_candidate(
+                ticker=tk,
+                name=str(market.get("name", tk)),
+                frame=combined,
+                btc_is_bullish=btc_is_bullish,
+                turnover_24h=float(market.get("turnover_24h", 0.0)),
+                strategy_mode=strategy_mode,
+                regime=btc_regime,
+                btc_allowed=btc_allowed,
+                source_bar="intraday",
+                caution_flags=market.get("caution_flags") if isinstance(market.get("caution_flags"), list) else None,
+                check_hist_liquidity=check_hist_liq,
+            )
+            if cand_live is not None:
+                intraday_cands_list.append(cand_live)
+                intraday_frames[tk] = combined
+
+    if intraday_cands_list:
+        intraday_df = pd.DataFrame(intraday_cands_list)
+        candidates = (
+            pd.concat([confirmed_cands, intraday_df], ignore_index=True)
+            .drop_duplicates("ticker", keep="first")
+            .sort_values("turnover_24h", ascending=False, kind="stable")
+        )
+    else:
+        candidates = confirmed_cands
+
+    hist_low_liq = len(drop_stats.get("low_liquidity", []))
+    liquidity_passed_count = max(0, len(frames) - hist_low_liq)
+    btc_blocked_count = len(drop_stats.get("btc_block", []))
+    btc_passed_count = liquidity_passed_count if btc_allowed else 0
+    tech_confirmed_count = len(confirmed_cands)
+    tech_intraday_count = len(intraday_cands_list)
+    tech_passed_count = len(candidates)
+
+    stale_quote_count = 0
+    wide_spread_count = 0
     if api is None:
         lab.paper_only()
-        candidates = lab.rank(candidates,frames,lab.regime(btc_history))
-        symbols = set(account["holdings"]) | (set(candidates["ticker"]) if not candidates.empty else set())
+        rank_frames = {**frames, **intraday_frames}
+        candidates = lab.rank(candidates, rank_frames, btc_regime)
+        tech_passed_count = len(candidates)
+        cand_tickers = set(candidates["ticker"].tolist()) if not candidates.empty else set()
+        symbols = set(account["holdings"]) | cand_tickers
         if symbols:
             quotes = swing_quotes(exchange, symbols)
             missing_held = sorted(set(account["holdings"]) - set(quotes))
@@ -2083,8 +2522,98 @@ def run_daily_update(
             for key, price in quotes.items():
                 bars[key] = dict.fromkeys(("open","high","low","close"), price)
             if not candidates.empty:
+                missing_cands = sorted(cand_tickers - set(quotes))
+                stale_quote_count = len(missing_cands)
+                for miss_tk in missing_cands:
+                    lab.record_candidate_event(
+                        market="UPBIT", day=trade_date, ticker=miss_tk,
+                        stage="quote_check", status="stale_quote", reason="실시간 현재가 미수신 또는 90초 지연",
+                    )
                 candidates = candidates[candidates["ticker"].isin(quotes)].copy()
                 candidates["current_price"] = candidates["ticker"].map(quotes)
+            if not candidates.empty and hasattr(exchange, "get_orderbook_spreads"):
+                spreads = exchange.get_orderbook_spreads(candidates["ticker"].tolist())
+                keep_mask: list[bool] = []
+                for _, row in candidates.iterrows():
+                    tk = str(row["ticker"])
+                    sp_pct = spreads.get(tk)
+                    if sp_pct is not None and sp_pct > MAX_ORDERBOOK_SPREAD_PCT:
+                        wide_spread_count += 1
+                        keep_mask.append(False)
+                        lab.record_candidate_event(
+                            market="UPBIT", day=trade_date, ticker=tk, name=str(row.get("name", tk)),
+                            stage="quote_check", status="wide_spread",
+                            reason=f"호가 스프레드 과다({sp_pct:.2f}% > {MAX_ORDERBOOK_SPREAD_PCT:.2f}%)",
+                            price=float(row["current_price"]),
+                        )
+                    else:
+                        keep_mask.append(True)
+                candidates = candidates.loc[keep_mask].copy()
+
+    # Record structured funnel drop samples in SQLite candidates table (idempotent per day)
+    if api is None or strategy_mode == "swing":
+        for warn_item in (survey_stats.get("excluded_samples") or {}).get("warning", [])[:15]:
+            lab.record_candidate_event(
+                market="UPBIT", day=trade_date, ticker=warn_item["ticker"], name=warn_item.get("name", ""),
+                stage="safety_gate", status="warning_excluded", reason=warn_item.get("reason", "투자유의 제외"),
+            )
+        for vol_item in drop_stats.get("volatility_cap", [])[:15]:
+            lab.record_candidate_event(
+                market="UPBIT", day=trade_date, ticker=vol_item["ticker"], name=vol_item.get("name", ""),
+                stage="tech_filter", status="volatility_cap", reason=vol_item.get("reason", "과변동성 차단"),
+                details={"atr_pct": vol_item.get("atr_pct")},
+            )
+        if not btc_allowed and btc_blocked_count > 0:
+            lab.record_candidate_event(
+                market="UPBIT", day=trade_date, ticker=KRW_BTC, name="비트코인(시장필터)",
+                stage="btc_gate", status="btc_block", reason=f"{btc_reason} (차단 {btc_blocked_count}종목)",
+                details=btc_meta,
+            )
+
+    funnel_state: dict[str, Any] = {
+        "day": trade_date,
+        "candle_date": last_candle_date.isoformat(),
+        "krw_total": int(survey_stats.get("krw_total", len(markets))),
+        "safety_passed": int(survey_stats.get("safety_passed", len(markets))),
+        "liquidity_passed": liquidity_passed_count,
+        "btc_passed": btc_passed_count,
+        "technical_passed": tech_passed_count,
+        "technical_confirmed": tech_confirmed_count,
+        "technical_intraday": tech_intraday_count,
+        "intraday_changed": intraday_changed,
+        "quote_passed": len(candidates),
+        "ai_reviewed": 0,
+        "ai_approved": 0,
+        "risk_passed": 0,
+        "filled": 0,
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+        "btc": {
+            "regime": btc_regime,
+            "allowed": bool(btc_allowed),
+            "reason": btc_reason,
+            **btc_meta,
+        },
+        "drops": {
+            "warning_excluded": int(survey_stats.get("warning_excluded", 0)),
+            "caution_excluded": int(survey_stats.get("caution_excluded", 0)),
+            "halted_excluded": int(survey_stats.get("halted_excluded", 0)),
+            "low_liquidity": int(survey_stats.get("low_liquidity_excluded", 0)) + hist_low_liq,
+            "missing_bars": missing_bars_count + len(drop_stats.get("missing_bars", [])),
+            "btc_block": btc_blocked_count,
+            "volatility_cap": len(drop_stats.get("volatility_cap", [])),
+            "tech_miss": len(drop_stats.get("tech_miss", [])),
+            "stale_quote": stale_quote_count,
+            "wide_spread": wide_spread_count,
+            "rereview_wait": 0,
+            "ai_rejected": 0,
+            "ai_limited": 0,
+            "ai_error": 0,
+            "risk_blocked": 0,
+            "no_fill": 0,
+        },
+    }
+
     return update_account(
         trade_day,
         candidates,
@@ -2094,7 +2623,9 @@ def run_daily_update(
         daily_frames=frames,
         broker_executor=None,
         enable_signal_exit=strategy_mode in {"swing","tv_modern"},
-        quote_source=exchange if api is None else None, regime=lab.regime(btc_history),
+        quote_source=exchange if api is None else None,
+        regime=btc_regime,
+        funnel_state=funnel_state,
     )
 
 def coin_book(exchange,ticker):
