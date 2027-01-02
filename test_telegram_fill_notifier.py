@@ -20,6 +20,13 @@ VALID_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789"
 VALID_CHAT_ID = "987654321"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_telegram_env(monkeypatch):
+    """Prevent real .env Telegram credentials loaded by earlier tests from leaking into unit tests."""
+    for key in ("TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_GROUP_CHAT_ID", "TELEGRAM_NOTIFIER_DB_PATH"):
+        monkeypatch.delenv(key, raising=False)
+
+
 def _write_ledger(data_dir: Path, market: str, payload: dict) -> Path:
     path = data_dir / tfn.DEFAULT_LEDGER_FILES[market]
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")

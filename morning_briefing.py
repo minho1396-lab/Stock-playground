@@ -1642,7 +1642,7 @@ def summarize_briefing_korean(
         "{\n"
         '  "us_backdrop": "미국 증시 최신 정규장 핵심 배경 초간결 1문장(70자 이내)",\n'
         '  "global_news_ko": [{"idx": 0, "summary_ko": "핵심 이슈 1줄 요약(55자 이내)"}], // 3~4개, 입력 global_news idx 사용\n'
-        '  "watchlist_news_ko": {"TSLA": [{"idx": 0, "summary_ko": "종목 핵심 1줄 요약(50자 이내)"}]}, // 종목당 최대 1개, 입력 idx 사용\n'
+        '  "watchlist_news_ko": {"SYMBOL": [{"idx": 0, "summary_ko": "종목 핵심 한국어 1줄 요약(50자 이내)"}]}, // 입력 watchlist의 모든 종목(TSLA, APPS, NVDA 등)을 빠짐없이 한국어로 번역·요약, 종목당 idx=0 1개\n'
         '  "kr_themes": [{"sector": "업종명", "leaders": "현행 상장사 2개", "driver": "연결 요인 45자 이내(매수 추천 금지)"}], // 3~4개\n'
         '  "crypto_news_ko": [{"idx": 0, "summary_ko": "코인 핵심 이슈 1줄 요약(50자 이내)"}] // 최대 2개, 입력 crypto_news idx 사용\n'
         "}"
