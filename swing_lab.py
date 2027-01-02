@@ -68,29 +68,78 @@ def preference(frame, state):
     return float(p/x.iloc[-21])
 
 
+def _is_inverse_candidate(ticker: str, row_asset_type: Any = None, row_leverage: Any = None) -> bool:
+    if str(row_asset_type or "") == "inverse_etf":
+        return True
+    try:
+        if row_leverage is not None and int(row_leverage) < 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        from us_universe import is_inverse_etf
+        return is_inverse_etf(str(ticker))
+    except Exception:
+        return False
+
+
 def rank(candidates, frames, state, col="ticker"):
-    if candidates.empty or state in {"crash","unknown"}:
+    if candidates.empty or state == "unknown":
         return candidates.head(0)
     df = candidates.copy()
-    df["_style"] = [preference(frames.get(str(t).zfill(6) if col=="티커" else t),state) for t in df[col]]
-    # Keep the original scanner's eligibility tests. Size non-preferred setups down.
-    def size(ticker):
-        frame=frames.get(str(ticker).zfill(6) if col=="티커" else ticker)
-        if frame is None or len(frame)<21:
-            return 0.
-        x=frame["close"].tail(21)
-        price=float(x.iloc[-1])
-        avg=float(x.tail(20).mean())
-        bounce=price>x.iloc[-2]
-        if state=="breakout":
-            return 1. if price>=x.iloc[:-1].max()*.99 else .5
-        if state=="pullback":
-            return 1. if bounce and abs(price/avg-1)<.035 else .5
-        if state=="range":
-            return 1. if bounce and price<=avg else .35
-        return 1. if bounce else 0.
-    df["_risk_scale"] = df[col].map(size)
-    return df[df["_risk_scale"]>0].sort_values(["_risk_scale","_style"],ascending=False,kind="stable")
+    asset_types = df["asset_type"].tolist() if "asset_type" in df.columns else [None] * len(df)
+    leverages = df["leverage"].tolist() if "leverage" in df.columns else [None] * len(df)
+    is_inv_list = [
+        _is_inverse_candidate(t, at, lv) if col == "ticker" else False
+        for t, at, lv in zip(df[col], asset_types, leverages)
+    ]
+    if state == "crash":
+        if not any(is_inv_list):
+            return candidates.head(0)
+        df = df.loc[is_inv_list].copy()
+        is_inv_list = [True] * len(df)
+
+    styles: list[float] = []
+    scales: list[float] = []
+    for t, is_inv in zip(df[col], is_inv_list):
+        key = str(t).zfill(6) if col == "티커" else t
+        frame = frames.get(key)
+        if is_inv:
+            if frame is None or len(frame) < 21:
+                styles.append(-1.0)
+                scales.append(0.0)
+                continue
+            x = frame["close"].tail(21)
+            price = float(x.iloc[-1])
+            avg = float(x.tail(20).mean())
+            bounce = price > float(x.iloc[-2])
+            styles.append(float(price / max(avg, 1e-9)) + (0.5 if bounce else 0.0))
+            if state in {"crash", "weak"}:
+                scales.append(1.0 if (price >= avg and bounce) else (0.65 if bounce else 0.0))
+            elif state == "range":
+                scales.append(0.65 if (price >= avg and bounce) else 0.0)
+            else:
+                scales.append(0.0)
+        else:
+            styles.append(preference(frame, state))
+            if frame is None or len(frame) < 21:
+                scales.append(0.0)
+                continue
+            x = frame["close"].tail(21)
+            price = float(x.iloc[-1])
+            avg = float(x.tail(20).mean())
+            bounce = price > x.iloc[-2]
+            if state == "breakout":
+                scales.append(1.0 if price >= x.iloc[:-1].max() * 0.99 else 0.5)
+            elif state == "pullback":
+                scales.append(1.0 if bounce and abs(price / avg - 1) < 0.035 else 0.5)
+            elif state == "range":
+                scales.append(1.0 if bounce and price <= avg else 0.35)
+            else:
+                scales.append(1.0 if bounce else 0.0)
+    df["_style"] = styles
+    df["_risk_scale"] = scales
+    return df[df["_risk_scale"] > 0].sort_values(["_risk_scale", "_style"], ascending=False, kind="stable")
 
 
 def equity(account):
@@ -114,11 +163,26 @@ def mark(account):
     account["max_drawdown"] = max(worst,1-equity(account)/account["equity_peak"])
 
 
-def allowance(account, market, day, ticker, price, stop, slot, state, group=""):
+def allowance(account, market, day, ticker, price, stop, slot, state, group="", *, leverage=1):
     """Weights use independent normalized sleeves, never combine USD with KRW."""
     paper_only()
-    if state not in STYLES or state in {"crash","unknown"} or not 0 < stop < price:
+    eff_lev = int(leverage) if leverage is not None else 1
+    is_inverse = market == "US" and eff_lev < 0
+    if state not in STYLES or state == "unknown" or not 0 < stop < price:
         return 0
+    if state == "crash" and not is_inverse:
+        return 0
+    inv_profile = None
+    if is_inverse:
+        from us_universe import check_inverse_exposure_limits, get_risk_profile
+        inv_profile = get_risk_profile(eff_lev)
+        if state in {"breakout", "pullback"}:
+            return 0
+        if state == "range" and not inv_profile.allow_in_range:
+            return 0
+        exp_ok, _ = check_inverse_exposure_limits(account.get("holdings", {}), ticker)
+        if not exp_ok:
+            return 0
     rows = account.get("trade_logs",[])
     if any(r["ticker"]==ticker and r.get("trade_date")==day for r in rows):
         return 0
@@ -133,23 +197,28 @@ def allowance(account, market, day, ticker, price, stop, slot, state, group=""):
     if not math.isfinite(nav) or nav <= max(.98*prior,.9*peak):
         account["risk_halt_day"] = day
         return 0
-    # 10% cash reserve, <= 1% risk per entry, <= 4% risk to stops in one market.
-    buy,sell,slip = COST[market]
+    # 10% cash reserve, <= 1% risk per entry (scaled lower for leveraged inverse), <= 4% risk to stops in one market.
+    buy,sell,base_slip = COST[market]
+    slip = inv_profile.est_slippage if inv_profile is not None else base_slip
     risk = 1-stop/price+buy+sell+2*slip+.003
-    used = sum(max(0,p["current_price"]-p["stop_price"]*(1-sell-slip))*p["shares"] for p in positions)
-    scale = {"weak":.25, "range":.65}.get(state,1.)
-    maximum = min(.20*nav,.01*nav/risk,(.04*nav-used)/risk)
+    used = sum(max(0,p["current_price"]-p["stop_price"]*(1-sell-float(p.get("paper_slip",base_slip))))*p["shares"] for p in positions)
+    if inv_profile is not None:
+        scale = {"weak":1.0, "crash":1.0, "range":0.65}.get(state, 0.0)
+        maximum = min(inv_profile.max_weight_nav*nav, inv_profile.max_risk_per_trade_nav*nav/risk, (.04*nav-used)/risk)
+    else:
+        scale = {"weak":.25, "range":.65}.get(state,1.)
+        maximum = min(.20*nav,.01*nav/risk,(.04*nav-used)/risk)
     return max(0,min(slot,account["cash"]-.10*nav,scale*maximum))
 
 
-def quote_fill(market, quote, side, slot=0):
+def quote_fill(market, quote, side, slot=0, *, slippage_override=None):
     """No filling against zero volume. A thin quote may fill only a part of the requested buy."""
     if not quote or not 0 <= time.time()-quote.get("timestamp",0) <= (180 if market=="US" else 90):
         return None,0
     price = float(quote["close"])
     if not math.isfinite(price) or price <= 0:
         return None,0
-    slip = COST[market][2]
+    slip = float(slippage_override) if slippage_override is not None else COST[market][2]
     if side=="SELL":
         return price*(1-slip),0
     depth = quote.get("depth",0)
@@ -283,6 +352,7 @@ def build_decision_record(
     tv_score: int | None = None,
     tv_tags: str | None = None,
     ml_win_prob: float | None = None,
+    extra_input: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a unified, traceable decision record preserving local quant, Gemini, Astra, and inputs."""
     import hashlib
@@ -356,6 +426,10 @@ def build_decision_record(
         input_snap["tv_score"] = tv_score
     if tv_tags:
         input_snap["tv_tags"] = tv_tags
+    if isinstance(extra_input, dict):
+        for k, v in extra_input.items():
+            if v is not None:
+                input_snap[k] = v
 
     return {
         "decision_id": dec_id,
@@ -702,11 +776,15 @@ def group_for(market,ticker,row):
     if market=="KRX":
         from kr_fast_scanner import KR_LEADER_UNIVERSE
         return next((r[3] for r in KR_LEADER_UNIVERSE if r[0]==ticker),str(row.get("섹터","기타")))
-    for basket in ("NVDA AMD AVGO MU QCOM", "MSFT CRM ADBE ORCL PLTR CRWD PANW",
-                   "BAC JPM V MA","LLY JNJ UNH","AMZN HD COST WMT","META GOOGL NFLX"):
-        if ticker in basket.split():
-            return basket.split()[0]
-    return ticker
+    try:
+        from us_universe import get_instrument_meta
+        return get_instrument_meta(ticker).risk_group
+    except Exception:
+        for basket in ("NVDA AMD AVGO MU QCOM", "MSFT CRM ADBE ORCL PLTR CRWD PANW",
+                       "BAC JPM V MA","LLY JNJ UNH","AMZN HD COST WMT","META GOOGL NFLX"):
+            if ticker in basket.split():
+                return basket.split()[0]
+        return ticker
 
 def archive_scan(market,ticker,metrics,result):
     if result.get("cached"):

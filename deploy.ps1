@@ -151,7 +151,7 @@ crontab -l 2>/dev/null | awk '
     printf '%s\n' \
         "# BEGIN MINHO_UPBIT_PAPER_BOT" \
         "CRON_TZ=Asia/Seoul" \
-        "15 22,23 * * 1-5 cd $HOME/Stock-playground && flock -n data/us-session.lock timeout -k 15 300 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_us_paper_bot.py --prepare >> us-session.log 2>&1" \
+        "15 22,23 * * 1-5 cd $HOME/Stock-playground && flock -n data/us-session.lock timeout -k 15 420 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_us_paper_bot.py --prepare >> us-session.log 2>&1" \
         "* 0-5,22-23 * * * cd $HOME/Stock-playground && flock -n data/us-session.lock timeout -k 15 180 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick US >> us-session.log 2>&1" \
         "10 8,16 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock timeout -k 15 300 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python run_paper_bot.py >> kr-session.log 2>&1" \
         "* 9-15 * * 1-5 cd $HOME/Stock-playground && flock -n data/kr-session.lock timeout -k 15 180 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python paper_cycle.py tick KRX >> kr-session.log 2>&1" \

@@ -25,6 +25,18 @@ from trade_logging import record_trade_event
 from strategy_feedback import outcome_context
 import swing_lab as lab
 from tv_strategies import analyze_tv_strategies
+from us_universe import (
+    US_EXPANDED_UNIVERSE,
+    US_INTRADAY_SCREEN_LIMIT,
+    check_instrument_tradability,
+    check_inverse_exposure_limits,
+    classify_us_market_regime,
+    get_instrument_meta,
+    get_risk_profile,
+    is_allowed_in_regime,
+    is_inverse_etf,
+    select_intraday_screen_tickers,
+)
 
 INITIAL_CAPITAL = 10_000.0
 START_DATE = date(2026, 1, 1)
@@ -36,38 +48,8 @@ LOGGER = logging.getLogger(__name__)
 NY_TZ = ZoneInfo("America/New_York")
 US_MARKET_CLOSE = dt_time(16, 15)
 
-US_UNIVERSE: tuple[tuple[str, str], ...] = (
-    ("NVDA", "엔비디아"),
-    ("AAPL", "애플"),
-    ("MSFT", "마이크로소프트"),
-    ("AMZN", "아마존"),
-    ("GOOGL", "알파벳"),
-    ("META", "메타"),
-    ("TSLA", "테슬라"),
-    ("AVGO", "브로드컴"),
-    ("LLY", "일라이릴리"),
-    ("JPM", "JP모건"),
-    ("V", "비자"),
-    ("MA", "마스터카드"),
-    ("UNH", "유나이티드헬스"),
-    ("XOM", "엑슨모빌"),
-    ("COST", "코스트코"),
-    ("NFLX", "넷플릭스"),
-    ("AMD", "AMD"),
-    ("PLTR", "팔란티어"),
-    ("ORCL", "오라클"),
-    ("CRM", "세일즈포스"),
-    ("ADBE", "어도비"),
-    ("QCOM", "퀄컴"),
-    ("MU", "마이크론"),
-    ("CRWD", "크라우드스트라이크"),
-    ("PANW", "팔로알토"),
-    ("HD", "홈디포"),
-    ("WMT", "월마트"),
-    ("JNJ", "존슨앤드존슨"),
-    ("PG", "프록터앤드갬블"),
-    ("BAC", "뱅크오브아메리카"),
-)
+# Expanded, deduplicated US universe: legacy 30 + Nasdaq-100 + major index/sector ETFs + 1x/2x/3x inverse ETFs (148 total)
+US_UNIVERSE: tuple[tuple[str, str], ...] = US_EXPANDED_UNIVERSE
 
 
 def new_account() -> dict[str, Any]:
@@ -209,8 +191,21 @@ class USMarketDataAPI:
     def __init__(self, downloader: Any | None = None) -> None:
         self.downloader = downloader
 
-    def get_universe(self) -> list[dict[str, str]]:
-        return [{"ticker": ticker, "name": name} for ticker, name in US_UNIVERSE]
+    def get_universe(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for ticker, name in US_UNIVERSE:
+            meta = get_instrument_meta(ticker)
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "name": name,
+                    "asset_type": meta.asset_type,
+                    "leverage": meta.leverage,
+                    "underlying_index": meta.underlying_index,
+                    "risk_group": meta.risk_group,
+                }
+            )
+        return rows
 
     def get_daily_ohlcv(self, ticker: str, period: str = "6mo") -> pd.DataFrame:
         downloader = self.downloader
@@ -486,13 +481,149 @@ def find_candidate(
     spy_is_bullish: bool,
     strategy_mode: str = "classic",
     spy_frame: pd.DataFrame | None = None,
+    *,
+    regime: str | None = None,
+    spy_meta: dict[str, Any] | None = None,
+    drop_reason_out: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    if not spy_is_bullish or len(frame) < 70:
+    def _drop(code: str, reason: str, extra: dict[str, Any] | None = None) -> None:
+        if drop_reason_out is not None:
+            drop_reason_out.update(code=code, reason=reason, **(extra or {}))
         return None
+
+    meta = get_instrument_meta(ticker)
+    prof = get_risk_profile(meta.leverage)
+
+    if regime is not None:
+        eff_regime = regime
+        eff_spy_meta = spy_meta if spy_meta is not None else (
+            classify_us_market_regime(spy_frame)[1] if spy_frame is not None and len(spy_frame) >= 20 else {}
+        )
+    elif spy_frame is not None and len(spy_frame) >= 20:
+        eff_regime, eff_spy_meta = classify_us_market_regime(spy_frame)
+    else:
+        eff_regime = "breakout" if spy_is_bullish else "weak"
+        eff_spy_meta = {"spy_below_ma20": not spy_is_bullish, "spy_ret_5d_pct": 1.0 if spy_is_bullish else -2.0}
+
+    allowed_regime, reg_reason = is_allowed_in_regime(ticker, eff_regime, spy_meta=eff_spy_meta)
+    if not allowed_regime:
+        return _drop("regime_block", reg_reason, {"regime": eff_regime, "asset_type": meta.asset_type, "leverage": meta.leverage})
+
+    tradable, liq_reason, liq_metrics = check_instrument_tradability(ticker, frame)
+    if not tradable:
+        return _drop("low_liquidity", liq_reason, {**liq_metrics, "asset_type": meta.asset_type, "leverage": meta.leverage})
+
+    min_bars = 40 if meta.asset_type == "inverse_etf" else 70
+    if len(frame) < min_bars:
+        return _drop("insufficient_bars", f"확정 일봉 부족({len(frame)}/{min_bars})")
+
     analyzed = _add_indicators(frame)
     today = analyzed.iloc[-1]
     previous = analyzed.iloc[-2]
     recent = analyzed.iloc[-5:]
+
+    if meta.asset_type == "inverse_etf":
+        ma10_s = analyzed["close"].rolling(10, min_periods=10).mean()
+        ma10 = float(ma10_s.iloc[-1]) if np.isfinite(ma10_s.iloc[-1]) else math.nan
+        needed = [
+            ma10,
+            today["ma20"],
+            today["rsi14"],
+            previous["rsi14"],
+            today["atr14"],
+            today["volume_ma20_prev"],
+        ]
+        if not np.isfinite(np.asarray(needed, dtype=float)).all():
+            return _drop("tech_miss", "인버스 지표 결측")
+        if today["atr14"] <= 0 or today["volume_ma20_prev"] <= 0:
+            return _drop("tech_miss", "인버스 변동성/거래량 기준 미달")
+        close = float(today["close"])
+        atr = float(today["atr14"])
+        atr_pct = atr / close
+        if not (0.005 <= atr_pct <= 0.22):
+            return _drop("tech_miss", f"인버스 변동성 범위 이탈(ATR {atr_pct * 100:.1f}%)")
+
+        # Strict market trend + own uptrend + anti-chase + volume confirmation (never news-only!)
+        if eff_regime == "crash":
+            trend_ok = close > ma10 and close >= float(today["ma20"]) * 0.98
+        else:
+            trend_ok = close > float(today["ma20"]) and ma10 >= float(today["ma20"]) * 0.99
+        max_ext = 1.08 + 0.04 * abs(meta.leverage)
+        not_overheated = float(today["rsi14"]) <= 78.0 and close <= float(today["ma20"]) * max_ext
+        momentum_ok = (
+            close > float(today["open"])
+            and float(today["rsi14"]) > float(previous["rsi14"])
+            and float(today["rsi14"]) >= 50.0
+        )
+        vol_mult = 1.10 if eff_regime == "crash" else 1.20
+        volume_ok = float(today["volume"]) >= float(today["volume_ma20_prev"]) * vol_mult
+        if not (trend_ok and not_overheated and momentum_ok and volume_ok):
+            failed_parts: list[str] = []
+            if not trend_ok:
+                failed_parts.append("자체추세(MA10/20)")
+            if not not_overheated:
+                failed_parts.append("과열방지")
+            if not momentum_ok:
+                failed_parts.append("양봉·RSI모멘텀")
+            if not volume_ok:
+                failed_parts.append("거래량확인")
+            return _drop("tech_miss", f"인버스 기술조건 미충족({', '.join(failed_parts)})")
+
+        stop_price = max(close - prof.stop_atr_mult * atr, close * (1.0 - prof.max_stop_pct))
+        risk_dist = max(close - stop_price, close * 0.01)
+        target_price = max(close + prof.target_atr_mult * atr, close + risk_dist * prof.min_rr)
+        if not (0 < stop_price < close < target_price):
+            return _drop("tech_miss", "인버스 손절/목표 가격 범위 오류")
+        planned_rr = (target_price - close) / max(close - stop_price, 1e-6)
+        if planned_rr < prof.min_rr - 1e-6:
+            return _drop("tech_miss", f"인버스 손익비 부족({planned_rr:.2f} < {prof.min_rr:.2f})")
+
+        tv_result = analyze_tv_strategies(frame)
+        sepa_score = ""
+        sepa_passed_count = 0
+        rs_vs_spy_pct: float | None = None
+        ml_win_prob: float | None = None
+        kelly_weight_pct: float | None = None
+        try:
+            ml_info = predict_symbol_ml("US", frame, rr_ratio=planned_rr, entry_price=close)
+            ml_win_prob = ml_info.get("win_prob_pct")
+            kelly_weight_pct = (ml_info.get("kelly_sizing") or {}).get("recommended_weight_pct")
+        except Exception:
+            pass
+        tags_list = [
+            f"인버스 {abs(meta.leverage)}배({meta.underlying_index})",
+            f"국면:{eff_regime}",
+            f"최대{prof.max_hold_days}일",
+        ]
+        if tv_result.active_tags:
+            tags_list.append(tv_result.active_tags[0])
+        return {
+            "ticker": ticker,
+            "name": name,
+            "current_price": round(close, 4),
+            "rsi14": float(today["rsi14"]),
+            "change_pct": (close / float(previous["close"]) - 1.0) * 100.0,
+            "stop_price": round(stop_price, 4),
+            "target_price": round(target_price, 4),
+            "dollar_volume": float(close * float(today["volume"])),
+            "avg20_dollar_vol": liq_metrics.get("avg20_dollar_vol"),
+            "tv_score": tv_result.confluence_score,
+            "tv_tags": ", ".join(tags_list[:3]),
+            "sepa_score": sepa_score,
+            "sepa_passed": sepa_passed_count,
+            "rs_vs_spy_pct": rs_vs_spy_pct,
+            "ml_win_prob": ml_win_prob,
+            "kelly_weight_pct": kelly_weight_pct,
+            "mode": strategy_mode,
+            "asset_type": meta.asset_type,
+            "leverage": meta.leverage,
+            "underlying_index": meta.underlying_index,
+            "risk_group": meta.risk_group,
+            "defensive": meta.defensive,
+            "max_hold_days": prof.max_hold_days,
+            "market_regime": eff_regime,
+        }
+
     needed = [
         today["ma20"],
         today["ma60"],
@@ -502,14 +633,14 @@ def find_candidate(
         today["volume_ma20_prev"],
     ]
     if not np.isfinite(np.asarray(needed, dtype=float)).all():
-        return None
+        return _drop("tech_miss", "지표 결측")
     if today["atr14"] <= 0 or today["volume_ma20_prev"] <= 0:
-        return None
+        return _drop("tech_miss", "ATR/거래량 기준 미달")
 
     close = float(today["close"])
     atr = float(today["atr14"])
     tv_result = analyze_tv_strategies(frame)
-    rs_vs_spy_pct: float | None = None
+    rs_vs_spy_pct = None
     sepa_passed_count = 0
 
     if strategy_mode == "swing_mid_long":
@@ -521,7 +652,7 @@ def find_candidate(
         sma50 = float(closes_s.rolling(50, min_periods=50).mean().iloc[-1])
         ema21 = float(closes_s.ewm(span=21, adjust=False).mean().iloc[-1])
         if not np.isfinite(sma50) or sma50 <= 0:
-            return None
+            return _drop("tech_miss", "50일선 미산출")
 
         # Relative Strength vs SPY (60-trading-day alpha — GitHub mark_minervini_stock_screener standard)
         roc_win = min(60, len(closes_s) - 1)
@@ -540,7 +671,7 @@ def find_candidate(
         rs_ok = rs_vs_spy_pct >= -1.0 and stock_roc > 0.0
         momentum_ok = tv_result.supertrend_direction == 1 or (close > float(today["open"]) and close >= ema21 * 0.99)
         if not (stage2_ok and not_extended and rs_ok and momentum_ok):
-            return None
+            return _drop("tech_miss", "SEPA/RS/모멘텀 조건 미충족")
 
         # Mid/long-term Minervini brackets: 5%~9.5% stop (below 50MA/2.6ATR), 18%~38% target (R:R >= 2.5:1)
         raw_stop = max(close - 2.6 * atr, sma50 * 0.975)
@@ -555,7 +686,7 @@ def find_candidate(
             and close > float(today["open"])
         )
         if not modern_ok:
-            return None
+            return _drop("tech_miss", "TV 모던 지표 미충족")
         stop_price = tv_result.dynamic_stop
         target_price = tv_result.dynamic_target
     else:
@@ -572,13 +703,13 @@ def find_candidate(
         stop_price = close - 2 * atr
         target_price = close + 3 * atr
         if not (trend_ok and pullback_ok and bounce_ok):
-            return None
+            return _drop("tech_miss", "추세·눌림·반등·거래량 조건 미충족")
 
     if not (0 < stop_price < close < target_price):
-        return None
+        return _drop("tech_miss", "손절/목표 가격 범위 오류")
     sepa_score = ""
-    ml_win_prob: float | None = None
-    kelly_weight_pct: float | None = None
+    ml_win_prob = None
+    kelly_weight_pct = None
     try:
         rr = (target_price - close) / max(close - stop_price, 1e-6)
         ml_info = predict_symbol_ml("US", frame, rr_ratio=rr, entry_price=close)
@@ -591,6 +722,8 @@ def find_candidate(
     except Exception:
         pass
     tags_list = list(tv_result.active_tags[:3])
+    if meta.asset_type == "etf":
+        tags_list.insert(0, f"ETF({meta.underlying_index})")
     if strategy_mode == "swing_mid_long":
         tags_list = [f"SEPA {sepa_score or f'{sepa_passed_count}/8'}"]
         if rs_vs_spy_pct is not None:
@@ -606,6 +739,7 @@ def find_candidate(
         "stop_price": round(stop_price, 4),
         "target_price": round(target_price, 4),
         "dollar_volume": float(close * float(today["volume"])),
+        "avg20_dollar_vol": liq_metrics.get("avg20_dollar_vol"),
         "tv_score": tv_result.confluence_score,
         "tv_tags": ", ".join(tags_list[:3]),
         "sepa_score": sepa_score,
@@ -614,22 +748,38 @@ def find_candidate(
         "ml_win_prob": ml_win_prob,
         "kelly_weight_pct": kelly_weight_pct,
         "mode": strategy_mode,
+        "asset_type": meta.asset_type,
+        "leverage": meta.leverage,
+        "underlying_index": meta.underlying_index,
+        "risk_group": meta.risk_group,
+        "defensive": meta.defensive,
+        "max_hold_days": prof.max_hold_days,
+        "market_regime": eff_regime,
     }
 
 
 def scan_candidates(
-    universe: list[dict[str, str]],
+    universe: list[dict[str, Any]],
     daily_frames: dict[str, pd.DataFrame],
     spy_is_bullish: bool,
     strategy_mode: str = "classic",
     spy_frame: pd.DataFrame | None = None,
+    *,
+    regime: str | None = None,
+    spy_meta: dict[str, Any] | None = None,
+    drop_stats: dict[str, list[dict[str, Any]]] | None = None,
 ) -> pd.DataFrame:
     candidates: list[dict[str, Any]] = []
     for item in universe:
         ticker = str(item["ticker"])
         frame = daily_frames.get(ticker)
         if frame is None or frame.empty:
+            if drop_stats is not None:
+                drop_stats.setdefault("missing_data", []).append(
+                    {"ticker": ticker, "name": str(item.get("name", ticker)), "code": "missing_data", "reason": "일봉 미수신"}
+                )
             continue
+        drop_info: dict[str, Any] = {}
         candidate = find_candidate(
             ticker=ticker,
             name=str(item.get("name", ticker)),
@@ -637,9 +787,24 @@ def scan_candidates(
             spy_is_bullish=spy_is_bullish,
             strategy_mode=strategy_mode,
             spy_frame=spy_frame,
+            regime=regime,
+            spy_meta=spy_meta,
+            drop_reason_out=drop_info if drop_stats is not None else None,
         )
         if candidate is not None:
             candidates.append(candidate)
+        elif drop_stats is not None and drop_info:
+            meta = get_instrument_meta(ticker)
+            drop_stats.setdefault(str(drop_info.get("code") or "other"), []).append(
+                {
+                    "ticker": ticker,
+                    "name": str(item.get("name", ticker)),
+                    "asset_type": meta.asset_type,
+                    "leverage": meta.leverage,
+                    "underlying_index": meta.underlying_index,
+                    **drop_info,
+                }
+            )
     if strategy_mode == "swing_mid_long":
         candidates.sort(
             key=lambda row: (
@@ -690,10 +855,17 @@ def _close_position(
     return_pct = realized_pnl / buy_cost * 100.0
     account["cash"] = round(float(account["cash"]) + net_proceeds, 4)
     trade_label = reason if reason in {"손절", "목표익절", "시그널 매도"} else "목표익절"
+    pos_meta = get_instrument_meta(ticker)
+    pos_asset_type = str(position.get("asset_type") or pos_meta.asset_type)
+    pos_leverage = int(position.get("leverage", pos_meta.leverage))
+    pos_underlying = str(position.get("underlying_index") or pos_meta.underlying_index)
     account["closed_trades"].append(
         {
             "ticker": ticker,
             "name": position["name"],
+            "asset_type": pos_asset_type,
+            "leverage": pos_leverage,
+            "underlying_index": pos_underlying,
             "buy_date": position["buy_date"],
             "sell_date": trade_date,
             "buy_price": position["buy_price"],
@@ -705,6 +877,7 @@ def _close_position(
             "return_pct": round(return_pct, 4),
             "realized_pnl": round(realized_pnl, 2),
             "reason": trade_label,
+            "detail_reason": detail_reason,
             "learning_id": position.get("learning_id"),
             "entry_decision_id": position.get("decision_id"),
             "gpt_shadow": position.get("gpt_shadow"),
@@ -719,6 +892,10 @@ def _close_position(
             "realized_pnl": round(realized_pnl, 2),
             "return_pct": round(return_pct, 4),
             "reason": trade_label,
+            "detail_reason": detail_reason,
+            "asset_type": pos_asset_type,
+            "leverage": pos_leverage,
+            "underlying_index": pos_underlying,
         },
     )
     log_reason = detail_reason or ("-2 ATR 손절" if trade_label == "손절" else ("+3 ATR 목표익절" if trade_label == "목표익절" else trade_label))
@@ -861,6 +1038,7 @@ def update_account(
                 f"미국주식 계좌는 과거 날짜로 갱신할 수 없습니다: {last_date} 이후 날짜를 사용하세요."
             )
 
+        session_regime = str((session or {}).get("regime") or account.get("session", {}).get("regime") or "unknown")
         if not same_day_rescan:
             for ticker, position in list(account["holdings"].items()):
                 if session and not fresh(ticker):
@@ -873,6 +1051,24 @@ def update_account(
                 prices = _validated_bar(daily_bars[ticker], ticker)
                 stop_price = float(position["stop_price"])
                 target_price = float(position["target_price"])
+                pos_meta = get_instrument_meta(ticker)
+                pos_leverage = int(position.get("leverage", pos_meta.leverage))
+                pos_is_inverse = pos_leverage < 0 or position.get("asset_type") == "inverse_etf"
+                pos_prof = get_risk_profile(pos_leverage)
+                pos_max_hold = int(position.get("max_hold_days") or pos_prof.max_hold_days)
+                held_trading_days = 0
+                if pos_is_inverse and position.get("buy_date") and position["buy_date"] != date_key:
+                    try:
+                        buy_dt = datetime.strptime(str(position["buy_date"]), "%Y%m%d").date()
+                        if daily_frames and ticker in daily_frames and not daily_frames[ticker].empty:
+                            idx_days = daily_frames[ticker].index.strftime("%Y%m%d")
+                            held_trading_days = int(sum(d > str(position["buy_date"]) and d <= date_key for d in idx_days))
+                            if session and (len(idx_days) == 0 or idx_days[-1] < date_key):
+                                held_trading_days += 1
+                        else:
+                            held_trading_days = max(0, len(pd.bdate_range(buy_dt, parsed_date)) - 1)
+                    except (ValueError, TypeError):
+                        held_trading_days = 0
                 closed_info: dict[str, Any] | None = None
                 if prices["low"] <= stop_price:
                     fill_price = (
@@ -886,7 +1082,31 @@ def update_account(
                         date_key,
                         fill_price,
                         "목표익절" if is_profit_stop else "손절",
-                        detail_reason="중장기 트레일링 수익확정" if is_profit_stop else None,
+                        detail_reason="중장기 트레일링 수익확정" if is_profit_stop else (
+                            f"인버스 {abs(pos_leverage)}배 손절" if pos_is_inverse else None
+                        ),
+                    )
+                elif pos_is_inverse and position.get("buy_date") != date_key and session_regime in {"breakout", "pullback"}:
+                    # Mandatory regime-reversal exit for inverse ETFs (never held into confirmed bull uptrend)
+                    closed_info = _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        prices["close"],
+                        "시그널 매도",
+                        detail_reason=f"상승장({session_regime}) 전환 인버스 강제 청산 ({abs(pos_leverage)}배)",
+                    )
+                elif pos_is_inverse and held_trading_days >= pos_max_hold:
+                    # Mandatory max-holding-period exit to cap daily-reset compounding decay
+                    closed_info = _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        prices["close"],
+                        "시그널 매도",
+                        detail_reason=f"인버스 최대 보유기간({pos_max_hold}거래일) 만기 청산 ({abs(pos_leverage)}배)",
                     )
                 elif session and position.get("review_after",0) > datetime.now(NY_TZ).timestamp():
                     position["current_price"] = round(prices["close"],4)
@@ -933,12 +1153,18 @@ def update_account(
                         learning_id=position.get("learning_id"),
                         tv_score=position.get("tv_score"),
                         tv_tags=position.get("tv_tags"),
+                        extra_input={
+                            "asset_type": position.get("asset_type", pos_meta.asset_type),
+                            "leverage": pos_leverage,
+                            "underlying_index": position.get("underlying_index", pos_meta.underlying_index),
+                        },
                     )
                     account.setdefault("ai_decisions", []).append(sell_rec)
                     lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="US")
                     if session and (not recheck_ok):
                         continue
-                    if exit_check.approved and enable_partial_tp and not position.get("tp1_taken") and float(position["shares"]) >= 2:
+                    allow_partial = enable_partial_tp and (pos_leverage > -2)
+                    if exit_check.approved and allow_partial and not position.get("tp1_taken") and float(position["shares"]) >= 2:
                         closed_info = _partial_close_position(
                             account, ticker, position, date_key, fill_price, prices["close"]
                         )
@@ -950,9 +1176,11 @@ def update_account(
                             date_key,
                             fill_price,
                             "목표익절",
-                            detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else None,
+                            detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else (
+                                f"인버스 {abs(pos_leverage)}배 목표익절(전량)" if pos_is_inverse else None
+                            ),
                         )
-                        lab.link_closed_trade("US", position.get("learning_id"), {"sell_date": date_key, "sell_price": fill_price, "exit_decision_id": sell_rec["decision_id"], "reason": "목표익절"})
+                        lab.link_closed_trade("US", position.get("learning_id"), {"sell_date": date_key, "sell_price": fill_price, "exit_decision_id": sell_rec["decision_id"], "reason": "목표익절", "asset_type": position.get("asset_type", pos_meta.asset_type), "leverage": pos_leverage, "underlying_index": position.get("underlying_index", pos_meta.underlying_index)})
                     else:
                         position["current_price"] = round(prices["close"], 4)
                 else:
@@ -1064,21 +1292,45 @@ def update_account(
                 ticker = str(candidate["ticker"]).upper()
                 if ticker in account["holdings"]:
                     continue
+                meta = get_instrument_meta(ticker)
+                prof = get_risk_profile(meta.leverage)
                 if session:
                     if not fresh(ticker):
-                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="stale_quote", reason="미국 장중 시세 미확인/지연")
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="stale_quote", reason="미국 장중 시세 미확인/지연", details={"asset_type": meta.asset_type, "leverage": meta.leverage, "underlying_index": meta.underlying_index})
                         continue
                     if ticker in book["reviewed"] and not lab_recheck(book, ticker, daily_bars[ticker]["close"]):
-                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(대기)", price=float(daily_bars[ticker]["close"]))
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(대기)", price=float(daily_bars[ticker]["close"]), details={"asset_type": meta.asset_type, "leverage": meta.leverage, "underlying_index": meta.underlying_index})
                         continue
                     if any(t.get("sell_date")==date_key and t["ticker"]==ticker for t in account["closed_trades"]):
                         continue
-                if earnings_checker is not None:
+                if earnings_checker is not None and meta.asset_type == "stock":
                     near_earn, earn_msg = earnings_checker(ticker, parsed_date)
                     if near_earn:
-                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="earnings_avoid", reason=earn_msg)
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="earnings_avoid", reason=earn_msg, details={"asset_type": meta.asset_type, "leverage": meta.leverage})
                         LOGGER.info("미국주식 %s %s — 진입 보류", ticker, earn_msg)
                         continue
+                exp_ok, exp_reason = check_inverse_exposure_limits(account["holdings"], ticker)
+                if not exp_ok:
+                    lab.record_candidate_event(
+                        market="US",
+                        day=date_key,
+                        ticker=ticker,
+                        name=str(candidate.get("name", ticker)),
+                        stage="pre_astra",
+                        status="exposure_limit",
+                        reason=exp_reason,
+                        price=float(candidate.get("current_price") or 0) or None,
+                        stop=float(candidate.get("stop_price") or 0) or None,
+                        target=float(candidate.get("target_price") or 0) or None,
+                        details={
+                            "asset_type": meta.asset_type,
+                            "leverage": meta.leverage,
+                            "underlying_index": meta.underlying_index,
+                            "regime": session_regime,
+                        },
+                    )
+                    LOGGER.info("미국주식 %s %s — 진입 보류", ticker, exp_reason)
+                    continue
                 close_price = float(candidate["current_price"])
                 stop_price = float(candidate["stop_price"])
                 target_price = float(candidate["target_price"])
@@ -1092,15 +1344,33 @@ def update_account(
                 slots_left = MAX_HOLDINGS - len(account["holdings"])
                 allocation = min(
                     float(account["cash"]) / slots_left,
-                    INITIAL_CAPITAL * 0.2,
+                    INITIAL_CAPITAL * prof.max_weight_nav,
                 )
                 group = lab.group_for("US",ticker,candidate)
-                state_name = account.get("session",{}).get("regime","unknown")
+                state_name = account.get("session",{}).get("regime", session_regime)
                 if session:
                     allocation = lab.allowance(account,"US",date_key,ticker,close_price,stop_price,
-                                               allocation,state_name,group)
+                                               allocation,state_name,group,leverage=meta.leverage)
                     allocation *= float(candidate.get("_risk_scale",1))
                     if allocation<=0:
+                        lab.record_candidate_event(
+                            market="US",
+                            day=date_key,
+                            ticker=ticker,
+                            name=str(candidate.get("name", ticker)),
+                            stage="pre_astra",
+                            status="risk_cap",
+                            reason=f"비중·위험한도 또는 국면 제한(배율 {meta.leverage}x · {state_name})",
+                            price=close_price,
+                            stop=stop_price,
+                            target=target_price,
+                            details={
+                                "asset_type": meta.asset_type,
+                                "leverage": meta.leverage,
+                                "underlying_index": meta.underlying_index,
+                                "regime": state_name,
+                            },
+                        )
                         continue
                 quantity = math.floor(
                     allocation / (close_price * (1.0 + BUY_FEE_RATE))
@@ -1114,6 +1384,14 @@ def update_account(
                 name = str(candidate.get("name", ticker))
                 tv_score = candidate.get("tv_score")
                 tv_tags = str(candidate.get("tv_tags", "") or "").strip()
+                product_prefix = ""
+                if meta.asset_type == "inverse_etf":
+                    product_prefix = (
+                        f"상품=인버스ETF({abs(meta.leverage)}배·기초지수={meta.underlying_index}·"
+                        f"최대보유={prof.max_hold_days}거래일·일간재설정 끌림 주의·뉴스단독진입금지) · "
+                    )
+                elif meta.asset_type == "etf":
+                    product_prefix = f"상품=ETF(1배·기초지수={meta.underlying_index}) · "
                 ai_kwargs: dict[str, Any] = {
                     "market": "US",
                     "action": "BUY",
@@ -1123,7 +1401,7 @@ def update_account(
                     "stop_price": stop_price,
                     "target_price": target_price,
                     "tv_score": int(tv_score) if tv_score is not None and pd.notna(tv_score) else None,
-                    "extra_context": tv_tags,
+                    "extra_context": product_prefix + tv_tags,
                     "deep_analysis": True,
                     "caller_source": "US_PAPER_BOT",
                 }
@@ -1132,7 +1410,7 @@ def update_account(
                     ai_kwargs["feedback"] = outcome_context("US",account)
                 if session:
                     ai_kwargs["regime"] = state_name
-                    ai_kwargs["extra_context"] = f"시장={lab.STYLES[state_name]} · " + ai_kwargs["extra_context"]
+                    ai_kwargs["extra_context"] = f"시장={lab.STYLES.get(state_name, state_name)} · " + ai_kwargs["extra_context"]
                 decision_price = close_price
                 ai_check = (ai_evaluator or evaluate_trade_candidate_sync)(**ai_kwargs)
                 if session:
@@ -1149,7 +1427,7 @@ def update_account(
                         latest = _session_bar(ticker)
                         if latest:
                             daily_bars[ticker] = latest
-                        px,cap = lab.quote_fill("US",latest,"BUY",allocation)
+                        px,cap = lab.quote_fill("US",latest,"BUY",allocation,slippage_override=prof.est_slippage)
                         revised = reprice_buy(px,close_price,stop_price,target_price,cap,BUY_FEE_RATE,0)
                         if revised and fresh(ticker) and latest["timestamp"] >= original["timestamp"]:
                             close_price,quantity,gross_cost,buy_fee = revised
@@ -1180,6 +1458,16 @@ def update_account(
                     tv_score=cand_tv_score,
                     tv_tags=tv_tags,
                     ml_win_prob=cand_ml_prob,
+                    extra_input={
+                        "asset_type": meta.asset_type,
+                        "leverage": meta.leverage,
+                        "underlying_index": meta.underlying_index,
+                        "risk_group": group,
+                        "max_hold_days": prof.max_hold_days,
+                        "est_slippage": prof.est_slippage,
+                        "market_regime": state_name,
+                        "avg20_dollar_vol": float(candidate["avg20_dollar_vol"]) if candidate.get("avg20_dollar_vol") is not None and pd.notna(candidate.get("avg20_dollar_vol")) else None,
+                    },
                 )
                 account.setdefault("ai_decisions", []).append(buy_rec)
                 lab.annotate(account, date_key, state_name, decision_price, market="US")
@@ -1199,6 +1487,10 @@ def update_account(
                 holding_record: dict[str, Any] = {
                     "ticker": ticker,
                     "name": name,
+                    "asset_type": meta.asset_type,
+                    "leverage": meta.leverage,
+                    "underlying_index": meta.underlying_index,
+                    "max_hold_days": prof.max_hold_days,
                     "buy_date": date_key,
                     "buy_price": round(close_price, 4),
                     "entry_price": round(decision_price, 4),
@@ -1229,9 +1521,19 @@ def update_account(
                     holding_record["local_quant"] = buy_rec.get("local_quant")
                     holding_record["learning_id"] = learn_id
                 if session:
-                    holding_record.update(risk_group=group,regime=state_name,paper_slip=lab.COST["US"][2])
+                    holding_record.update(risk_group=group,regime=state_name,paper_slip=prof.est_slippage)
                 account["holdings"][ticker] = holding_record
-                lab.link_fill("US", buy_rec["decision_id"], learn_id, {"fill_status": "filled", "trade_date": date_key, "fill_price": round(close_price, 4), "quantity": quantity, "buy_fee": round(buy_fee, 4)})
+                lab.link_fill("US", buy_rec["decision_id"], learn_id, {
+                    "fill_status": "filled",
+                    "trade_date": date_key,
+                    "fill_price": round(close_price, 4),
+                    "quantity": quantity,
+                    "buy_fee": round(buy_fee, 4),
+                    "asset_type": meta.asset_type,
+                    "leverage": meta.leverage,
+                    "underlying_index": meta.underlying_index,
+                    "est_slippage": prof.est_slippage,
+                })
                 reason_parts = ["스캔 통과 진입"]
                 if tv_score is not None and pd.notna(tv_score) and tv_tags:
                     reason_parts.append(f"TV {int(tv_score)}점 ({tv_tags})")
@@ -1404,12 +1706,14 @@ def run_daily_update(
         return account
 
     universe = provider.get_universe()
+    current_regime, spy_meta = classify_us_market_regime(spy_history)
     from io import StringIO
     cache_path = Path(data_path).with_name("us_swing_signals.json")
     cache = None
+    payload: dict[str, Any] = {}
     model = Path(__file__).resolve().parent/"data"/"quant_models"/"model_US.joblib"
     cache_key = [trade_date,signal_day.isoformat(),strategy_mode,[t["ticker"] for t in universe],
-                 "kiwoom-daily-v4", model.stat().st_mtime_ns if model.exists() else 0]
+                 "kiwoom-daily-v5-expanded", current_regime, model.stat().st_mtime_ns if model.exists() else 0]
     if intraday and cache_path.exists():
         try:
             payload = json.loads(cache_path.read_text("utf-8"))
@@ -1467,10 +1771,65 @@ def run_daily_update(
             frames[ticker] = held_frame
             bars[ticker] = held_frame.iloc[-1].to_dict()
 
-    if cache and len(cache)==len(frames) and payload.get("bull")==bool(spy_is_bullish):
+    drop_stats: dict[str, list[dict[str, Any]]] = {}
+    if cache and len(cache)==len(frames) and payload.get("bull")==bool(spy_is_bullish) and payload.get("regime")==current_regime:
         candidates = pd.DataFrame(payload["candidates"])
+        drop_summary = dict(payload.get("drop_summary") or {})
     else:
-        candidates = scan_candidates(universe,frames,spy_is_bullish,strategy_mode=strategy_mode,spy_frame=spy_history)
+        candidates = scan_candidates(
+            universe,
+            frames,
+            spy_is_bullish,
+            strategy_mode=strategy_mode,
+            spy_frame=spy_history,
+            regime=current_regime,
+            spy_meta=spy_meta,
+            drop_stats=drop_stats,
+        )
+        drop_summary = {
+            "low_liquidity": [d["ticker"] for d in drop_stats.get("low_liquidity", [])],
+            "regime_block_count": len(drop_stats.get("regime_block", [])),
+            "tech_miss_count": len(drop_stats.get("tech_miss", [])),
+            "missing_data_count": len(drop_stats.get("missing_data", [])),
+        }
+        if prepare or intraday:
+            # Record low-liquidity exclusions & inverse ETF regime/tech drops for experience tracking (idempotent per day)
+            for item in drop_stats.get("low_liquidity", []):
+                lab.record_candidate_event(
+                    market="US",
+                    day=trade_date,
+                    ticker=item["ticker"],
+                    name=item.get("name", item["ticker"]),
+                    stage="liquidity_gate",
+                    status="low_liquidity",
+                    reason=item.get("reason", "저유동성 제외"),
+                    price=item.get("close"),
+                    details={
+                        "asset_type": item.get("asset_type"),
+                        "leverage": item.get("leverage"),
+                        "underlying_index": item.get("underlying_index"),
+                        "avg20_dollar_vol": item.get("avg20_dollar_vol"),
+                        "avg20_vol": item.get("avg20_vol"),
+                    },
+                )
+            for code in ("regime_block", "tech_miss"):
+                for item in drop_stats.get(code, []):
+                    if item.get("asset_type") == "inverse_etf":
+                        lab.record_candidate_event(
+                            market="US",
+                            day=trade_date,
+                            ticker=item["ticker"],
+                            name=item.get("name", item["ticker"]),
+                            stage="daily_scan",
+                            status=code,
+                            reason=item.get("reason", code),
+                            details={
+                                "asset_type": item.get("asset_type"),
+                                "leverage": item.get("leverage"),
+                                "underlying_index": item.get("underlying_index"),
+                                "regime": current_regime,
+                            },
+                        )
         if (prepare or intraday) and frames:
             research = {}
             if prepare:
@@ -1483,23 +1842,34 @@ def run_daily_update(
                         research[t] = json.loads(json.dumps(features, default=lambda v:v.item(),allow_nan=False))
                     except (ValueError,TypeError,KeyError,AttributeError,RuntimeError) as exc:
                         LOGGER.warning("Precompute skipped %s (%s)", t,type(exc).__name__)
-            _save_account(dict(key=cache_key, bull=bool(spy_is_bullish),research=research,
+            _save_account(dict(key=cache_key, bull=bool(spy_is_bullish), regime=current_regime,
+                               drop_summary=drop_summary, research=research,
                                frames={k:v.to_json(orient="split",date_format="iso") for k,v in frames.items()},
                                candidates=json.loads(candidates.to_json(orient="records"))),cache_path)
     if prepare:
-        LOGGER.info("Pre-market data prepared: day=%s bars=%s eligible=%s",signal_day,len(frames),len(candidates))
+        LOGGER.info("Pre-market data prepared: day=%s regime=%s bars=%s/%s eligible=%s low_liq=%s",
+                    signal_day, current_regime, len(frames), len(universe), len(candidates), len(drop_summary.get("low_liquidity", [])))
         return account
 
     if intraday:
-        session["regime"] = lab.regime(spy_history)
+        session["regime"] = current_regime
+        session["drop_summary"] = drop_summary
         candidates = lab.rank(candidates,frames,session["regime"])
         from session_watch import intraday_frame,can_review
         # Only use already observed volume. A partially formed day cannot replace confirmed history.
         fixed = len(candidates)
         received = {}
+        screen_tickers = select_intraday_screen_tickers(
+            frames,
+            account["holdings"],
+            candidates,
+            session["regime"],
+            spy_meta,
+            limit=US_INTRADAY_SCREEN_LIMIT,
+        )
         if api is None:
             from kiwoom_market import market
-            for ticker in frames:
+            for ticker in screen_tickers:
                 try:
                     now = datetime.now(NY_TZ)
                     if now.date()!=trade_day or not regular("US",now):
@@ -1508,7 +1878,15 @@ def run_daily_update(
                     received[ticker] = intraday_frame(frames[ticker],tick,trade_day)
                 except Exception as exc:
                     LOGGER.warning("US screening quote %s %s",ticker,type(exc).__name__)
-            live_set = scan_candidates(universe,received,spy_is_bullish,strategy_mode=strategy_mode,spy_frame=spy_history)
+            live_set = scan_candidates(
+                universe,
+                received,
+                spy_is_bullish,
+                strategy_mode=strategy_mode,
+                spy_frame=spy_history,
+                regime=session["regime"],
+                spy_meta=spy_meta,
+            )
             if not live_set.empty:
                 candidates = pd.concat([candidates,live_set],ignore_index=True).drop_duplicates("ticker")
                 candidates = lab.rank(candidates,frames,session["regime"])
@@ -1520,34 +1898,43 @@ def run_daily_update(
                        checks_today[t]["count"]<2 and time.time()-checks_today[t]["at"]>=5400}
             seen -= pending
             candidates = pd.concat([candidates[~candidates["ticker"].isin(pending)],candidates[candidates["ticker"].isin(pending)]])
-        session.update(total=len(universe),stream_bars=len(received),daily_pass=fixed,technical=len(candidates))
+        session.update(total=len(universe),screen_budget=len(screen_tickers),stream_bars=len(received),daily_pass=fixed,technical=len(candidates))
         if not candidates.empty:
             candidates = candidates[~candidates["ticker"].isin(seen | set(account["holdings"]))].copy()
         if not candidates.empty and strategy_mode=="swing_daily":
             # Evaluate earnings filter sequentially/bounded with strict per-ticker finite timeout
-            # so a stalled Yahoo Finance socket can never block us-session.lock or holdings stop-losses.
+            # (skip ETFs & inverse ETFs which do not have corporate earnings dates).
             checks = [
                 is_within_earnings_window(t, trade_day, timeout=US_EARNINGS_TIMEOUT_SECONDS)
+                if get_instrument_meta(t).asset_type == "stock" else (False, "")
                 for t in candidates["ticker"]
             ]
             candidates = candidates.loc[[not c[0] for c in checks]].head(5).copy()
         symbols = list(account["holdings"]) + (list(candidates["ticker"]) if not candidates.empty else [])
         with ThreadPoolExecutor(max_workers=5) as pool:
             bars = {t:b for t,b in zip(symbols,pool.map(_session_bar,symbols)) if b}
+        inv_cand_count = int(sum(is_inverse_etf(t) for t in candidates["ticker"])) if not candidates.empty else 0
         session.update(last_scan=time.time(),quotes_at=time.time(), signal_day=signal_day.isoformat(), frames=len(frames),
-                       candidates=len(candidates), quotes=len(bars), limited=False)
+                       candidates=len(candidates), inverse_candidates=inv_cand_count, quotes=len(bars), limited=False)
         if not candidates.empty:
             candidates = candidates[candidates["ticker"].isin(bars)].copy()
             candidates["current_price"] = candidates["ticker"].map(lambda t:bars[t]["close"])
             candidates = candidates.loc[[t not in checks_today or can_review(checks_today[t],bars[t]["close"],time.time())
                                          for t in candidates["ticker"]]]
         session["quotes_seen"] = quote_marks(account["holdings"],bars)
-        session["scan_note"] = (f"기준 일봉 {len(frames)}/{len(universe)} · 키움 장중 가격·거래량 {len(received)}개 · "
-            f"기술 조건 통과 {session['technical']}개 · 실적·보유·재심사 필터 후 시세 확인 {len(candidates)}개")
+        low_liq_n = len(drop_summary.get("low_liquidity", []))
+        session["scan_note"] = (
+            f"국면 {lab.STYLES.get(session['regime'], session['regime'])} · 기준 일봉 {len(frames)}/{len(universe)} "
+            f"(저유동 제외 {low_liq_n}개) · 키움 장중 스크리닝 {len(received)}/{len(screen_tickers)}개 · "
+            f"기술 조건 통과 {session['technical']}개(인버스 {inv_cand_count}개) · 시세 확인 후보 {len(candidates)}개"
+        )
         if not received:
             session["scan_note"] += " · 장중 시세 미확인"
         elif not session["technical"]:
-            session["scan_note"] += " · 추세·눌림·반등·거래량 조건 동시 충족 없음" if spy_is_bullish else " · SPY 약세"
+            session["scan_note"] += (
+                " · 상승장 조건 동시 충족 없음" if session["regime"] in {"breakout", "pullback"}
+                else f" · {session['regime']} 국면 인버스·방어 조건 동시 충족 없음"
+            )
         if api is None and not candidates.empty:
             candidates=candidates[candidates["ticker"].isin(received)].copy()
         LOGGER.info("US session %s",session)
