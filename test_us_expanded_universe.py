@@ -17,14 +17,18 @@ import swing_review as review
 import us_paper_trader as us
 from us_universe import (
     INVERSE_ETF_TICKERS,
+    LEVERAGED_BULL_ETF_TICKERS,
     LEVERAGE_RISK_PROFILES,
     LONG_ETF_TICKERS,
     MAX_INVERSE_TOTAL_HOLDINGS,
+    SINGLE_STOCK_ETF_TICKERS,
+    SINGLE_STOCK_RISK_PROFILES,
     US_EXPANDED_UNIVERSE,
     US_INSTRUMENTS,
     US_INTRADAY_SCREEN_LIMIT,
     check_instrument_tradability,
     check_inverse_exposure_limits,
+    check_position_exposure_limits,
     classify_us_market_regime,
     get_instrument_meta,
     get_risk_profile,
@@ -169,7 +173,35 @@ def test_expanded_universe_catalog_integrity_and_metadata():
         assert meta.underlying_index == expected_idx
         assert meta.risk_group.startswith("INV_")
     assert len(LONG_ETF_TICKERS) == 19
-    assert len(INVERSE_ETF_TICKERS) == 15
+    assert len(LEVERAGED_BULL_ETF_TICKERS) == 13
+    assert len(INVERSE_ETF_TICKERS) == 17
+    assert len(US_EXPANDED_UNIVERSE) == 166
+    # Verify APPS + all newly requested leveraged/inverse ETFs (and zero fabricated 3x MSTR tickers)
+    assert get_instrument_meta("APPS").asset_type == "stock"
+    for sym, lev, idx, ss, base in (
+        ("NVDU", 2, "STOCK_NVDA", True, "NVDA"),
+        ("AAPU", 2, "STOCK_AAPL", True, "AAPL"),
+        ("MSFU", 2, "STOCK_MSFT", True, "MSFT"),
+        ("AMZU", 2, "STOCK_AMZN", True, "AMZN"),
+        ("GGLL", 2, "STOCK_GOOGL", True, "GOOGL"),
+        ("METU", 2, "STOCK_META", True, "META"),
+        ("TSLL", 2, "STOCK_TSLA", True, "TSLA"),
+        ("QLD", 2, "NDX100", False, ""),
+        ("TQQQ", 3, "NDX100", False, ""),
+        ("USD", 2, "SEMI", False, ""),
+        ("SOXL", 3, "SEMI", False, ""),
+        ("SSG", -2, "SEMI", False, ""),
+        ("MSTU", 2, "STOCK_MSTR", True, "MSTR"),
+        ("MSTX", 2, "STOCK_MSTR", True, "MSTR"),
+        ("MSTZ", -2, "STOCK_MSTR", True, "MSTR"),
+    ):
+        meta = get_instrument_meta(sym)
+        assert meta.leverage == lev
+        assert meta.underlying_index == idx
+        assert meta.single_stock is ss
+        assert meta.underlying_symbol == base
+    # Confirm no synthetic 3x MSTR tickers exist in catalog
+    assert not any(i.underlying_symbol == "MSTR" and abs(i.leverage) == 3 for i in US_INSTRUMENTS)
 
 
 def test_liquidity_and_tradability_gate_excludes_thin_or_halted_products():
@@ -526,4 +558,165 @@ def test_kiwoom_bar_frame_accepts_minor_us_moc_close_and_rejects_corrupt_bars():
     ]
     with pytest.raises(QuoteError):
         bar_frame(corrupt, "acc_trde_qty")
+
+
+def test_positive_leverage_and_single_stock_risk_profiles_never_fallback_to_1x():
+    p_1x = get_risk_profile(1)
+    p_2x_idx = get_risk_profile("QLD")
+    p_3x_idx = get_risk_profile("TQQQ")
+    p_2x_ss = get_risk_profile("NVDU")
+    p_m2x_idx = get_risk_profile("SSG")
+    p_m2x_ss = get_risk_profile("MSTZ")
+
+    # +2 / +3 must NEVER get 1x equity sizing (20% NAV / 60d hold)!
+    assert p_2x_idx.max_weight_nav == 0.10 < p_1x.max_weight_nav
+    assert p_3x_idx.max_weight_nav == 0.06 < p_2x_idx.max_weight_nav
+    assert p_2x_idx.max_hold_days == 5 and p_3x_idx.max_hold_days == 3
+
+    # Single-stock leveraged/inverse must be strictly tighter than index counterparts
+    assert p_2x_ss.single_stock is True
+    assert p_2x_ss.max_weight_nav < p_2x_idx.max_weight_nav
+    assert p_2x_ss.max_hold_days < p_2x_idx.max_hold_days
+    assert p_2x_ss.est_slippage > p_2x_idx.est_slippage
+    assert p_m2x_ss.single_stock is True
+    assert p_m2x_ss.max_weight_nav < p_m2x_idx.max_weight_nav
+    assert p_m2x_ss.max_hold_days < p_m2x_idx.max_hold_days
+
+    # Direct integer lookups +2 / +3 also resolve to leveraged profiles (not 1x)
+    assert get_risk_profile(2).max_weight_nav == 0.10
+    assert get_risk_profile(3).max_weight_nav == 0.06
+    assert get_risk_profile(2, single_stock=True).max_weight_nav == 0.05
+
+
+def test_leveraged_bull_regime_gating_and_overlap_conflict_controls(tmp_path, monkeypatch):
+    monkeypatch.setattr(us, "evaluate_gpt_exit_candidate_sync", _mock_approve)
+
+    # 1. Regime gating: +2/+3 bull ETFs allowed ONLY in breakout/pullback; blocked in range/weak/crash
+    for sym in ("QLD", "TQQQ", "USD", "SOXL", "NVDU", "TSLL", "MSTU"):
+        assert is_allowed_in_regime(sym, "breakout")[0] is True
+        assert is_allowed_in_regime(sym, "pullback")[0] is True
+        assert is_allowed_in_regime(sym, "range")[0] is False
+        assert is_allowed_in_regime(sym, "weak")[0] is False
+        assert is_allowed_in_regime(sym, "crash")[0] is False
+
+    # Inverse SSG & MSTZ follow bear-only rules
+    for sym in ("SSG", "MSTZ"):
+        assert is_allowed_in_regime(sym, "breakout")[0] is False
+        assert is_allowed_in_regime(sym, "range")[0] is False
+        assert is_allowed_in_regime(sym, "weak")[0] is True
+        assert is_allowed_in_regime(sym, "crash")[0] is True
+
+    # 2. Overlap & opposing conflict checks (base stock <-> single-stock ETF & index ETF <-> leveraged/inverse)
+    assert check_position_exposure_limits({"NVDA": {}}, "NVDU")[0] is False
+    assert check_position_exposure_limits({"NVDU": {}}, "NVDA")[0] is False
+    assert check_position_exposure_limits({"GOOG": {}}, "GGLL")[0] is False
+    assert check_position_exposure_limits({"MSTR": {}}, "MSTU")[0] is False
+    assert check_position_exposure_limits({"MSTR": {}}, "MSTZ")[0] is False
+    assert check_position_exposure_limits({"MSTU": {}}, "MSTX")[0] is False
+    assert check_position_exposure_limits({"MSTU": {}}, "MSTZ")[0] is False
+    assert check_position_exposure_limits({"QQQ": {}}, "TQQQ")[0] is False
+    assert check_position_exposure_limits({"QLD": {}}, "TQQQ")[0] is False
+    assert check_position_exposure_limits({"TQQQ": {}}, "SQQQ")[0] is False
+    assert check_position_exposure_limits({"SMH": {}}, "SOXL")[0] is False
+    assert check_position_exposure_limits({"SOXL": {}}, "SSG")[0] is False
+    # Max 1 single-stock leveraged ETF at a time
+    assert check_position_exposure_limits({"NVDU": {}}, "TSLL")[0] is False
+    # Unrelated base stock + index ETF is allowed
+    assert check_position_exposure_limits({"AAPL": {}}, "SOXL")[0] is True
+
+    # 3. swing_lab.allowance scales +2/+3 & single-stock ETFs cleanly and blocks range/weak/crash
+    acc = us.new_account()
+    a_qld = lab.allowance(acc, "US", "20261231", "QLD", 70.0, 66.0, 2000.0, "breakout", "LEV_NDX100", leverage=2)
+    a_tqqq = lab.allowance(acc, "US", "20261231", "TQQQ", 50.0, 46.5, 2000.0, "breakout", "LEV_NDX100", leverage=3)
+    a_nvdu = lab.allowance(acc, "US", "20261231", "NVDU", 42.0, 39.2, 2000.0, "breakout", "SINGLE_NVDA", leverage=2, single_stock=True)
+    assert 0 < a_nvdu < a_tqqq < a_qld
+    assert a_qld <= 10_000.0 * 0.10 + 1e-6
+    assert a_tqqq <= 10_000.0 * 0.06 + 1e-6
+    assert a_nvdu <= 10_000.0 * 0.05 + 1e-6
+    assert lab.allowance(acc, "US", "20261231", "TQQQ", 50.0, 46.5, 2000.0, "range", "LEV_NDX100", leverage=3) == 0
+    assert lab.allowance(acc, "US", "20261231", "NVDU", 42.0, 39.2, 2000.0, "weak", "SINGLE_NVDA", leverage=2, single_stock=True) == 0
+
+    # 4. End-to-end update_account: earnings check uses base NVDA for NVDU; full exit on TP; forced bear & max-hold exit
+    path = tmp_path / "us_lev_bull.json"
+    cands = pd.DataFrame(
+        [
+            {"ticker": "NVDU", "name": "NVDU", "current_price": 40.0, "stop_price": 37.5, "target_price": 45.0, "dollar_volume": 3e9},
+            {"ticker": "TQQQ", "name": "TQQQ", "current_price": 50.0, "stop_price": 46.5, "target_price": 56.0, "dollar_volume": 5e9},
+            {"ticker": "QLD", "name": "QLD", "current_price": 70.0, "stop_price": 66.0, "target_price": 77.0, "dollar_volume": 2e9},
+        ]
+    )
+    checked_earnings: list[str] = []
+
+    def earn_checker(sym, dt):
+        checked_earnings.append(sym)
+        return (True, "실적발표 임박") if sym == "NVDA" else (False, "")
+
+    a1 = us.update_account(
+        "20261215", cands, {}, data_path=path, ai_evaluator=_mock_approve,
+        enable_partial_tp=True, earnings_checker=earn_checker,
+    )
+    # NVDU blocked because base NVDA has earnings! TQQQ entered (<= 6% = $600); QLD blocked by NDX100 overlap with TQQQ!
+    assert "NVDA" in checked_earnings
+    assert "NVDU" not in a1["holdings"]
+    assert set(a1["holdings"].keys()) == {"TQQQ"}
+    assert a1["holdings"]["TQQQ"]["shares"] * 50.0 <= 600.0
+    assert a1["holdings"]["TQQQ"]["leverage"] == 3
+
+    # Bear transition forces immediate leveraged bull exit!
+    a1["session"] = {"regime": "weak"}
+    us._save_account(a1, path)
+    a2 = us.update_account(
+        "20261216", pd.DataFrame(),
+        {"TQQQ": {"open": 49.0, "high": 49.5, "low": 48.0, "close": 48.5}},
+        data_path=path, ai_evaluator=_mock_approve,
+    )
+    assert "TQQQ" not in a2["holdings"]
+    assert "약세" in str(a2["closed_trades"][-1].get("detail_reason", ""))
+
+
+def test_leveraged_bull_find_candidate_and_max_hold_exit(tmp_path):
+    spy_bull = _make_spy_regime_frame("breakout")
+    # 1. Overheated 15-day straight rally (RSI > 76) is rejected by anti-chase guard
+    overheated = _make_inverse_uptrend_frame(base_price=50.0, volume=10_000_000.0, surge_volume_mult=1.5)
+    drop_hot: dict = {}
+    assert us.find_candidate("TQQQ", "TQQQ", overheated, True, spy_frame=spy_bull, drop_reason_out=drop_hot) is None
+    assert drop_hot["code"] == "tech_miss" and "과열방지" in drop_hot["reason"]
+
+    # 2. Healthy uptrend with small breather (RSI ~ 62) passes with +3x risk brackets
+    tqqq_up = overheated.copy()
+    tqqq_up.iloc[-4, tqqq_up.columns.get_loc("close")] *= 0.97
+    tqqq_up.iloc[-3, tqqq_up.columns.get_loc("close")] *= 0.96
+    tqqq_up.iloc[-2, tqqq_up.columns.get_loc("close")] *= 0.985
+    cand = us.find_candidate("TQQQ", "나스닥100 3배(TQQQ)", tqqq_up, True, spy_frame=spy_bull)
+    assert cand is not None
+    assert cand["asset_type"] == "leveraged_etf"
+    assert cand["leverage"] == 3
+    assert cand["max_hold_days"] == 3
+    assert (1.0 - cand["stop_price"] / cand["current_price"]) <= LEVERAGE_RISK_PROFILES[3].max_stop_pct + 1e-4
+
+    # 3. Single-stock NVDU gets tighter max_hold_days=3 and stop_cap <= 7.5%
+    nvdu_up = _make_inverse_uptrend_frame(base_price=42.0, volume=2_000_000.0, surge_volume_mult=1.5)
+    nvdu_up.iloc[-4, nvdu_up.columns.get_loc("close")] *= 0.97
+    nvdu_up.iloc[-3, nvdu_up.columns.get_loc("close")] *= 0.96
+    nvdu_up.iloc[-2, nvdu_up.columns.get_loc("close")] *= 0.985
+    cand_ss = us.find_candidate("NVDU", "엔비디아 2배(NVDU)", nvdu_up, True, spy_frame=spy_bull)
+    assert cand_ss is not None
+    assert cand_ss["single_stock"] is True
+    assert cand_ss["underlying_symbol"] == "NVDA"
+    assert cand_ss["max_hold_days"] == 3
+    assert (1.0 - cand_ss["stop_price"] / cand_ss["current_price"]) <= SINGLE_STOCK_RISK_PROFILES[2].max_stop_pct + 1e-4
+
+    # 4. Verify max holding period forced exit (20261215 -> 20261218 = 3 trading days -> NVDU force-exits!)
+    path = tmp_path / "us_nvdu_maxhold.json"
+    a1 = us.update_account("20261215", pd.DataFrame([cand_ss]), {}, data_path=path, ai_evaluator=_mock_approve)
+    assert "NVDU" in a1["holdings"]
+    assert a1["holdings"]["NVDU"]["shares"] * a1["holdings"]["NVDU"]["buy_price"] <= 500.0  # <= 5% NAV!
+    a2 = us.update_account(
+        "20261218", pd.DataFrame(),
+        {"NVDU": {"open": 43.0, "high": 43.5, "low": 42.5, "close": 43.2}},
+        data_path=path, ai_evaluator=_mock_approve,
+    )
+    assert "NVDU" not in a2["holdings"]
+    assert "만기 청산" in str(a2["closed_trades"][-1].get("detail_reason", ""))
+
 

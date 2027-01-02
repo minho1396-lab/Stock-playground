@@ -1,14 +1,14 @@
-"""Expanded US universe catalog, liquidity/tradability verification, regime routing, and inverse ETF risk controls.
+"""Expanded US universe catalog, liquidity/tradability verification, regime routing, and leverage/inverse risk controls.
 
-Combines (deduplicated):
-  1. Legacy 30 US leader equities
-  2. Latest Nasdaq-100 constituents (103 verified symbols)
-  3. Major US index & sector/defensive ETFs (19 liquid ETFs)
-  4. 1x / 2x / 3x Inverse ETFs across S&P 500, Nasdaq-100, Dow 30, Russell 2000, and Semiconductors (15 ETFs)
+Combines (deduplicated, 166 verified Kiwoom US-listed instruments):
+  1. Legacy 30 US leader equities + APPS (Digital Turbine)
+  2. Latest Nasdaq-100 constituents (103 verified symbols) -> 117 unique equities
+  3. Major US index & sector/defensive 1x ETFs (19 liquid ETFs)
+  4. Leveraged Bull (+2x / +3x) Index, Sector & Single-Stock ETFs (13 ETFs: QLD, TQQQ, USD, SOXL, NVDU..TSLL, MSTU, MSTX)
+  5. Inverse (-1x / -2x / -3x) Index, Sector & Single-Stock ETFs (17 ETFs: SH..SOXS, SSG, MSTZ)
 
-All symbols are tagged with `asset_type`, `leverage`, `underlying_index`, and `risk_group`
-so regime filtering, leverage-scaled position sizing, single-index exposure caps, daily-reset
-decay guards, and SQLite decision/outcome attribution stay consistent across the pipeline.
+Note on MSTR 3x: Verified via SEC/US exchanges & Kiwoom US master list (usa10099) that no SEC-registered
+US-listed 3x MSTR bull/bear ETF exists (3x MSTR ETPs trade only on European exchanges). No synthetic ticker is invented.
 """
 
 from __future__ import annotations
@@ -20,14 +20,18 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-# Liquidity & tradability verification thresholds (excludes halted / thinly traded products like DXD, TWM)
+# Liquidity & tradability verification thresholds (auto-excludes halted / thinly traded / sub-$3 products)
 MIN_AVG20_DOLLAR_VOLUME_USD = 15_000_000.0
 MIN_AVG20_SHARE_VOLUME = 250_000.0
 MIN_VALID_PRICE_USD = 3.0
+
+# Portfolio concentration & exposure limits
 MAX_INVERSE_TOTAL_HOLDINGS = 2
 MAX_INVERSE_PER_INDEX = 1
+MAX_LEVERAGED_BULL_TOTAL_HOLDINGS = 2
+MAX_SINGLE_STOCK_LEVERAGED_HOLDINGS = 1
 
-# Intraday Kiwoom screening budget cap per 1-minute cron cycle (keeps 148-symbol universe well under timeout 180s)
+# Intraday Kiwoom screening budget cap per 1-minute cron cycle (keeps 166-symbol universe well under timeout 180s)
 US_INTRADAY_SCREEN_LIMIT = 36
 
 
@@ -35,28 +39,32 @@ US_INTRADAY_SCREEN_LIMIT = 36
 class USInstrument:
     ticker: str
     name: str
-    asset_type: str  # "stock" | "etf" | "inverse_etf"
-    leverage: int  # 1, -1, -2, -3
-    underlying_index: str  # "EQUITY", "SP500", "NDX100", "DOW30", "RUSSELL2000", "SEMI", "SECTOR_*", "BOND", "GOLD"
+    asset_type: str  # "stock" | "etf" | "leveraged_etf" | "inverse_etf"
+    leverage: int  # 1, 2, 3, -1, -2, -3
+    underlying_index: str  # "EQUITY", "SP500", "NDX100", "DOW30", "RUSSELL2000", "SEMI", "STOCK_NVDA", ...
     risk_group: str
     defensive: bool = False  # Non-equity defensive hedge ETF (e.g., TLT, GLD, XLP, XLU)
+    single_stock: bool = False  # True for concentrated single-stock leveraged/inverse ETFs (NVDU, TSLL, MSTU, MSTZ, ...)
+    underlying_symbol: str = ""  # Canonical base stock symbol for single-stock ETFs (e.g., "NVDA", "MSTR")
 
 
 @dataclass(frozen=True)
 class LeverageRiskProfile:
     leverage: int
-    max_weight_nav: float        # Max single-position weight of portfolio NAV
+    max_weight_nav: float          # Max single-position weight of portfolio NAV
     max_risk_per_trade_nav: float  # Max stop-loss risk as fraction of NAV
-    stop_atr_mult: float         # Initial stop distance in ATR multiples
-    max_stop_pct: float          # Hard stop-loss cap (%)
-    target_atr_mult: float       # Target distance in ATR multiples
-    min_rr: float                # Minimum required planned R:R
-    max_hold_days: int           # Maximum trading days before mandatory exit/rotation
-    est_slippage: float          # Estimated one-way execution slippage
-    annual_expense_ratio: float  # Approximate annual fee drag for daily-reset simulation
-    allow_in_range: bool         # Whether allowed during choppy/range regime
+    stop_atr_mult: float           # Initial stop distance in ATR multiples
+    max_stop_pct: float            # Hard stop-loss cap (%)
+    target_atr_mult: float         # Target distance in ATR multiples
+    min_rr: float                  # Minimum required planned R:R
+    max_hold_days: int             # Maximum trading days before mandatory exit/rotation
+    est_slippage: float            # Estimated one-way execution slippage
+    annual_expense_ratio: float    # Approximate annual fee drag for daily-reset simulation
+    allow_in_range: bool           # Whether allowed during choppy/range regime
+    single_stock: bool = False     # Marks stricter concentration-adjusted single-stock profile
 
 
+# Index / Sector / General profiles by leverage (+2/+3 strictly separated from 1x!)
 LEVERAGE_RISK_PROFILES: dict[int, LeverageRiskProfile] = {
     1: LeverageRiskProfile(
         leverage=1,
@@ -70,6 +78,32 @@ LEVERAGE_RISK_PROFILES: dict[int, LeverageRiskProfile] = {
         est_slippage=0.0005,
         annual_expense_ratio=0.001,
         allow_in_range=True,
+    ),
+    2: LeverageRiskProfile(
+        leverage=2,
+        max_weight_nav=0.10,
+        max_risk_per_trade_nav=0.0075,
+        stop_atr_mult=1.7,
+        max_stop_pct=0.070,
+        target_atr_mult=2.7,
+        min_rr=1.55,
+        max_hold_days=5,
+        est_slippage=0.0009,
+        annual_expense_ratio=0.0095,
+        allow_in_range=False,
+    ),
+    3: LeverageRiskProfile(
+        leverage=3,
+        max_weight_nav=0.06,
+        max_risk_per_trade_nav=0.0055,
+        stop_atr_mult=1.5,
+        max_stop_pct=0.085,
+        target_atr_mult=2.5,
+        min_rr=1.60,
+        max_hold_days=3,
+        est_slippage=0.0014,
+        annual_expense_ratio=0.0095,
+        allow_in_range=False,
     ),
     -1: LeverageRiskProfile(
         leverage=-1,
@@ -112,7 +146,67 @@ LEVERAGE_RISK_PROFILES: dict[int, LeverageRiskProfile] = {
     ),
 }
 
-# 1) Existing 30 US stocks
+# Concentrated Single-Stock Leveraged / Inverse ETF profiles (stricter weight, risk, hold-days & slippage than index ETFs)
+SINGLE_STOCK_RISK_PROFILES: dict[int, LeverageRiskProfile] = {
+    2: LeverageRiskProfile(
+        leverage=2,
+        max_weight_nav=0.05,
+        max_risk_per_trade_nav=0.0050,
+        stop_atr_mult=1.5,
+        max_stop_pct=0.075,
+        target_atr_mult=2.5,
+        min_rr=1.65,
+        max_hold_days=3,
+        est_slippage=0.0015,
+        annual_expense_ratio=0.0105,
+        allow_in_range=False,
+        single_stock=True,
+    ),
+    3: LeverageRiskProfile(
+        leverage=3,
+        max_weight_nav=0.035,
+        max_risk_per_trade_nav=0.0040,
+        stop_atr_mult=1.35,
+        max_stop_pct=0.085,
+        target_atr_mult=2.4,
+        min_rr=1.70,
+        max_hold_days=2,
+        est_slippage=0.0020,
+        annual_expense_ratio=0.0110,
+        allow_in_range=False,
+        single_stock=True,
+    ),
+    -2: LeverageRiskProfile(
+        leverage=-2,
+        max_weight_nav=0.04,
+        max_risk_per_trade_nav=0.0045,
+        stop_atr_mult=1.4,
+        max_stop_pct=0.070,
+        target_atr_mult=2.4,
+        min_rr=1.70,
+        max_hold_days=2,
+        est_slippage=0.0018,
+        annual_expense_ratio=0.0105,
+        allow_in_range=False,
+        single_stock=True,
+    ),
+    -3: LeverageRiskProfile(
+        leverage=-3,
+        max_weight_nav=0.03,
+        max_risk_per_trade_nav=0.0035,
+        stop_atr_mult=1.3,
+        max_stop_pct=0.080,
+        target_atr_mult=2.3,
+        min_rr=1.75,
+        max_hold_days=2,
+        est_slippage=0.0022,
+        annual_expense_ratio=0.0115,
+        allow_in_range=False,
+        single_stock=True,
+    ),
+}
+
+# 1) Existing 30 US stocks + APPS
 US_LEGACY_30: tuple[tuple[str, str], ...] = (
     ("NVDA", "엔비디아"),
     ("AAPL", "애플"),
@@ -144,6 +238,10 @@ US_LEGACY_30: tuple[tuple[str, str], ...] = (
     ("JNJ", "존슨앤드존슨"),
     ("PG", "프록터앤드갬블"),
     ("BAC", "뱅크오브아메리카"),
+)
+
+US_ADDITIONAL_STOCKS: tuple[tuple[str, str], ...] = (
+    ("APPS", "디지털터빈"),
 )
 
 # 2) Latest Nasdaq-100 constituents (verified listed in Kiwoom US exchange map)
@@ -253,7 +351,7 @@ US_NASDAQ100_STOCKS: tuple[tuple[str, str], ...] = (
     ("ZS", "지스케일러"),
 )
 
-# 3) Major Index, Sector & Defensive ETFs (19 liquid ETFs verified in Kiwoom)
+# 3) Major Index, Sector & Defensive 1x ETFs (19 liquid ETFs verified in Kiwoom)
 US_INDEX_SECTOR_ETFS: tuple[USInstrument, ...] = (
     USInstrument("SPY", "S&P500 ETF(SPY)", "etf", 1, "SP500", "IDX_SP500"),
     USInstrument("QQQ", "나스닥100 ETF(QQQ)", "etf", 1, "NDX100", "IDX_NDX100"),
@@ -276,8 +374,26 @@ US_INDEX_SECTOR_ETFS: tuple[USInstrument, ...] = (
     USInstrument("GLD", "금 현물 ETF(GLD)", "etf", 1, "GOLD", "DEF_GOLD", defensive=True),
 )
 
-# 4) 1x / 2x / 3x Inverse ETFs across S&P 500, Nasdaq-100, Dow 30, Russell 2000 & Semi
-# All 15 verified listed in Kiwoom; runtime liquidity gate auto-excludes low-liquidity issues (e.g., DXD, TWM).
+# 4) Leveraged Bull (+2x / +3x) Index, Sector & Single-Stock ETFs (all 13 verified in Kiwoom US)
+US_LEVERAGED_BULL_ETFS: tuple[USInstrument, ...] = (
+    # Index & Sector Leveraged Bull
+    USInstrument("QLD", "나스닥100 2배 레버리지(QLD)", "leveraged_etf", 2, "NDX100", "LEV_NDX100"),
+    USInstrument("TQQQ", "나스닥100 3배 레버리지(TQQQ)", "leveraged_etf", 3, "NDX100", "LEV_NDX100"),
+    USInstrument("USD", "반도체 2배 레버리지(USD)", "leveraged_etf", 2, "SEMI", "LEV_SEMI"),
+    USInstrument("SOXL", "반도체 3배 레버리지(SOXL)", "leveraged_etf", 3, "SEMI", "LEV_SEMI"),
+    # Single-Stock 2x Bull ETFs (Direxion Mag7 + MSTR)
+    USInstrument("NVDU", "엔비디아 2배 레버리지(NVDU)", "leveraged_etf", 2, "STOCK_NVDA", "SINGLE_NVDA", single_stock=True, underlying_symbol="NVDA"),
+    USInstrument("AAPU", "애플 2배 레버리지(AAPU)", "leveraged_etf", 2, "STOCK_AAPL", "SINGLE_AAPL", single_stock=True, underlying_symbol="AAPL"),
+    USInstrument("MSFU", "MS 2배 레버리지(MSFU)", "leveraged_etf", 2, "STOCK_MSFT", "SINGLE_MSFT", single_stock=True, underlying_symbol="MSFT"),
+    USInstrument("AMZU", "아마존 2배 레버리지(AMZU)", "leveraged_etf", 2, "STOCK_AMZN", "SINGLE_AMZN", single_stock=True, underlying_symbol="AMZN"),
+    USInstrument("GGLL", "알파벳 2배 레버리지(GGLL)", "leveraged_etf", 2, "STOCK_GOOGL", "SINGLE_GOOGL", single_stock=True, underlying_symbol="GOOGL"),
+    USInstrument("METU", "메타 2배 레버리지(METU)", "leveraged_etf", 2, "STOCK_META", "SINGLE_META", single_stock=True, underlying_symbol="META"),
+    USInstrument("TSLL", "테슬라 2배 레버리지(TSLL)", "leveraged_etf", 2, "STOCK_TSLA", "SINGLE_TSLA", single_stock=True, underlying_symbol="TSLA"),
+    USInstrument("MSTU", "MSTR 2배 레버리지(MSTU)", "leveraged_etf", 2, "STOCK_MSTR", "SINGLE_MSTR", single_stock=True, underlying_symbol="MSTR"),
+    USInstrument("MSTX", "MSTR 2배 레버리지(MSTX)", "leveraged_etf", 2, "STOCK_MSTR", "SINGLE_MSTR", single_stock=True, underlying_symbol="MSTR"),
+)
+
+# 5) 1x / 2x / 3x Inverse ETFs across S&P 500, Nasdaq-100, Dow 30, Russell 2000, Semi & MSTR (17 verified in Kiwoom US)
 US_INVERSE_ETFS: tuple[USInstrument, ...] = (
     # S&P 500 Inverse
     USInstrument("SH", "S&P500 1배 인버스(SH)", "inverse_etf", -1, "SP500", "INV_SP500"),
@@ -298,7 +414,10 @@ US_INVERSE_ETFS: tuple[USInstrument, ...] = (
     USInstrument("SRTY", "러셀2000 3배 인버스(SRTY)", "inverse_etf", -3, "RUSSELL2000", "INV_RUT2000"),
     USInstrument("TZA", "러셀2000 3배 인버스(TZA)", "inverse_etf", -3, "RUSSELL2000", "INV_RUT2000"),
     # Semiconductor Inverse
+    USInstrument("SSG", "반도체 2배 인버스(SSG)", "inverse_etf", -2, "SEMI", "INV_SEMI"),
     USInstrument("SOXS", "반도체 3배 인버스(SOXS)", "inverse_etf", -3, "SEMI", "INV_SEMI"),
+    # Single-Stock Inverse (MSTR -2x; verified no US-listed 3x MSTR exists)
+    USInstrument("MSTZ", "MSTR 2배 인버스(MSTZ)", "inverse_etf", -2, "STOCK_MSTR", "SINGLE_MSTR", single_stock=True, underlying_symbol="MSTR"),
 )
 
 
@@ -309,7 +428,7 @@ def _equity_risk_group(ticker: str) -> str:
         "BAC JPM V MA PYPL",
         "LLY JNJ UNH AMGN GILD REGN VRTX BIIB ISRG DXCM GEHC IDXX ALNY",
         "AMZN HD COST WMT ROST ORLY LULU SBUX MAR ABNB BKNG DASH MELI PDD",
-        "META GOOGL GOOG NFLX CMCSA CHTR TMUS TTD TTWO APP",
+        "META GOOGL GOOG NFLX CMCSA CHTR TMUS TTD TTWO APP APPS",
     ):
         if ticker in basket.split():
             return basket.split()[0]
@@ -317,7 +436,7 @@ def _equity_risk_group(ticker: str) -> str:
 
 
 def build_us_instrument_catalog() -> tuple[tuple[USInstrument, ...], dict[str, USInstrument]]:
-    """Build the canonical deduplicated US catalog (legacy 30 + Nasdaq-100 + ETFs + inverse ETFs)."""
+    """Build the canonical deduplicated US catalog (legacy 30 + APPS + Nasdaq-100 + ETFs + leveraged + inverse)."""
     ordered: list[USInstrument] = []
     by_ticker: dict[str, USInstrument] = {}
 
@@ -329,9 +448,13 @@ def build_us_instrument_catalog() -> tuple[tuple[USInstrument, ...], dict[str, U
 
     for tk, name in US_LEGACY_30:
         _add(USInstrument(tk, name, "stock", 1, "EQUITY", _equity_risk_group(tk)))
+    for tk, name in US_ADDITIONAL_STOCKS:
+        _add(USInstrument(tk, name, "stock", 1, "EQUITY", _equity_risk_group(tk)))
     for tk, name in US_NASDAQ100_STOCKS:
         _add(USInstrument(tk, name, "stock", 1, "EQUITY", _equity_risk_group(tk)))
     for inst in US_INDEX_SECTOR_ETFS:
+        _add(inst)
+    for inst in US_LEVERAGED_BULL_ETFS:
         _add(inst)
     for inst in US_INVERSE_ETFS:
         _add(inst)
@@ -342,6 +465,8 @@ def build_us_instrument_catalog() -> tuple[tuple[USInstrument, ...], dict[str, U
 US_INSTRUMENTS, US_INSTRUMENT_MAP = build_us_instrument_catalog()
 US_EXPANDED_UNIVERSE: tuple[tuple[str, str], ...] = tuple((i.ticker, i.name) for i in US_INSTRUMENTS)
 INVERSE_ETF_TICKERS: frozenset[str] = frozenset(i.ticker for i in US_INVERSE_ETFS)
+LEVERAGED_BULL_ETF_TICKERS: frozenset[str] = frozenset(i.ticker for i in US_LEVERAGED_BULL_ETFS)
+SINGLE_STOCK_ETF_TICKERS: frozenset[str] = frozenset(i.ticker for i in US_INSTRUMENTS if i.single_stock)
 LONG_ETF_TICKERS: frozenset[str] = frozenset(i.ticker for i in US_INDEX_SECTOR_ETFS)
 
 
@@ -354,16 +479,64 @@ def get_instrument_meta(ticker: str) -> USInstrument:
     return USInstrument(tk, tk, "stock", 1, "EQUITY", _equity_risk_group(tk))
 
 
-def get_risk_profile(ticker_or_leverage: str | int) -> LeverageRiskProfile:
+def get_risk_profile(
+    ticker_or_leverage: str | int,
+    *,
+    single_stock: bool | None = None,
+) -> LeverageRiskProfile:
+    """Return the exact leverage & concentration risk profile.
+
+    Explicitly separates +2/+3 leveraged bull, -1/-2/-3 inverse, single-stock leveraged/inverse,
+    and standard 1x equities/ETFs so +2/+3 NEVER falls back to 1x equity risk limits.
+    """
     if isinstance(ticker_or_leverage, int) and not isinstance(ticker_or_leverage, bool):
-        lev = ticker_or_leverage
+        lev = int(ticker_or_leverage)
+        is_ss = bool(single_stock)
     else:
-        lev = get_instrument_meta(str(ticker_or_leverage)).leverage
-    return LEVERAGE_RISK_PROFILES.get(lev, LEVERAGE_RISK_PROFILES[1])
+        meta = get_instrument_meta(str(ticker_or_leverage))
+        lev = meta.leverage
+        is_ss = meta.single_stock if single_stock is None else bool(single_stock)
+
+    if is_ss and lev in SINGLE_STOCK_RISK_PROFILES:
+        return SINGLE_STOCK_RISK_PROFILES[lev]
+    if lev in LEVERAGE_RISK_PROFILES:
+        return LEVERAGE_RISK_PROFILES[lev]
+    # Defensive clamp for any unrecognized magnitude > 1 (never silently fall back to 1x!)
+    if lev > 1:
+        return SINGLE_STOCK_RISK_PROFILES[3] if is_ss else LEVERAGE_RISK_PROFILES[3]
+    if lev < -1:
+        return SINGLE_STOCK_RISK_PROFILES[-3] if is_ss else LEVERAGE_RISK_PROFILES[-3]
+    return LEVERAGE_RISK_PROFILES[1]
 
 
 def is_inverse_etf(ticker: str) -> bool:
     return get_instrument_meta(ticker).asset_type == "inverse_etf"
+
+
+def is_leveraged_bull_etf(ticker: str) -> bool:
+    return get_instrument_meta(ticker).asset_type == "leveraged_etf"
+
+
+def is_leveraged_etf(ticker: str) -> bool:
+    meta = get_instrument_meta(ticker)
+    return meta.asset_type in {"leveraged_etf", "inverse_etf"} and abs(meta.leverage) >= 2
+
+
+def is_single_stock_etf(ticker: str) -> bool:
+    return get_instrument_meta(ticker).single_stock
+
+
+def _canonical_underlying_stock(meta: USInstrument) -> str | None:
+    """Resolve canonical underlying stock ticker (linking e.g. GOOG & GOOGL -> GOOGL, NVDU -> NVDA, MSTZ -> MSTR)."""
+    if meta.single_stock and meta.underlying_symbol:
+        base = meta.underlying_symbol.upper()
+    elif meta.asset_type == "stock":
+        base = meta.ticker.upper()
+    else:
+        return None
+    if base == "GOOG":
+        return "GOOGL"
+    return base
 
 
 def check_instrument_tradability(
@@ -461,18 +634,23 @@ def is_allowed_in_regime(
         if regime in {"breakout", "pullback"}:
             return False, f"상승장({regime}) 인버스 진입 차단"
         if regime == "range":
-            prof = get_risk_profile(meta.leverage)
+            prof = get_risk_profile(ticker)
             if not prof.allow_in_range:
                 return False, f"횡보장({regime}) {abs(meta.leverage)}배 레버리지 인버스(변동성 끌림) 차단"
-            # Even 1x inverse in range requires SPY strictly below MA20 with negative 5d drift
             smeta = spy_meta or {}
             if not smeta.get("spy_below_ma20") or float(smeta.get("spy_ret_5d_pct") or 0.0) > -1.0:
                 return False, "횡보장 하락 모멘텀 미충족(1배 인버스 보류)"
             return True, "ok"
-        # weak or crash -> inverse ETFs eligible (still subject to strict technical + volume + Astra checks!)
         return True, "ok"
 
-    # Normal stocks and long ETFs
+    if meta.asset_type == "leveraged_etf":
+        if regime in {"breakout", "pullback"}:
+            return True, "ok"
+        if regime == "range":
+            return False, f"횡보장({regime}) +{meta.leverage}배 정방향 레버리지(변동성 끌림) 차단"
+        return False, f"약세·급락장({regime}) +{meta.leverage}배 정방향 레버리지 진입 차단"
+
+    # Normal 1x stocks and 1x long ETFs
     if regime == "crash":
         return False, "급락장(crash) 일반 롱 진입 차단"
     if regime == "weak":
@@ -484,41 +662,60 @@ def is_allowed_in_regime(
         if smeta.get("spy_below_ma20") and not meta.defensive:
             return False, "횡보장 SPY 20일선 하회(일반 롱 보류)"
         return True, "ok"
-    # breakout or pullback -> normal stocks & long ETFs eligible
     return True, "ok"
 
 
-def check_inverse_exposure_limits(
+def check_position_exposure_limits(
     holdings: dict[str, dict[str, Any]],
     candidate_ticker: str,
 ) -> tuple[bool, str]:
-    """Enforce duplicate index exposure caps and forbid simultaneous opposing ETF & inverse ETF on same index."""
+    """Enforce duplicate & opposing exposure caps across base stocks, index ETFs, leveraged ETFs, and inverse ETFs."""
     cand = get_instrument_meta(candidate_ticker)
+    cand_stock = _canonical_underlying_stock(cand)
 
     inverse_count = 0
+    lev_bull_count = 0
+    single_stock_lev_count = 0
+
     for held_tk in holdings:
         held = get_instrument_meta(held_tk)
         if held.asset_type == "inverse_etf":
             inverse_count += 1
-        # Prevent contradictory simultaneous long ETF and inverse ETF on the same underlying index
-        if (
-            cand.underlying_index not in {"EQUITY", ""}
-            and held.underlying_index == cand.underlying_index
-            and ((cand.leverage < 0 and held.leverage > 0) or (cand.leverage > 0 and held.leverage < 0))
-        ):
-            return False, f"동일 지수({cand.underlying_index}) 정방향·인버스 동시 보유 차단({held_tk})"
-        # Prevent stacking multiple inverse ETFs on the same underlying index (e.g., SQQQ + QID or SPXU + SH)
-        if (
-            cand.asset_type == "inverse_etf"
-            and held.asset_type == "inverse_etf"
-            and held.underlying_index == cand.underlying_index
-        ):
-            return False, f"동일 지수({cand.underlying_index}) 인버스 중복 노출 차단({held_tk} 보유 중)"
+        elif held.asset_type == "leveraged_etf":
+            lev_bull_count += 1
+        if held.single_stock:
+            single_stock_lev_count += 1
 
+        # 1. Base stock <-> Single-stock leveraged / inverse ETF overlap & conflict control
+        held_stock = _canonical_underlying_stock(held)
+        if cand_stock and held_stock and cand_stock == held_stock and (cand.single_stock or held.single_stock):
+            if (cand.leverage > 0 and held.leverage < 0) or (cand.leverage < 0 and held.leverage > 0):
+                return False, f"동일 기초종목({cand_stock}) 정방향·인버스 상충 노출 차단({held_tk} 보유 중)"
+            return False, f"동일 기초종목({cand_stock}) 원주식·레버리지 중복 노출 차단({held_tk} 보유 중)"
+
+        # 2. Index / Sector ETF <-> Leveraged / Inverse ETF overlap & conflict control
+        if cand.underlying_index not in {"EQUITY", ""} and not cand.single_stock and not held.single_stock:
+            if held.underlying_index == cand.underlying_index:
+                if (cand.leverage < 0 and held.leverage > 0) or (cand.leverage > 0 and held.leverage < 0):
+                    return False, f"동일 지수({cand.underlying_index}) 정방향·인버스 동시 보유 차단({held_tk})"
+                if cand.asset_type == "inverse_etf" and held.asset_type == "inverse_etf":
+                    return False, f"동일 지수({cand.underlying_index}) 인버스 중복 노출 차단({held_tk} 보유 중)"
+                if cand.asset_type == "leveraged_etf" or held.asset_type == "leveraged_etf":
+                    return False, f"동일 지수({cand.underlying_index}) 레버리지 중복 노출 차단({held_tk} 보유 중)"
+
+    # 3. Portfolio-wide caps
     if cand.asset_type == "inverse_etf" and inverse_count >= MAX_INVERSE_TOTAL_HOLDINGS:
         return False, f"전체 인버스 ETF 최대 보유 한도({MAX_INVERSE_TOTAL_HOLDINGS}종목) 도달"
+    if cand.asset_type == "leveraged_etf" and lev_bull_count >= MAX_LEVERAGED_BULL_TOTAL_HOLDINGS:
+        return False, f"전체 정방향 레버리지 ETF 최대 보유 한도({MAX_LEVERAGED_BULL_TOTAL_HOLDINGS}종목) 도달"
+    if cand.single_stock and single_stock_lev_count >= MAX_SINGLE_STOCK_LEVERAGED_HOLDINGS:
+        return False, f"개별주식 레버리지·인버스 ETF 최대 동시 보유 한도({MAX_SINGLE_STOCK_LEVERAGED_HOLDINGS}종목) 도달"
 
     return True, "ok"
+
+
+# Backward-compatible alias preserved for existing callers & tests
+check_inverse_exposure_limits = check_position_exposure_limits
 
 
 def select_intraday_screen_tickers(
@@ -535,8 +732,8 @@ def select_intraday_screen_tickers(
     Always includes:
       1. Held positions (highest priority for stop-loss/take-profit)
       2. Daily-qualified candidates
-      3. All regime-eligible inverse ETFs (in weak/crash/downward-range)
-      4. Top regime-eligible stocks/ETFs ranked by dollar liquidity & proximity to MA20
+      3. Regime-eligible inverse ETFs (in weak/crash/downward-range) or leveraged bull ETFs (in breakout/pullback)
+      4. Top regime-eligible liquid ETFs & stocks by dollar volume
     """
     chosen: list[str] = []
     seen: set[str] = set()
@@ -564,9 +761,10 @@ def select_intraday_screen_tickers(
         if not ok_liq:
             continue
         meta = get_instrument_meta(tk)
-        # Priority bucket: inverse ETFs in bear/crash first, then index/sector ETFs, then stocks by dollar volume
         if meta.asset_type == "inverse_etf":
             prio = 3
+        elif meta.asset_type == "leveraged_etf":
+            prio = 3 if not meta.single_stock else 2
         elif meta.asset_type == "etf":
             prio = 2
         else:
@@ -586,13 +784,14 @@ def simulate_inverse_daily_reset(
     index_daily_returns: list[float] | np.ndarray,
     *,
     leverage: int = -3,
+    single_stock: bool = False,
     buy_fee_rate: float = 0.0007,
     sell_fee_rate: float = 0.0007,
     slippage_rate: float | None = None,
     annual_expense_ratio: float | None = None,
 ) -> dict[str, float]:
-    """Simulate daily-reset inverse ETF compounding, volatility decay, fees, and slippage."""
-    prof = get_risk_profile(leverage)
+    """Simulate daily-reset leveraged (+2/+3) or inverse (-1/-2/-3) ETF compounding, volatility decay, fees & slippage."""
+    prof = get_risk_profile(leverage, single_stock=single_stock)
     slip = prof.est_slippage if slippage_rate is None else float(slippage_rate)
     er = prof.annual_expense_ratio if annual_expense_ratio is None else float(annual_expense_ratio)
     daily_er = er / 252.0
@@ -608,7 +807,6 @@ def simulate_inverse_daily_reset(
     idx_cum_pct = (idx_val - 1.0) * 100.0
     naive_linear_pct = leverage * idx_cum_pct
     gross_etf_pct = (etf_val - 1.0) * 100.0
-    # Apply realistic round-trip commission + slippage
     entry_mult = (1.0 + buy_fee_rate) * (1.0 + slip)
     exit_mult = (1.0 - sell_fee_rate) * (1.0 - slip)
     net_etf_pct = (etf_val * exit_mult / entry_mult - 1.0) * 100.0

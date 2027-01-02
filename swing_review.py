@@ -27,16 +27,16 @@ def replay(vote, frame, h):
     if (bars.index[-1]-pd.Timestamp(vote["day"])).days > 2*h+6:
         return None
     market = vote["market"]
-    inv_profile = None
+    lev_profile = None
     if market == "US" and vote["action"] != "SELL":
         try:
             from us_universe import get_instrument_meta, get_risk_profile
             meta = get_instrument_meta(vote["ticker"])
-            if meta.asset_type == "inverse_etf":
-                inv_profile = get_risk_profile(meta.leverage)
-                bars = bars.iloc[:min(h, inv_profile.max_hold_days)]
+            if meta.asset_type in {"inverse_etf", "leveraged_etf"}:
+                lev_profile = get_risk_profile(vote["ticker"])
+                bars = bars.iloc[:min(h, lev_profile.max_hold_days)]
         except Exception:
-            inv_profile = None
+            lev_profile = None
     available_at = bars.index[-1].strftime("%Y%m%d")
     if bars.volume.iloc[0]<=0:
         return 0.0,"익일 거래없음 미체결",available_at
@@ -50,7 +50,7 @@ def replay(vote, frame, h):
     stop,target = vote["stop"],vote["target"]
     if not stop or not target or entry <= 0:
         return None
-    min_rr = inv_profile.min_rr if inv_profile is not None else 1.15
+    min_rr = lev_profile.min_rr if lev_profile is not None else 1.15
     if not 0<stop<entry<target or target-entry<min_rr*(entry-stop):
         # Preserve in paired denominator as explicit 0.0% non-fill instead of dropping
         return 0.0,"시가 진입 보류",available_at
@@ -63,8 +63,8 @@ def replay(vote, frame, h):
             px=max(target,bar.open)
             break
     net = float(arena.net_return(market,entry,px))
-    if inv_profile is not None:
-        extra_slip_pct = 200.0 * max(0.0, inv_profile.est_slippage - lab.COST["US"][2])
+    if lev_profile is not None:
+        extra_slip_pct = 200.0 * max(0.0, lev_profile.est_slippage - lab.COST["US"][2])
         net -= extra_slip_pct
     label = ("승인 이익" if net>0 else "승인 손실") if vote["result"]=="approve" else ("놓친 상승" if net>0 else "회피 손실")
     return net,label,available_at

@@ -83,6 +83,21 @@ def _is_inverse_candidate(ticker: str, row_asset_type: Any = None, row_leverage:
         return False
 
 
+def _is_leveraged_bull_candidate(ticker: str, row_asset_type: Any = None, row_leverage: Any = None) -> bool:
+    if str(row_asset_type or "") == "leveraged_etf":
+        return True
+    try:
+        if row_leverage is not None and int(row_leverage) >= 2:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        from us_universe import is_leveraged_bull_etf
+        return is_leveraged_bull_etf(str(ticker))
+    except Exception:
+        return False
+
+
 def rank(candidates, frames, state, col="ticker"):
     if candidates.empty or state == "unknown":
         return candidates.head(0)
@@ -93,15 +108,20 @@ def rank(candidates, frames, state, col="ticker"):
         _is_inverse_candidate(t, at, lv) if col == "ticker" else False
         for t, at, lv in zip(df[col], asset_types, leverages)
     ]
+    is_lev_bull_list = [
+        _is_leveraged_bull_candidate(t, at, lv) if col == "ticker" else False
+        for t, at, lv in zip(df[col], asset_types, leverages)
+    ]
     if state == "crash":
         if not any(is_inv_list):
             return candidates.head(0)
         df = df.loc[is_inv_list].copy()
         is_inv_list = [True] * len(df)
+        is_lev_bull_list = [False] * len(df)
 
     styles: list[float] = []
     scales: list[float] = []
-    for t, is_inv in zip(df[col], is_inv_list):
+    for t, is_inv, is_lev_bull in zip(df[col], is_inv_list, is_lev_bull_list):
         key = str(t).zfill(6) if col == "티커" else t
         frame = frames.get(key)
         if is_inv:
@@ -118,6 +138,21 @@ def rank(candidates, frames, state, col="ticker"):
                 scales.append(1.0 if (price >= avg and bounce) else (0.65 if bounce else 0.0))
             elif state == "range":
                 scales.append(0.65 if (price >= avg and bounce) else 0.0)
+            else:
+                scales.append(0.0)
+        elif is_lev_bull:
+            if frame is None or len(frame) < 21:
+                styles.append(-1.0)
+                scales.append(0.0)
+                continue
+            x = frame["close"].tail(21)
+            price = float(x.iloc[-1])
+            avg = float(x.tail(20).mean())
+            bounce = price > float(x.iloc[-2])
+            styles.append(float(price / max(avg, 1e-9)) + (0.5 if bounce else 0.0))
+            # +2/+3 leveraged bull ETFs allowed ONLY in confirmed uptrend (breakout/pullback); blocked in range/weak/crash
+            if state in {"breakout", "pullback"}:
+                scales.append(1.0 if (price >= avg and bounce) else (0.65 if bounce else 0.0))
             else:
                 scales.append(0.0)
         else:
@@ -163,26 +198,38 @@ def mark(account):
     account["max_drawdown"] = max(worst,1-equity(account)/account["equity_peak"])
 
 
-def allowance(account, market, day, ticker, price, stop, slot, state, group="", *, leverage=1):
+def allowance(account, market, day, ticker, price, stop, slot, state, group="", *, leverage=1, single_stock=None):
     """Weights use independent normalized sleeves, never combine USD with KRW."""
     paper_only()
     eff_lev = int(leverage) if leverage is not None else 1
     is_inverse = market == "US" and eff_lev < 0
+    is_lev_bull = market == "US" and eff_lev >= 2
     if state not in STYLES or state == "unknown" or not 0 < stop < price:
         return 0
     if state == "crash" and not is_inverse:
         return 0
-    inv_profile = None
-    if is_inverse:
-        from us_universe import check_inverse_exposure_limits, get_risk_profile
-        inv_profile = get_risk_profile(eff_lev)
-        if state in {"breakout", "pullback"}:
-            return 0
-        if state == "range" and not inv_profile.allow_in_range:
-            return 0
-        exp_ok, _ = check_inverse_exposure_limits(account.get("holdings", {}), ticker)
+    lev_profile = None
+    if market == "US":
+        from us_universe import check_position_exposure_limits, get_instrument_meta, get_risk_profile
+        meta = get_instrument_meta(ticker)
+        # Enforce base-stock <-> single-stock ETF & index <-> leveraged/inverse ETF overlap limits for ALL US entries
+        exp_ok, _ = check_position_exposure_limits(account.get("holdings", {}), ticker)
         if not exp_ok:
             return 0
+        if is_inverse or is_lev_bull or meta.asset_type in {"leveraged_etf", "inverse_etf"}:
+            eff_ss = meta.single_stock if single_stock is None else bool(single_stock)
+            eff_lev = meta.leverage if (leverage == 1 and meta.leverage != 1) else eff_lev
+            is_inverse = eff_lev < 0
+            is_lev_bull = eff_lev >= 2
+            lev_profile = get_risk_profile(eff_lev, single_stock=eff_ss)
+            if is_inverse:
+                if state in {"breakout", "pullback"}:
+                    return 0
+                if state == "range" and not lev_profile.allow_in_range:
+                    return 0
+            elif is_lev_bull:
+                if state not in {"breakout", "pullback"}:
+                    return 0
     rows = account.get("trade_logs",[])
     if any(r["ticker"]==ticker and r.get("trade_date")==day for r in rows):
         return 0
@@ -197,14 +244,17 @@ def allowance(account, market, day, ticker, price, stop, slot, state, group="", 
     if not math.isfinite(nav) or nav <= max(.98*prior,.9*peak):
         account["risk_halt_day"] = day
         return 0
-    # 10% cash reserve, <= 1% risk per entry (scaled lower for leveraged inverse), <= 4% risk to stops in one market.
+    # 10% cash reserve, <= 1% risk per entry (strictly scaled lower for +2/+3, -1/-2/-3 & single-stock ETFs), <= 4% risk to stops.
     buy,sell,base_slip = COST[market]
-    slip = inv_profile.est_slippage if inv_profile is not None else base_slip
+    slip = lev_profile.est_slippage if lev_profile is not None else base_slip
     risk = 1-stop/price+buy+sell+2*slip+.003
     used = sum(max(0,p["current_price"]-p["stop_price"]*(1-sell-float(p.get("paper_slip",base_slip))))*p["shares"] for p in positions)
-    if inv_profile is not None:
-        scale = {"weak":1.0, "crash":1.0, "range":0.65}.get(state, 0.0)
-        maximum = min(inv_profile.max_weight_nav*nav, inv_profile.max_risk_per_trade_nav*nav/risk, (.04*nav-used)/risk)
+    if lev_profile is not None:
+        if is_inverse:
+            scale = {"weak":1.0, "crash":1.0, "range":0.65}.get(state, 0.0)
+        else:
+            scale = {"breakout":1.0, "pullback":0.85}.get(state, 0.0)
+        maximum = min(lev_profile.max_weight_nav*nav, lev_profile.max_risk_per_trade_nav*nav/risk, (.04*nav-used)/risk)
     else:
         scale = {"weak":.25, "range":.65}.get(state,1.)
         maximum = min(.20*nav,.01*nav/risk,(.04*nav-used)/risk)

@@ -29,12 +29,13 @@ from us_universe import (
     US_EXPANDED_UNIVERSE,
     US_INTRADAY_SCREEN_LIMIT,
     check_instrument_tradability,
-    check_inverse_exposure_limits,
+    check_position_exposure_limits,
     classify_us_market_regime,
     get_instrument_meta,
     get_risk_profile,
     is_allowed_in_regime,
     is_inverse_etf,
+    is_leveraged_bull_etf,
     select_intraday_screen_tickers,
 )
 
@@ -48,7 +49,7 @@ LOGGER = logging.getLogger(__name__)
 NY_TZ = ZoneInfo("America/New_York")
 US_MARKET_CLOSE = dt_time(16, 15)
 
-# Expanded, deduplicated US universe: legacy 30 + Nasdaq-100 + major index/sector ETFs + 1x/2x/3x inverse ETFs (148 total)
+# Expanded, deduplicated US universe: legacy 30 + APPS + Nasdaq-100 + ETFs + +2/+3 leveraged + -1/-2/-3 inverse (166 total)
 US_UNIVERSE: tuple[tuple[str, str], ...] = US_EXPANDED_UNIVERSE
 
 
@@ -202,6 +203,8 @@ class USMarketDataAPI:
                     "asset_type": meta.asset_type,
                     "leverage": meta.leverage,
                     "underlying_index": meta.underlying_index,
+                    "underlying_symbol": meta.underlying_symbol,
+                    "single_stock": meta.single_stock,
                     "risk_group": meta.risk_group,
                 }
             )
@@ -492,7 +495,7 @@ def find_candidate(
         return None
 
     meta = get_instrument_meta(ticker)
-    prof = get_risk_profile(meta.leverage)
+    prof = get_risk_profile(ticker)
 
     if regime is not None:
         eff_regime = regime
@@ -507,13 +510,13 @@ def find_candidate(
 
     allowed_regime, reg_reason = is_allowed_in_regime(ticker, eff_regime, spy_meta=eff_spy_meta)
     if not allowed_regime:
-        return _drop("regime_block", reg_reason, {"regime": eff_regime, "asset_type": meta.asset_type, "leverage": meta.leverage})
+        return _drop("regime_block", reg_reason, {"regime": eff_regime, "asset_type": meta.asset_type, "leverage": meta.leverage, "single_stock": meta.single_stock})
 
     tradable, liq_reason, liq_metrics = check_instrument_tradability(ticker, frame)
     if not tradable:
-        return _drop("low_liquidity", liq_reason, {**liq_metrics, "asset_type": meta.asset_type, "leverage": meta.leverage})
+        return _drop("low_liquidity", liq_reason, {**liq_metrics, "asset_type": meta.asset_type, "leverage": meta.leverage, "single_stock": meta.single_stock})
 
-    min_bars = 40 if meta.asset_type == "inverse_etf" else 70
+    min_bars = 40 if meta.asset_type in {"inverse_etf", "leveraged_etf"} else 70
     if len(frame) < min_bars:
         return _drop("insufficient_bars", f"확정 일봉 부족({len(frame)}/{min_bars})")
 
@@ -522,7 +525,9 @@ def find_candidate(
     previous = analyzed.iloc[-2]
     recent = analyzed.iloc[-5:]
 
-    if meta.asset_type == "inverse_etf":
+    if meta.asset_type in {"inverse_etf", "leveraged_etf"}:
+        is_inv = meta.asset_type == "inverse_etf"
+        kind_label = "인버스" if is_inv else "레버리지"
         ma10_s = analyzed["close"].rolling(10, min_periods=10).mean()
         ma10 = float(ma10_s.iloc[-1]) if np.isfinite(ma10_s.iloc[-1]) else math.nan
         needed = [
@@ -534,28 +539,30 @@ def find_candidate(
             today["volume_ma20_prev"],
         ]
         if not np.isfinite(np.asarray(needed, dtype=float)).all():
-            return _drop("tech_miss", "인버스 지표 결측")
+            return _drop("tech_miss", f"{kind_label} 지표 결측")
         if today["atr14"] <= 0 or today["volume_ma20_prev"] <= 0:
-            return _drop("tech_miss", "인버스 변동성/거래량 기준 미달")
+            return _drop("tech_miss", f"{kind_label} 변동성/거래량 기준 미달")
         close = float(today["close"])
         atr = float(today["atr14"])
         atr_pct = atr / close
-        if not (0.005 <= atr_pct <= 0.22):
-            return _drop("tech_miss", f"인버스 변동성 범위 이탈(ATR {atr_pct * 100:.1f}%)")
+        max_atr_pct = 0.24 if meta.single_stock else 0.22
+        if not (0.005 <= atr_pct <= max_atr_pct):
+            return _drop("tech_miss", f"{kind_label} 변동성 범위 이탈(ATR {atr_pct * 100:.1f}%)")
 
         # Strict market trend + own uptrend + anti-chase + volume confirmation (never news-only!)
-        if eff_regime == "crash":
+        if is_inv and eff_regime == "crash":
             trend_ok = close > ma10 and close >= float(today["ma20"]) * 0.98
         else:
             trend_ok = close > float(today["ma20"]) and ma10 >= float(today["ma20"]) * 0.99
-        max_ext = 1.08 + 0.04 * abs(meta.leverage)
-        not_overheated = float(today["rsi14"]) <= 78.0 and close <= float(today["ma20"]) * max_ext
+        max_ext = 1.14 if meta.single_stock else (1.08 + 0.04 * abs(meta.leverage))
+        max_rsi = 76.0 if not is_inv else 78.0
+        not_overheated = float(today["rsi14"]) <= max_rsi and close <= float(today["ma20"]) * max_ext
         momentum_ok = (
             close > float(today["open"])
             and float(today["rsi14"]) > float(previous["rsi14"])
             and float(today["rsi14"]) >= 50.0
         )
-        vol_mult = 1.10 if eff_regime == "crash" else 1.20
+        vol_mult = 1.10 if (is_inv and eff_regime == "crash") else 1.20
         volume_ok = float(today["volume"]) >= float(today["volume_ma20_prev"]) * vol_mult
         if not (trend_ok and not_overheated and momentum_ok and volume_ok):
             failed_parts: list[str] = []
@@ -567,16 +574,16 @@ def find_candidate(
                 failed_parts.append("양봉·RSI모멘텀")
             if not volume_ok:
                 failed_parts.append("거래량확인")
-            return _drop("tech_miss", f"인버스 기술조건 미충족({', '.join(failed_parts)})")
+            return _drop("tech_miss", f"{kind_label} 기술조건 미충족({', '.join(failed_parts)})")
 
         stop_price = max(close - prof.stop_atr_mult * atr, close * (1.0 - prof.max_stop_pct))
         risk_dist = max(close - stop_price, close * 0.01)
         target_price = max(close + prof.target_atr_mult * atr, close + risk_dist * prof.min_rr)
         if not (0 < stop_price < close < target_price):
-            return _drop("tech_miss", "인버스 손절/목표 가격 범위 오류")
+            return _drop("tech_miss", f"{kind_label} 손절/목표 가격 범위 오류")
         planned_rr = (target_price - close) / max(close - stop_price, 1e-6)
         if planned_rr < prof.min_rr - 1e-6:
-            return _drop("tech_miss", f"인버스 손익비 부족({planned_rr:.2f} < {prof.min_rr:.2f})")
+            return _drop("tech_miss", f"{kind_label} 손익비 부족({planned_rr:.2f} < {prof.min_rr:.2f})")
 
         tv_result = analyze_tv_strategies(frame)
         sepa_score = ""
@@ -590,8 +597,11 @@ def find_candidate(
             kelly_weight_pct = (ml_info.get("kelly_sizing") or {}).get("recommended_weight_pct")
         except Exception:
             pass
+        base_tag = meta.underlying_symbol or meta.underlying_index
+        scope_tag = "개별주" if meta.single_stock else "지수"
+        sign_lbl = f"-{abs(meta.leverage)}배" if is_inv else f"+{meta.leverage}배"
         tags_list = [
-            f"인버스 {abs(meta.leverage)}배({meta.underlying_index})",
+            f"{scope_tag}{kind_label} {sign_lbl}({base_tag})",
             f"국면:{eff_regime}",
             f"최대{prof.max_hold_days}일",
         ]
@@ -618,6 +628,8 @@ def find_candidate(
             "asset_type": meta.asset_type,
             "leverage": meta.leverage,
             "underlying_index": meta.underlying_index,
+            "underlying_symbol": meta.underlying_symbol,
+            "single_stock": meta.single_stock,
             "risk_group": meta.risk_group,
             "defensive": meta.defensive,
             "max_hold_days": prof.max_hold_days,
@@ -1054,10 +1066,12 @@ def update_account(
                 pos_meta = get_instrument_meta(ticker)
                 pos_leverage = int(position.get("leverage", pos_meta.leverage))
                 pos_is_inverse = pos_leverage < 0 or position.get("asset_type") == "inverse_etf"
-                pos_prof = get_risk_profile(pos_leverage)
+                pos_is_lev_bull = pos_leverage >= 2 or position.get("asset_type") == "leveraged_etf"
+                pos_is_any_lev = pos_is_inverse or pos_is_lev_bull
+                pos_prof = get_risk_profile(ticker)
                 pos_max_hold = int(position.get("max_hold_days") or pos_prof.max_hold_days)
                 held_trading_days = 0
-                if pos_is_inverse and position.get("buy_date") and position["buy_date"] != date_key:
+                if pos_is_any_lev and position.get("buy_date") and position["buy_date"] != date_key:
                     try:
                         buy_dt = datetime.strptime(str(position["buy_date"]), "%Y%m%d").date()
                         if daily_frames and ticker in daily_frames and not daily_frames[ticker].empty:
@@ -1083,7 +1097,9 @@ def update_account(
                         fill_price,
                         "목표익절" if is_profit_stop else "손절",
                         detail_reason="중장기 트레일링 수익확정" if is_profit_stop else (
-                            f"인버스 {abs(pos_leverage)}배 손절" if pos_is_inverse else None
+                            f"인버스 {abs(pos_leverage)}배 손절" if pos_is_inverse else (
+                                f"레버리지 +{pos_leverage}배 손절" if pos_is_lev_bull else None
+                            )
                         ),
                     )
                 elif pos_is_inverse and position.get("buy_date") != date_key and session_regime in {"breakout", "pullback"}:
@@ -1097,8 +1113,8 @@ def update_account(
                         "시그널 매도",
                         detail_reason=f"상승장({session_regime}) 전환 인버스 강제 청산 ({abs(pos_leverage)}배)",
                     )
-                elif pos_is_inverse and held_trading_days >= pos_max_hold:
-                    # Mandatory max-holding-period exit to cap daily-reset compounding decay
+                elif pos_is_lev_bull and position.get("buy_date") != date_key and session_regime in {"weak", "crash"}:
+                    # Mandatory regime-reversal exit for +2/+3 leveraged bull ETFs (never held into bear/crash)
                     closed_info = _close_position(
                         account,
                         ticker,
@@ -1106,7 +1122,19 @@ def update_account(
                         date_key,
                         prices["close"],
                         "시그널 매도",
-                        detail_reason=f"인버스 최대 보유기간({pos_max_hold}거래일) 만기 청산 ({abs(pos_leverage)}배)",
+                        detail_reason=f"약세·급락장({session_regime}) 전환 레버리지 강제 청산 (+{pos_leverage}배)",
+                    )
+                elif pos_is_any_lev and held_trading_days >= pos_max_hold:
+                    # Mandatory max-holding-period exit to cap daily-reset compounding decay
+                    kind_txt = "인버스" if pos_is_inverse else "레버리지"
+                    closed_info = _close_position(
+                        account,
+                        ticker,
+                        position,
+                        date_key,
+                        prices["close"],
+                        "시그널 매도",
+                        detail_reason=f"{kind_txt} 최대 보유기간({pos_max_hold}거래일) 만기 청산 ({pos_leverage:+d}배)",
                     )
                 elif session and position.get("review_after",0) > datetime.now(NY_TZ).timestamp():
                     position["current_price"] = round(prices["close"],4)
@@ -1163,7 +1191,7 @@ def update_account(
                     lab.annotate(account, date_key, account.get("session", {}).get("regime", "unknown"), dec_px, market="US")
                     if session and (not recheck_ok):
                         continue
-                    allow_partial = enable_partial_tp and (pos_leverage > -2)
+                    allow_partial = enable_partial_tp and (abs(pos_leverage) < 2)
                     if exit_check.approved and allow_partial and not position.get("tp1_taken") and float(position["shares"]) >= 2:
                         closed_info = _partial_close_position(
                             account, ticker, position, date_key, fill_price, prices["close"]
@@ -1177,7 +1205,9 @@ def update_account(
                             fill_price,
                             "목표익절",
                             detail_reason="2차 러너 목표익절" if position.get("tp1_taken") else (
-                                f"인버스 {abs(pos_leverage)}배 목표익절(전량)" if pos_is_inverse else None
+                                f"인버스 {abs(pos_leverage)}배 목표익절(전량)" if pos_is_inverse else (
+                                    f"레버리지 +{pos_leverage}배 목표익절(전량)" if pos_is_lev_bull else None
+                                )
                             ),
                         )
                         lab.link_closed_trade("US", position.get("learning_id"), {"sell_date": date_key, "sell_price": fill_price, "exit_decision_id": sell_rec["decision_id"], "reason": "목표익절", "asset_type": position.get("asset_type", pos_meta.asset_type), "leverage": pos_leverage, "underlying_index": position.get("underlying_index", pos_meta.underlying_index)})
@@ -1293,23 +1323,24 @@ def update_account(
                 if ticker in account["holdings"]:
                     continue
                 meta = get_instrument_meta(ticker)
-                prof = get_risk_profile(meta.leverage)
+                prof = get_risk_profile(ticker)
                 if session:
                     if not fresh(ticker):
-                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="stale_quote", reason="미국 장중 시세 미확인/지연", details={"asset_type": meta.asset_type, "leverage": meta.leverage, "underlying_index": meta.underlying_index})
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="stale_quote", reason="미국 장중 시세 미확인/지연", details={"asset_type": meta.asset_type, "leverage": meta.leverage, "underlying_index": meta.underlying_index, "single_stock": meta.single_stock})
                         continue
                     if ticker in book["reviewed"] and not lab_recheck(book, ticker, daily_bars[ticker]["close"]):
-                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(대기)", price=float(daily_bars[ticker]["close"]), details={"asset_type": meta.asset_type, "leverage": meta.leverage, "underlying_index": meta.underlying_index})
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="rereview_wait", reason="재심사 조건 미충족(대기)", price=float(daily_bars[ticker]["close"]), details={"asset_type": meta.asset_type, "leverage": meta.leverage, "underlying_index": meta.underlying_index, "single_stock": meta.single_stock})
                         continue
                     if any(t.get("sell_date")==date_key and t["ticker"]==ticker for t in account["closed_trades"]):
                         continue
-                if earnings_checker is not None and meta.asset_type == "stock":
-                    near_earn, earn_msg = earnings_checker(ticker, parsed_date)
+                earn_target = ticker if meta.asset_type == "stock" else (meta.underlying_symbol if meta.single_stock else "")
+                if earnings_checker is not None and earn_target:
+                    near_earn, earn_msg = earnings_checker(earn_target, parsed_date)
                     if near_earn:
-                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="earnings_avoid", reason=earn_msg, details={"asset_type": meta.asset_type, "leverage": meta.leverage})
-                        LOGGER.info("미국주식 %s %s — 진입 보류", ticker, earn_msg)
+                        lab.record_candidate_event(market="US", day=date_key, ticker=ticker, name=str(candidate.get("name", ticker)), stage="pre_astra", status="earnings_avoid", reason=f"{earn_msg} (기준:{earn_target})", details={"asset_type": meta.asset_type, "leverage": meta.leverage, "underlying_symbol": earn_target})
+                        LOGGER.info("미국주식 %s(%s) %s — 진입 보류", ticker, earn_target, earn_msg)
                         continue
-                exp_ok, exp_reason = check_inverse_exposure_limits(account["holdings"], ticker)
+                exp_ok, exp_reason = check_position_exposure_limits(account["holdings"], ticker)
                 if not exp_ok:
                     lab.record_candidate_event(
                         market="US",
@@ -1326,6 +1357,8 @@ def update_account(
                             "asset_type": meta.asset_type,
                             "leverage": meta.leverage,
                             "underlying_index": meta.underlying_index,
+                            "underlying_symbol": meta.underlying_symbol,
+                            "single_stock": meta.single_stock,
                             "regime": session_regime,
                         },
                     )
@@ -1350,7 +1383,7 @@ def update_account(
                 state_name = account.get("session",{}).get("regime", session_regime)
                 if session:
                     allocation = lab.allowance(account,"US",date_key,ticker,close_price,stop_price,
-                                               allocation,state_name,group,leverage=meta.leverage)
+                                               allocation,state_name,group,leverage=meta.leverage,single_stock=meta.single_stock)
                     allocation *= float(candidate.get("_risk_scale",1))
                     if allocation<=0:
                         lab.record_candidate_event(
@@ -1360,7 +1393,7 @@ def update_account(
                             name=str(candidate.get("name", ticker)),
                             stage="pre_astra",
                             status="risk_cap",
-                            reason=f"비중·위험한도 또는 국면 제한(배율 {meta.leverage}x · {state_name})",
+                            reason=f"비중·위험한도 또는 국면 제한(배율 {meta.leverage:+d}x · {'개별주' if meta.single_stock else '일반/지수'} · {state_name})",
                             price=close_price,
                             stop=stop_price,
                             target=target_price,
@@ -1368,6 +1401,8 @@ def update_account(
                                 "asset_type": meta.asset_type,
                                 "leverage": meta.leverage,
                                 "underlying_index": meta.underlying_index,
+                                "underlying_symbol": meta.underlying_symbol,
+                                "single_stock": meta.single_stock,
                                 "regime": state_name,
                             },
                         )
@@ -1386,9 +1421,16 @@ def update_account(
                 tv_tags = str(candidate.get("tv_tags", "") or "").strip()
                 product_prefix = ""
                 if meta.asset_type == "inverse_etf":
+                    scope = f"개별주({meta.underlying_symbol}) 집중위험" if meta.single_stock else f"기초지수={meta.underlying_index}"
                     product_prefix = (
-                        f"상품=인버스ETF({abs(meta.leverage)}배·기초지수={meta.underlying_index}·"
+                        f"상품=인버스ETF(-{abs(meta.leverage)}배·{scope}·"
                         f"최대보유={prof.max_hold_days}거래일·일간재설정 끌림 주의·뉴스단독진입금지) · "
+                    )
+                elif meta.asset_type == "leveraged_etf":
+                    scope = f"개별주({meta.underlying_symbol}) 집중위험" if meta.single_stock else f"기초지수={meta.underlying_index}"
+                    product_prefix = (
+                        f"상품=정방향레버리지ETF(+{meta.leverage}배·{scope}·"
+                        f"최대보유={prof.max_hold_days}거래일·일간재설정 끌림·변동성 주의) · "
                     )
                 elif meta.asset_type == "etf":
                     product_prefix = f"상품=ETF(1배·기초지수={meta.underlying_index}) · "
@@ -1462,6 +1504,8 @@ def update_account(
                         "asset_type": meta.asset_type,
                         "leverage": meta.leverage,
                         "underlying_index": meta.underlying_index,
+                        "underlying_symbol": meta.underlying_symbol or None,
+                        "single_stock": meta.single_stock,
                         "risk_group": group,
                         "max_hold_days": prof.max_hold_days,
                         "est_slippage": prof.est_slippage,
@@ -1490,6 +1534,8 @@ def update_account(
                     "asset_type": meta.asset_type,
                     "leverage": meta.leverage,
                     "underlying_index": meta.underlying_index,
+                    "underlying_symbol": meta.underlying_symbol,
+                    "single_stock": meta.single_stock,
                     "max_hold_days": prof.max_hold_days,
                     "buy_date": date_key,
                     "buy_price": round(close_price, 4),
@@ -1713,7 +1759,7 @@ def run_daily_update(
     payload: dict[str, Any] = {}
     model = Path(__file__).resolve().parent/"data"/"quant_models"/"model_US.joblib"
     cache_key = [trade_date,signal_day.isoformat(),strategy_mode,[t["ticker"] for t in universe],
-                 "kiwoom-daily-v5-expanded", current_regime, model.stat().st_mtime_ns if model.exists() else 0]
+                 "kiwoom-daily-v6-leveraged", current_regime, model.stat().st_mtime_ns if model.exists() else 0]
     if intraday and cache_path.exists():
         try:
             payload = json.loads(cache_path.read_text("utf-8"))
@@ -1814,7 +1860,7 @@ def run_daily_update(
                 )
             for code in ("regime_block", "tech_miss"):
                 for item in drop_stats.get(code, []):
-                    if item.get("asset_type") == "inverse_etf":
+                    if item.get("asset_type") in {"inverse_etf", "leveraged_etf"}:
                         lab.record_candidate_event(
                             market="US",
                             day=trade_date,
@@ -1827,6 +1873,7 @@ def run_daily_update(
                                 "asset_type": item.get("asset_type"),
                                 "leverage": item.get("leverage"),
                                 "underlying_index": item.get("underlying_index"),
+                                "single_stock": item.get("single_stock"),
                                 "regime": current_regime,
                             },
                         )
@@ -1903,19 +1950,23 @@ def run_daily_update(
             candidates = candidates[~candidates["ticker"].isin(seen | set(account["holdings"]))].copy()
         if not candidates.empty and strategy_mode=="swing_daily":
             # Evaluate earnings filter sequentially/bounded with strict per-ticker finite timeout
-            # (skip ETFs & inverse ETFs which do not have corporate earnings dates).
-            checks = [
-                is_within_earnings_window(t, trade_day, timeout=US_EARNINGS_TIMEOUT_SECONDS)
-                if get_instrument_meta(t).asset_type == "stock" else (False, "")
-                for t in candidates["ticker"]
-            ]
+            # (check stocks directly AND single-stock leveraged/inverse ETFs via their base underlying stock!).
+            def _earn_check(tk: str) -> tuple[bool, str]:
+                m = get_instrument_meta(tk)
+                if m.asset_type == "stock":
+                    return is_within_earnings_window(tk, trade_day, timeout=US_EARNINGS_TIMEOUT_SECONDS)
+                if m.single_stock and m.underlying_symbol:
+                    return is_within_earnings_window(m.underlying_symbol, trade_day, timeout=US_EARNINGS_TIMEOUT_SECONDS)
+                return False, ""
+            checks = [_earn_check(t) for t in candidates["ticker"]]
             candidates = candidates.loc[[not c[0] for c in checks]].head(5).copy()
         symbols = list(account["holdings"]) + (list(candidates["ticker"]) if not candidates.empty else [])
         with ThreadPoolExecutor(max_workers=5) as pool:
             bars = {t:b for t,b in zip(symbols,pool.map(_session_bar,symbols)) if b}
         inv_cand_count = int(sum(is_inverse_etf(t) for t in candidates["ticker"])) if not candidates.empty else 0
+        lev_cand_count = int(sum(is_leveraged_bull_etf(t) for t in candidates["ticker"])) if not candidates.empty else 0
         session.update(last_scan=time.time(),quotes_at=time.time(), signal_day=signal_day.isoformat(), frames=len(frames),
-                       candidates=len(candidates), inverse_candidates=inv_cand_count, quotes=len(bars), limited=False)
+                       candidates=len(candidates), inverse_candidates=inv_cand_count, leveraged_candidates=lev_cand_count, quotes=len(bars), limited=False)
         if not candidates.empty:
             candidates = candidates[candidates["ticker"].isin(bars)].copy()
             candidates["current_price"] = candidates["ticker"].map(lambda t:bars[t]["close"])
@@ -1926,7 +1977,7 @@ def run_daily_update(
         session["scan_note"] = (
             f"국면 {lab.STYLES.get(session['regime'], session['regime'])} · 기준 일봉 {len(frames)}/{len(universe)} "
             f"(저유동 제외 {low_liq_n}개) · 키움 장중 스크리닝 {len(received)}/{len(screen_tickers)}개 · "
-            f"기술 조건 통과 {session['technical']}개(인버스 {inv_cand_count}개) · 시세 확인 후보 {len(candidates)}개"
+            f"기술 조건 통과 {session['technical']}개(레버리지 {lev_cand_count}·인버스 {inv_cand_count}) · 시세 확인 후보 {len(candidates)}개"
         )
         if not received:
             session["scan_note"] += " · 장중 시세 미확인"
