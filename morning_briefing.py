@@ -1631,18 +1631,20 @@ def summarize_briefing_korean(
     }
 
     system_prompt = (
-        "당신은 사실 기반 금융 모닝 브리핑 편집자입니다. 반드시 제공된 JSON 데이터와 기사 제목/요약만 근거로 작성하세요.\n"
+        "당신은 핵심만 간결하게 압축하는 금융 모닝 브리핑 편집자입니다. 반드시 제공된 JSON 데이터와 기사만 근거로 작성하세요.\n"
         "엄격한 규칙:\n"
-        "1. 제공되지 않은 수치·기사·사실을 절대 창작하거나 추정하지 마세요.\n"
-        "2. 확정적인 매수/매도 추천 표현('매수 추천', '지금 사라' 등)을 절대 쓰지 마세요.\n"
-        "3. 모든 출력은 아래 JSON 스키마만 반환하세요(마크다운 코드블록 없이 순수 JSON).\n"
+        "1. 제공되지 않은 수치·기사·사실을 절대 창작하지 마세요.\n"
+        "2. 확정적인 매수/매도 추천 표현을 절대 쓰지 마세요.\n"
+        "3. 모든 요약은 군더더기 없이 35~65자 이내의 초간결 1문장(명사형 종결 권장)으로 압축하세요.\n"
+        "4. 국내 대표 종목은 현행 한국 상장사명만 쓰세요(비상장사·구사명 예: 두산중공업·GS칼텍스 금지).\n"
+        "5. 마크다운 코드블록 없이 아래 순수 JSON만 반환하세요.\n"
         "스키마:\n"
         "{\n"
-        '  "us_backdrop": "미국 증시 최신 정규장 상승/하락 핵심 배경 한국어 1~2문장",\n'
-        '  "global_news_ko": [{"idx": 0, "summary_ko": "핵심 이슈 한국어 1문장 요약"}], // 최대 5개, 반드시 입력 global_news의 idx 사용\n'
-        '  "watchlist_news_ko": {"TSLA": [{"idx": 0, "summary_ko": "종목 뉴스 한국어 1문장 요약"}]}, // 각 종목 입력 news의 idx(0~1) 사용\n'
-        '  "kr_themes": [{"sector": "업종명", "leaders": "대표 종목 2~3개", "driver": "상승·하락 연결 요인 1문장(매수 추천 금지)"}], // 3~5개\n'
-        '  "crypto_news_ko": [{"idx": 0, "summary_ko": "코인 주요 이슈 한국어 1문장 요약"}] // 최대 3개, 입력 crypto_news의 idx 사용\n'
+        '  "us_backdrop": "미국 증시 최신 정규장 핵심 배경 초간결 1문장(70자 이내)",\n'
+        '  "global_news_ko": [{"idx": 0, "summary_ko": "핵심 이슈 1줄 요약(55자 이내)"}], // 3~4개, 입력 global_news idx 사용\n'
+        '  "watchlist_news_ko": {"TSLA": [{"idx": 0, "summary_ko": "종목 핵심 1줄 요약(50자 이내)"}]}, // 종목당 최대 1개, 입력 idx 사용\n'
+        '  "kr_themes": [{"sector": "업종명", "leaders": "현행 상장사 2개", "driver": "연결 요인 45자 이내(매수 추천 금지)"}], // 3~4개\n'
+        '  "crypto_news_ko": [{"idx": 0, "summary_ko": "코인 핵심 이슈 1줄 요약(50자 이내)"}] // 최대 2개, 입력 crypto_news idx 사용\n'
         "}"
     )
     user_prompt = json.dumps(compact_payload, ensure_ascii=False)
@@ -1861,51 +1863,54 @@ def format_briefing_messages(
     *,
     max_chars: int = 3700,
 ) -> list[str]:
-    """Format all 9 sections (0~8) into 3 crisp, mobile-readable Telegram messages."""
+    """Format all 9 sections (0~8) into 2 compact, link-free, mobile-scannable Telegram cards."""
     gen_at = data.get("generated_at_kst", "미확인")
     wk = data.get("weekday_kr", "")
     div = "━━━━━━━━━━━━━━━━━━"
     nar = data.get("narratives") or _build_deterministic_narratives(data)
 
-    # ---------------- PART 1: Header + 0. Weather + 1. US Close + 2. Watchlist ----------------
+    def _short(txt: str, limit: int = 72) -> str:
+        s = " ".join(str(txt or "").split())
+        return (s[: limit - 1].rstrip() + "…") if len(s) > limit else s
+
+    # ---------------- PART 1: 0. Weather + 1. US Close + 2. Watchlist + 3. KR + 4. Fear & Greed ----------------
     w = data["weather"]
     cur_t = f"{w['current_temp_c']:.1f}℃" if w.get("current_temp_c") is not None else "미확인"
-    feel_t = f" (체감 {w['feels_like_c']:.1f}℃)" if w.get("feels_like_c") is not None else ""
+    feel_t = f"(체감 {w['feels_like_c']:.1f}℃)" if w.get("feels_like_c") is not None else ""
     min_t = f"{w['today_min_c']:.0f}℃" if w.get("today_min_c") is not None else "미확인"
     max_t = f"{w['today_max_c']:.0f}℃" if w.get("today_max_c") is not None else "미확인"
     rain_p = f"{w['today_rain_prob_pct']:.0f}%" if w.get("today_rain_prob_pct") is not None else "미확인"
-    pm10_txt = f"{w['pm10']:.0f}㎍/m³({w['pm10_grade']})" if w.get("pm10") is not None else "미확인"
-    pm25_txt = f"{w['pm25']:.0f}㎍/m³({w['pm25_grade']})" if w.get("pm25") is not None else "미확인"
-    warn_txt = ", ".join(w["warnings"]) if w.get("warnings") else "특보 없음"
+    pm10_txt = f"{w['pm10']:.0f}({w['pm10_grade']})" if w.get("pm10") is not None else "미확인"
+    pm25_txt = f"{w['pm25']:.0f}({w['pm25_grade']})" if w.get("pm25") is not None else "미확인"
+    warn_txt = ", ".join(w["warnings"]) if w.get("warnings") else "없음"
 
     p1: list[str] = [
-        f"🌅 민호뷰 모닝 브리핑 (1/3)",
+        "🌅 민호뷰 모닝 브리핑 (1/2)",
         f"🕒 {gen_at} ({wk})",
         div,
         "",
-        "0️⃣ 과천시 오늘의 날씨",
-        f"• 위치/출처: {w['location']} · {w['source']} ({w['observed_at']})",
-        f"• 현재 기온: {cur_t}{feel_t} · 하늘 {w.get('today_sky', '미확인')}",
-        f"• 최저/최고: {min_t} / {max_t} · 강수확률 {rain_p}",
-        f"• 미세먼지: PM10 {pm10_txt} · PM2.5 {pm25_txt}",
-        f"• 기상특보: {warn_txt}",
-        f"• 내일 변화: {w.get('tomorrow_summary', '미확인')}",
+        f"🌤 0. 과천시 날씨 ({w['source']} · {w['observed_at']})",
+        f"• {cur_t}{feel_t} · {w.get('today_sky', '미확인')} | 최저/최고 {min_t}/{max_t} · 강수 {rain_p}",
+        f"• 미세먼지 PM10 {pm10_txt} / PM2.5 {pm25_txt} | 특보: {warn_txt}",
+        f"• 내일: {w.get('tomorrow_summary', '미확인')}",
         "",
-        "1️⃣ 미국 증시 마감 (정규장 기준)",
-        f"• 출처/확정 거래일: {data['us']['source']} · {data['us'].get('latest_trade_date', '미확인')}",
+        f"🇺🇸 1. 미국 증시 마감 (정규장 {data['us'].get('latest_trade_date', '미확인')} · {data['us']['source']})",
     ]
-    for idx in data["us"].get("indices") or []:
-        arrow = _trend_arrow(idx.get("regular_change_pct"))
-        px_txt = _fmt_price(idx.get("regular_price"), decimals=2)
-        chg_txt = _fmt_pct(idx.get("regular_change_pct"))
-        p1.append(f"• {idx['label']}: {px_txt} ({arrow} {chg_txt})")
-    p1.append(f"• 핵심 배경: {nar.get('us_backdrop', '미확인')}")
+    idx_map = {r["symbol"]: r for r in data["us"].get("indices") or []}
+
+    def _fmt_idx(sym: str, short_name: str) -> str:
+        r = idx_map.get(sym, {})
+        return f"{short_name} {_fmt_price(r.get('regular_price'))} ({_trend_arrow(r.get('regular_change_pct'))} {_fmt_pct(r.get('regular_change_pct'))})"
+
+    p1.append(f"• {_fmt_idx('^IXIC', '나스닥')} | {_fmt_idx('^GSPC', 'S&P500')}")
+    p1.append(f"• {_fmt_idx('^DJI', '다우')} | {_fmt_idx('^SOX', 'SOX')}")
+    p1.append(f"• {_fmt_idx('^VIX', 'VIX')}")
+    p1.append(f"• 배경: {_short(nar.get('us_backdrop', '미확인'), 110)}")
 
     p1.extend(
         [
             "",
-            "2️⃣ 관심 종목 동향 (정규장 · 시간외 분리)",
-            f"• 설정 종목: {', '.join(w['symbol'] for w in data['us'].get('watchlist') or [])} · 출처: Yahoo Finance",
+            "⭐ 2. 관심 종목 (정규장 · 시간외 분리 | Yahoo)",
         ]
     )
     wl_news_ko = nar.get("watchlist_news_ko") or {}
@@ -1917,214 +1922,177 @@ def format_briefing_messages(
         if row.get("extended_price") is not None:
             ext_px = _fmt_price(row.get("extended_price"), prefix="$", decimals=2)
             ext_chg = _fmt_pct(row.get("extended_change_pct"))
-            ext_txt = f"{row['extended_session']} {ext_px} ({ext_chg}, {row['extended_time_kst']})"
+            ext_txt = f"{row['extended_session']} {ext_px} ({ext_chg})"
         else:
             ext_txt = "시간외 미확인"
-        p1.append(f"• {sym} | 정규장({reg_day}) {reg_px} ({_trend_arrow(row.get('regular_change_pct'))} {reg_chg})")
-        p1.append(f"  └ 시간외: {ext_txt}")
+        p1.append(f"• {sym} {reg_px} ({_trend_arrow(row.get('regular_change_pct'))} {reg_chg}, {reg_day}) | {ext_txt}")
         n_items = wl_news_ko.get(sym) or []
         if n_items:
-            for ni in n_items[:2]:
-                p1.append(f"  └ 뉴스: {ni['summary_ko']} ({ni.get('published_kst', '미확인')})")
-                p1.append(f"     {ni['link']}")
+            ni = n_items[0]
+            p1.append(f"  └ {_short(ni['summary_ko'], 78)} [{ni.get('published_kst', '미확인')}]")
         else:
-            p1.append("  └ 주요 뉴스: 미확인")
+            p1.append("  └ 주요 뉴스 미확인")
 
-    # ---------------- PART 2: 3. KR + 4. Fear & Greed + 5. Global News + 6. Calendar ----------------
     kr = data["kr"]
     kp, kq = kr["kospi"], kr["kosdaq"]
     dfut, nfut = kr["day_futures"], kr["night_futures"]
-
-    p2: list[str] = [
-        "🌅 민호뷰 모닝 브리핑 (2/3)",
-        div,
-        "",
-        "3️⃣ 국내 증시 및 야간 선물",
-        f"• 코스피: {_fmt_price(kp.get('price'))} ({_trend_arrow(kp.get('change_pct'))} {_fmt_pct(kp.get('change_pct'))}) [{kp['source']} · {kp['traded_at']}]",
-        f"• 코스닥: {_fmt_price(kq.get('price'))} ({_trend_arrow(kq.get('change_pct'))} {_fmt_pct(kq.get('change_pct'))}) [{kq['source']} · {kq['traded_at']}]",
-    ]
+    kp_day = kp["traded_at"][:10] if kp.get("traded_at", "").startswith("20") else kp.get("traded_at", "미확인")
+    p1.extend(
+        [
+            "",
+            f"🇰🇷 3. 국내 증시·선물 (네이버 증권 · {kp_day})",
+            f"• 코스피 {_fmt_price(kp.get('price'))} ({_trend_arrow(kp.get('change_pct'))} {_fmt_pct(kp.get('change_pct'))}) | 코스닥 {_fmt_price(kq.get('price'))} ({_trend_arrow(kq.get('change_pct'))} {_fmt_pct(kq.get('change_pct'))})",
+        ]
+    )
     if nfut.get("available"):
         nvol = f"{nfut['volume']:,.0f}계약" if nfut.get("volume") is not None else "미확인"
-        p2.append(
-            f"• 야간 코스피200 선물: {_fmt_price(nfut.get('price'))} "
-            f"({_trend_arrow(nfut.get('change_pct'))} {_fmt_pct(nfut.get('change_pct'))} · 거래량 {nvol}) [{nfut['traded_at']}]"
+        p1.append(
+            f"• 야간선물 {_fmt_price(nfut.get('price'))} ({_trend_arrow(nfut.get('change_pct'))} {_fmt_pct(nfut.get('change_pct'))} · 거래량 {nvol}) [{nfut['traded_at']}]"
         )
     else:
-        p2.append(f"• 야간 코스피200 선물: 미확인 ({nfut.get('note', '실시간 무료 시세 미제공')})")
         dvol = f"{dfut['volume']:,.0f}계약" if dfut.get("volume") is not None else "미확인"
-        p2.append(
-            f"  └ 참고(정규장 코스피200 선물): {_fmt_price(dfut.get('price'))} "
-            f"({_fmt_pct(dfut.get('change_pct'))} · 거래량 {dvol}) [{dfut['source']} · {dfut['traded_at']}]"
+        ewy = next((a for a in data["us"].get("macro_aux") or [] if a["symbol"] == "EWY"), None)
+        ewy_bit = (
+            f" · EWY {_fmt_price(ewy['regular_price'], prefix='$')}({_fmt_pct(ewy.get('regular_change_pct'))})"
+            if ewy and ewy.get("regular_price") is not None
+            else ""
         )
-    ewy = next((a for a in data["us"].get("macro_aux") or [] if a["symbol"] == "EWY"), None)
-    if ewy and ewy.get("regular_price") is not None:
-        p2.append(
-            f"  └ 참고(미국장 EWY ETF): {_fmt_price(ewy['regular_price'], prefix='$')} "
-            f"({_fmt_pct(ewy.get('regular_change_pct'))}) [Yahoo · {ewy.get('regular_trade_date', '미확인')}]"
-        )
-    p2.append(f"• 오늘({kr['today_date']}) 일정: {kr['schedule_note']}")
-    if kr.get("next_open_note"):
-        p2.append(f"  └ {kr['next_open_note']}")
+        p1.append(f"• 야간선물: 미확인 (참고: 정규선물 {_fmt_price(dfut.get('price'))} {_fmt_pct(dfut.get('change_pct'))} · {dvol}{ewy_bit})")
+    next_bit = f" ({kr['next_open_note']})" if kr.get("next_open_note") else ""
+    p1.append(f"• 일정({kr['today_date']}): {kr['schedule_note']}{next_bit}")
 
     fg = data["fear_greed"]
     fg_score = f"{fg['score']:.1f}" if fg.get("score") is not None else "미확인"
     fg_prev = f"{fg['previous_close']:.1f}" if fg.get("previous_close") is not None else "미확인"
     fg_chg = f"{fg['change']:+.1f}p" if fg.get("change") is not None else "미확인"
-    p2.extend(
+    p1.extend(
         [
             "",
-            "4️⃣ CNN Fear & Greed (공포·탐욕지수)",
-            f"• 현재 지수: {fg_score} ({fg.get('rating_kr', '미확인')}) | 전일 {fg_prev} ({fg_chg})",
-            f"• 출처/기준: {fg['source']} · {fg.get('updated_kst', '미확인')}",
+            f"🧭 4. CNN 공포·탐욕: {fg_score} {fg.get('rating_kr', '미확인')} (전일 {fg_prev}, {fg_chg}) [{fg.get('updated_kst', '미확인')}]",
         ]
     )
-    if fg.get("cnn_news"):
-        top_cnn = fg["cnn_news"][0]
-        p2.append(f"• CNN Business 참고: {top_cnn['title']}")
-        p2.append(f"  {top_cnn['link']}")
 
-    p2.append("")
-    p2.append("5️⃣ 미국·글로벌 주요 뉴스")
+    # ---------------- PART 2: 5. Global News + 6. Calendar + 7. KR Themes + 8. NDX100 RSI & Crypto ----------------
+    p2: list[str] = [
+        "🌅 민호뷰 모닝 브리핑 (2/2)",
+        div,
+        "",
+        "🌍 5. 글로벌 핵심 뉴스",
+    ]
     aux_bits = []
     for a in data["us"].get("macro_aux") or []:
         if a["symbol"] == "EWY" or a.get("regular_price") is None:
             continue
+        short_lbl = {"^TNX": "미10년", "KRW=X": "원/달러", "CL=F": "WTI"}.get(a["symbol"], a["label"])
         if a["unit"] == "$":
             v = f"${a['regular_price']:,.2f}"
         elif a["unit"] == "%":
             v = f"{a['regular_price']:.2f}%"
         else:
-            v = f"{a['regular_price']:,.1f}{a['unit']}"
-        aux_bits.append(f"{a['label']} {v}({_fmt_pct(a.get('regular_change_pct'))})")
+            v = f"{a['regular_price']:,.1f}원"
+        aux_bits.append(f"{short_lbl} {v}({_fmt_pct(a.get('regular_change_pct'))})")
     if aux_bits:
-        p2.append(f"• 거시 지표(Yahoo): {' · '.join(aux_bits)}")
+        p2.append(f"• 거시(Yahoo): {' · '.join(aux_bits)}")
 
     g_items = nar.get("global_news_ko") or []
     if g_items:
-        for i, gi in enumerate(g_items[:5], 1):
-            p2.append(f"{i}. {gi['summary_ko']} [{gi['source']} · {gi.get('published_kst', '미확인')}]")
-            p2.append(f"   {gi['link']}")
+        for i, gi in enumerate(g_items[:4], 1):
+            p2.append(f"{i}. {_short(gi['summary_ko'], 82)} [{gi['source']} · {gi.get('published_kst', '미확인')}]")
     else:
-        p2.append("• 주요 뉴스: 미확인 (수집 일시 지연)")
+        p2.append("• 주요 뉴스: 미확인")
 
     cal = data["calendar"]
     p2.extend(
         [
             "",
-            "6️⃣ 주요 경제 일정 (★★★ 고중요도)",
-            f"• 출처/조회: {cal['source']} · {cal.get('checked_kst', '미확인')}",
+            f"📅 6. 주요 경제 일정 (★★★ · {cal['source'].split('(')[0].strip()})",
         ]
     )
     if cal.get("overnight"):
-        p2.append("• 밤사이 발표 결과:")
-        for ev in cal["overnight"]:
+        for ev in cal["overnight"][:3]:
             act = ev["actual"] if ev.get("actual") is not None else "미확인"
-            p2.append(
-                f"  ├ [{ev['country']}] {ev['title']} ({ev['time_kst']})\n"
-                f"  │  실제 {act} / 예측 {ev['forecast']} / 이전 {ev['previous']}"
-            )
+            p2.append(f"• [결과] [{ev['country']}] {ev['title']}: 실제 {act} / 예측 {ev['forecast']} / 이전 {ev['previous']} ({ev['time_kst']})")
     else:
-        p2.append("• 밤사이 발표 결과: ★★★ 주요 발표 없음")
+        p2.append("• 밤사이: ★★★ 주요 발표 없음")
 
     if cal.get("today"):
-        p2.append("• 오늘 예정(KST):")
-        for ev in cal["today"]:
-            p2.append(
-                f"  ├ [{ev['country']}] {ev['title']} ({ev['time_kst']})\n"
-                f"  │  예측 {ev['forecast']} / 이전 {ev['previous']}"
-            )
+        for ev in cal["today"][:4]:
+            p2.append(f"• [오늘] [{ev['country']}] {ev['title']} ({ev['time_kst']} · 예측 {ev['forecast']} / 이전 {ev['previous']})")
     else:
-        p2.append("• 오늘 예정(KST): ★★★ 주요 일정 없음")
         if cal.get("upcoming"):
-            p2.append("• 향후 주요 예정(★★★):")
-            for ev in cal["upcoming"][:3]:
-                p2.append(f"  └ [{ev['country']}] {ev['title']} ({ev['time_kst']} · 예측 {ev['forecast']} / 이전 {ev['previous']})")
+            up_list = " / ".join(
+                f"[{ev['country']}] {ev['title']}({ev['time_kst']}, 예측 {ev['forecast']})"
+                for ev in cal["upcoming"][:3]
+            )
+            p2.append(f"• 오늘 없음 → 예정: {up_list}")
+        else:
+            p2.append("• 오늘 예정: ★★★ 주요 일정 없음")
 
-    # ---------------- PART 3: 7. KR Themes + 8. Nasdaq-100 RSI & Crypto ----------------
-    p3: list[str] = [
-        "🌅 민호뷰 모닝 브리핑 (3/3)",
-        div,
-        "",
-        "7️⃣ 국내 주목 테마·종목 (정보 요약 · 매수 추천 아님)",
-    ]
-    themes = nar.get("kr_themes") or []
-    if themes:
-        for i, th in enumerate(themes[:5], 1):
-            p3.append(f"{i}. {th['sector']} ({th['leaders']})")
-            p3.append(f"   └ {th['driver']}")
-    else:
-        p3.append("• 연결 테마: 미확인")
-
-    rsi = data["nasdaq100_rsi"]
-    p3.extend(
+    p2.extend(
         [
             "",
-            "8️⃣ 나스닥100 과매도 & 코인 동향",
-            f"📌 나스닥100 ({rsi['method']} · 기준일 {rsi['as_of_date']})",
-            f"• 출처/수집: {rsi['source']} · 수집 {rsi['collected']}/{rsi['total_constituents']}종목 (미수집 {rsi['missing_count']}개)",
+            "🔎 7. 국내 주목 테마 (요약 · 매수 추천 아님)",
+        ]
+    )
+    themes = nar.get("kr_themes") or []
+    if themes:
+        for th in themes[:4]:
+            p2.append(f"• {th['sector']} ({th['leaders']}): {_short(th['driver'], 75)}")
+    else:
+        p2.append("• 연결 테마: 미확인")
+
+    rsi = data["nasdaq100_rsi"]
+    p2.extend(
+        [
+            "",
+            "📊 8. 나스닥100 과매도 & 코인",
+            f"• 나스닥100 (일봉 Wilder RSI(14) · {rsi['as_of_date']} · 수집 {rsi['collected']}/{rsi['total_constituents']}, 미수집 {rsi['missing_count']})",
         ]
     )
     if rsi.get("rsi_le_30"):
-        items_txt = ", ".join(f"{r['ticker']}({r['rsi14']:.1f})" for r in rsi["rsi_le_30"][:10])
-        p3.append(f"• RSI ≤ 30 과매도 ({len(rsi['rsi_le_30'])}개): {items_txt}")
-    else:
-        p3.append("• RSI ≤ 30 과매도: 해당 없음")
-
+        p2.append(f"  └ RSI ≤30 ({len(rsi['rsi_le_30'])}): " + ", ".join(f"{r['ticker']}({r['rsi14']:.1f})" for r in rsi["rsi_le_30"][:8]))
     if rsi.get("rsi_30_33"):
-        items_txt = ", ".join(f"{r['ticker']}({r['rsi14']:.1f})" for r in rsi["rsi_30_33"][:10])
-        p3.append(f"• RSI 30~33 근접 ({len(rsi['rsi_30_33'])}개): {items_txt}")
-    else:
-        p3.append("• RSI 30~33 근접: 해당 없음")
-
-    if rsi.get("bottom5_fallback"):
-        p3.append("• 과매도 구간 미해당 → RSI 최하위 5개:")
-        for r in rsi["bottom5_fallback"]:
-            p3.append(
-                f"  └ {r['ticker']}: RSI {r['rsi14']:.2f} · 종가 ${_fmt_price(r['close'])} ({_fmt_pct(r['change_pct'])})"
-            )
+        p2.append(f"  └ RSI 30~33 ({len(rsi['rsi_30_33'])}): " + ", ".join(f"{r['ticker']}({r['rsi14']:.1f})" for r in rsi["rsi_30_33"][:8]))
+    if not rsi.get("rsi_le_30") and not rsi.get("rsi_30_33"):
+        if rsi.get("bottom5_fallback"):
+            b5 = " · ".join(f"{r['ticker']}({r['rsi14']:.1f})" for r in rsi["bottom5_fallback"])
+            p2.append(f"  └ ≤33 해당 없음 → 최하위5: {b5}")
+        else:
+            p2.append("  └ 과매도 데이터 미확인")
 
     cr = data["crypto"]
     btc, eth = cr["btc"], cr["eth"]
     btc_krw = _fmt_price(btc.get("krw"), suffix="원", decimals=0)
-    btc_usd = f" / ${_fmt_price(btc.get('usd'), decimals=0)}" if btc.get("usd") is not None else ""
+    btc_usd = f"/${_fmt_price(btc.get('usd'), decimals=0)}" if btc.get("usd") is not None else ""
     eth_krw = _fmt_price(eth.get("krw"), suffix="원", decimals=0)
-    eth_usd = f" / ${_fmt_price(eth.get('usd'), decimals=0)}" if eth.get("usd") is not None else ""
+    eth_usd = f"/${_fmt_price(eth.get('usd'), decimals=0)}" if eth.get("usd") is not None else ""
     br = cr["upbit_breadth"]
-    p3.extend(
-        [
-            "",
-            f"🪙 코인 동향 (24시간 등락률 기준 · 주식 일간 수익률과 별도)",
-            f"• 출처/시각: {cr['source']} · {cr.get('observed_kst', '미확인')}",
-            f"• BTC: {btc_krw}{btc_usd} ({_trend_arrow(btc.get('change_24h_pct'))} 24h {_fmt_pct(btc.get('change_24h_pct'))})",
-            f"• ETH: {eth_krw}{eth_usd} ({_trend_arrow(eth.get('change_24h_pct'))} 24h {_fmt_pct(eth.get('change_24h_pct'))})",
-        ]
-    )
+    p2.append(f"• 코인 (24h 등락률 별도 · 업비트 · {cr.get('observed_kst', '미확인')})")
+    p2.append(f"  └ BTC {btc_krw}{btc_usd} ({_trend_arrow(btc.get('change_24h_pct'))} 24h {_fmt_pct(btc.get('change_24h_pct'))})")
+    p2.append(f"  └ ETH {eth_krw}{eth_usd} ({_trend_arrow(eth.get('change_24h_pct'))} 24h {_fmt_pct(eth.get('change_24h_pct'))})")
     if br.get("total"):
-        p3.append(f"• 업비트 KRW 마켓: 상승 {br['advancers']} / 하락 {br['decliners']} / 보합 {br['unchanged']} (총 {br['total']}개)")
-    if cr.get("upbit_top_volume"):
         top_txt = ", ".join(
-            f"{x['name']}({x['market'].replace('KRW-','')}, 24h {_fmt_pct(x['change_24h_pct'])})"
-            for x in cr["upbit_top_volume"][:4]
+            f"{x['market'].replace('KRW-','')}({_fmt_pct(x['change_24h_pct'])})"
+            for x in (cr.get("upbit_top_volume") or [])[:4]
         )
-        p3.append(f"• 업비트 24h 거래대금 상위: {top_txt}")
+        top_bit = f" | 거래상위 {top_txt}" if top_txt else ""
+        p2.append(f"  └ 업비트({br['total']}): 상승 {br['advancers']}/하락 {br['decliners']}{top_bit}")
     c_news = nar.get("crypto_news_ko") or []
     if c_news:
-        p3.append("• 코인 주요 이슈:")
-        for cn in c_news[:3]:
-            p3.append(f"  └ {cn['summary_ko']} ({cn.get('published_kst', '미확인')})")
-            p3.append(f"     {cn['link']}")
+        for cn in c_news[:2]:
+            p2.append(f"  └ 이슈: {_short(cn['summary_ko'], 78)}")
     else:
-        p3.append("• 코인 주요 이슈: 미확인")
+        p2.append("  └ 이슈: 미확인")
 
-    p3.extend(
+    p2.extend(
         [
             "",
             div,
-            "ℹ️ 공개·공식 데이터 기반 모닝 브리핑(실계좌·개인정보 미포함 · 투자 권유 아님)",
+            "ℹ️ 공개·공식 데이터 요약 (실계좌·개인정보 미포함 · 투자 권유 아님)",
         ]
     )
 
-    raw_parts = ["\n".join(p1), "\n".join(p2), "\n".join(p3)]
+    raw_parts = ["\n".join(p1), "\n".join(p2)]
     final_parts: list[str] = []
     limit = min(int(max_chars), TELEGRAM_MAX_MESSAGE_CHARS)
     for part in raw_parts:

@@ -368,21 +368,21 @@ def test_full_9_sections_format_length_limits_no_private_leak_and_idempotent_dis
     }
 
     msgs = mb.format_briefing_messages(synthetic_data)
-    assert len(msgs) == 3
-    assert all(len(m) <= 3800 for m in msgs)
+    assert len(msgs) == 2
+    assert all(len(m) <= 2500 for m in msgs)
     joined = "\n".join(msgs)
 
-    # All 9 sections (0~8) rendered cleanly
-    for marker in ("0️⃣ 과천시 오늘의 날씨", "1️⃣ 미국 증시 마감", "2️⃣ 관심 종목 동향", "3️⃣ 국내 증시 및 야간 선물", "4️⃣ CNN Fear & Greed", "5️⃣ 미국·글로벌 주요 뉴스", "6️⃣ 주요 경제 일정", "7️⃣ 국내 주목 테마·종목", "8️⃣ 나스닥100 과매도 & 코인 동향"):
+    # All 9 sections (0~8) rendered concisely without noisy raw article URLs
+    for marker in ("0. 과천시 날씨", "1. 미국 증시 마감", "2. 관심 종목", "3. 국내 증시·선물", "4. CNN 공포·탐욕", "5. 글로벌 핵심 뉴스", "6. 주요 경제 일정", "7. 국내 주목 테마", "8. 나스닥100 과매도 & 코인"):
         assert marker in joined
-    # Strict separation checks + honest missing flags + original links + no buy rec
-    assert "정규장(2026-12-31)" in joined and "애프터마켓 $389.60" in joined
+    # Strict separation checks + honest missing flags + NO raw http URLs + no buy rec
+    assert "정규장 2026-12-31" in joined and "애프터마켓 $389.60" in joined
     assert "APPS" in joined and "시간외 미확인" in joined
-    assert "야간 코스피200 선물: 미확인" in joined
-    assert "24시간 등락률 기준" in joined and "🔴▲ 24h +1.45%" in joined
+    assert "야간선물: 미확인" in joined
+    assert "24h 등락률 별도" in joined and "🔴▲ 24h +1.45%" in joined
     assert "🔵▼ -1.12%" in joined
-    assert "수집 99/100종목 (미수집 1개)" in joined
-    assert "https://example.com/tsla" in joined and "https://example.com/fed" in joined
+    assert "수집 99/100, 미수집 1" in joined
+    assert "https://" not in joined and "http://" not in joined
     assert "매수 추천 아님" in joined and "투자 권유 아님" in joined
     assert "실계좌" in joined  # explicit disclaimer only, no actual account keys/balances
 
@@ -403,11 +403,11 @@ def test_full_9_sections_format_length_limits_no_private_leak_and_idempotent_dis
     db_path = tmp_path / "briefing.sqlite3"
     disp = mb.MorningBriefingDispatcher(db_path=db_path, token=VALID_TOKEN, group_chat_id=VALID_GROUP_ID, sender=fake_group_send)
     r1 = disp.send_briefing("2027-01-02", msgs, pause_seconds=0)
-    assert r1["ok"] is True and r1["status"] == "sent" and r1["sent"] == 3
-    assert len(sent_payloads) == 3
+    assert r1["ok"] is True and r1["status"] == "sent" and r1["sent"] == 2
+    assert len(sent_payloads) == 2
 
     # Re-run on same day (even after fresh restart) -> duplicate skipped with 0 sends!
     disp_restarted = mb.MorningBriefingDispatcher(db_path=db_path, token=VALID_TOKEN, group_chat_id=VALID_GROUP_ID, sender=fake_group_send)
     r2 = disp_restarted.send_briefing("2027-01-02", msgs, pause_seconds=0)
     assert r2["ok"] is True and r2["status"] == "duplicate_skipped"
-    assert len(sent_payloads) == 3
+    assert len(sent_payloads) == 2
